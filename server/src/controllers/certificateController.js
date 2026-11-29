@@ -1,5 +1,6 @@
 const Certificate = require('../models/Certificate');
 const certificateService = require('../services/certificateService');
+const { courseAccessFor } = require('../services/enrolmentService');
 
 /** GET /api/certificates — this student's certificates, newest first. */
 async function listMine(req, res, next) {
@@ -20,6 +21,14 @@ async function issue(req, res, next) {
   try {
     const { courseId } = req.body || {};
     if (!courseId) return res.status(400).json({ error: 'courseId is required' });
+
+    const access = await courseAccessFor(req.user, courseId);
+    if (!access.allowed) {
+      return res.status(403).json({
+        error: 'You do not have active access to this course to generate a certificate.',
+        code: 'COURSE_ACCESS_REQUIRED',
+      });
+    }
 
     const certificate = await certificateService.issueForCourse(req.user._id, courseId);
     if (!certificate) {

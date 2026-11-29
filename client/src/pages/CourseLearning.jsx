@@ -236,6 +236,40 @@ export default function CourseLearning() {
     );
   }
   if (status === 'error') {
+    const isAccessDenied =
+      error.toLowerCase().includes('access') ||
+      error.toLowerCase().includes('not authorized') ||
+      error.toLowerCase().includes('permission') ||
+      error.toLowerCase().includes('suspended');
+
+    if (isAccessDenied) {
+      return (
+        <div className="mx-auto flex min-h-[70vh] w-full max-w-2xl flex-col items-center justify-center p-6 text-center">
+          <div className="card w-full border border-amber-200 bg-amber-50/90 p-8 shadow-sm">
+            <div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-amber-100 text-amber-700">
+              <Lock className="h-7 w-7" aria-hidden="true" />
+            </div>
+            <h2 className="mt-4 text-xl font-bold text-amber-950">
+              Access Restricted – Complete Payment or Obtain Course Authorization to Unlock
+            </h2>
+            <p className="mt-2 text-sm leading-relaxed text-amber-800">
+              {error ||
+                'You do not have access to this course lessons. Complete payment or obtain course authorization to unlock full learning content.'}
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <Button to={`/courses/${courseId}/enrol`} size="md">
+                Unlock Course
+                <ArrowRight className="h-4 w-4" />
+              </Button>
+              <Button to={`/courses/${courseId}`} variant="secondary" size="md">
+                View Course Overview
+              </Button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="mx-auto w-full max-w-2xl p-6">
         <ErrorState message={error} />

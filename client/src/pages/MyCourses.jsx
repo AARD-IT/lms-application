@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { BookOpen } from 'lucide-react';
+import { ArrowRight, BookOpen, Key } from 'lucide-react';
 import { usePageMeta } from '../components/layout/DashboardLayout.jsx';
 import Button from '../components/common/Button.jsx';
 import EmptyState from '../components/common/EmptyState.jsx';
@@ -11,6 +11,7 @@ import { ErrorState } from '../components/States.jsx';
 import useCourses from '../hooks/useCourses.js';
 import useWishlist from '../hooks/useWishlist.js';
 import { courseStatus } from '../utils/course.js';
+import { COURSE_ACCESS_STATUS } from '../constants';
 
 const FILTERS = [
   { value: 'all', label: 'All' },
@@ -43,10 +44,21 @@ export default function MyCourses() {
 
   usePageMeta('My Courses', 'Everything you are enrolled in, in one place.');
 
-  // Courses the learner has active access to, or courses that are enrolled but temporarily suspended.
-  // Everything else lives in the Browse Courses catalogue instead.
+  // My Courses strictly represents actual authorized enrollments.
+  // Unauthorized or restricted courses live in the Browse Courses catalogue instead.
   const courses = useMemo(
-    () => allCourses.filter((c) => c.hasAccess !== false || c.isSuspended),
+    () =>
+      allCourses.filter(
+        (c) =>
+          c.hasAccess === true ||
+          (c.isSuspended && (c.accessVia || c.enrollmentStatus === 'completed'))
+      ),
+    [allCourses]
+  );
+
+  const pendingActivationCount = useMemo(
+    () =>
+      allCourses.filter((c) => c.accessStatus === COURSE_ACCESS_STATUS.ACTIVATION_PENDING).length,
     [allCourses]
   );
 
@@ -81,6 +93,29 @@ export default function MyCourses() {
         </Button>
       </div>
 
+      {/* Package activation notification banner for verified learners who need to enter PIN */}
+      {pendingActivationCount > 0 && (
+        <section className="rounded-card border border-amber-200 bg-amber-50/80 p-5 shadow-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-amber-100 text-amber-700">
+                <Key className="h-5 w-5" aria-hidden="true" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-amber-950">Package Activation PIN Required</h3>
+                <p className="text-xs leading-relaxed text-amber-800">
+                  You have {pendingActivationCount} authorized {pendingActivationCount === 1 ? 'course' : 'courses'} ready for activation. Enter your 4-digit PIN to unlock full access.
+                </p>
+              </div>
+            </div>
+            <Button to="/activate" size="sm" className="shrink-0">
+              Activate Access
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </section>
+      )}
+
       {/* Paid enrolments that have not been confirmed yet have no access
           grant, so they are absent from the list below — this is where the
           student sees them. */}
@@ -91,10 +126,10 @@ export default function MyCourses() {
       {status !== 'loading' && visible.length === 0 ? (
         <EmptyState
           icon={BookOpen}
-          title={filter === 'all' ? 'No courses yet' : 'Nothing in this tab'}
+          title={filter === 'all' ? 'No courses enrolled yet' : 'Nothing in this tab'}
           description={
             filter === 'all'
-              ? 'Enrol in a course and it will show up here with your progress.'
+              ? 'You do not have any active course enrollments yet. Browse our catalog to unlock courses through package activation or payment.'
               : 'Try another filter, or browse the catalogue for something new.'
           }
           action={<Button to="/courses">Browse courses</Button>}

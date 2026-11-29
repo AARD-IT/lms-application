@@ -19,21 +19,22 @@ import {
   addResource,
   createCourse,
   deleteCourse,
-  deleteLesson,
   deleteResource,
-  getCourseLessons,
+  getAdminCourseLessons,
   getCourseResources,
   getCourseStats,
   getCourses,
   toErrorMessage,
   updateCourse,
-  updateLesson,
+  updateResource,
 } from '../../api/client';
 import { safeExternalUrl } from '../../utils/url.js';
 import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
 import Button from '../../components/common/Button.jsx';
 import Input from '../../components/common/Input.jsx';
+import Modal from '../../components/common/Modal.jsx';
 import CourseContentEditor from '../../components/admin/CourseContentEditor.jsx';
+import CourseVideoManager from '../../components/admin/CourseVideoManager.jsx';
 import { EmptyRow, LoadingRow, PageHeader, Panel, Pill, StatTile, formatMoney, useFlash } from '../../components/admin/ui.jsx';
 
 /**
@@ -72,10 +73,20 @@ export default function AdminCourses() {
   const [courseResources, setCourseResources] = useState({});
   const [loadingResources, setLoadingResources] = useState({});
 
+  const [editingResourceModal, setEditingResourceModal] = useState({
+    open: false,
+    resource: null,
+    courseId: '',
+    title: '',
+    url: '',
+    type: 'pdf',
+    description: '',
+    saving: false,
+    error: '',
+  });
+
   const [editingCourseId, setEditingCourseId] = useState(null);
   const [editingCourseData, setEditingCourseData] = useState(null);
-  const [editingLessonId, setEditingLessonId] = useState(null);
-  const [editingLessonData, setEditingLessonData] = useState(null);
 
   usePageMeta('Courses', 'Courses, lessons and study material.');
 
@@ -161,10 +172,88 @@ export default function AdminCourses() {
     if (!window.confirm(`Delete the resource "${resourceTitle}"?`)) return;
     try {
       await deleteResource(resourceId);
-      setCourseResources((prev) => ({ ...prev, [courseId]: prev[courseId].filter((r) => r.id !== resourceId) }));
+      setCourseResources((prev) => ({ ...prev, [courseId]: prev[courseId].filter((r) => r.id !== resourceId && r._id !== resourceId) }));
       flash.success(`Resource "${resourceTitle}" deleted.`);
     } catch (err) {
       flash.error(toErrorMessage(err));
+    }
+  };
+
+  const handleOpenEditResourceModal = (resource, courseId) => {
+    setEditingResourceModal({
+      open: true,
+      resource,
+      courseId,
+      title: resource.title || '',
+      url: resource.url || '',
+      type: resource.type || 'pdf',
+      description: resource.description || '',
+      saving: false,
+      error: '',
+    });
+  };
+
+  const handleCloseEditResourceModal = () => {
+    if (editingResourceModal.saving) return;
+    setEditingResourceModal((prev) => ({ ...prev, open: false, error: '' }));
+  };
+
+  const handleSaveResourceEdit = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    const title = editingResourceModal.title.trim();
+    const url = editingResourceModal.url.trim();
+
+    if (!title) {
+      setEditingResourceModal((prev) => ({ ...prev, error: 'Please enter a material title.' }));
+      return;
+    }
+
+    if (!safeExternalUrl(url)) {
+      setEditingResourceModal((prev) => ({
+        ...prev,
+        error: 'The material link must be a full link starting with https://',
+      }));
+      return;
+    }
+
+    setEditingResourceModal((prev) => ({ ...prev, saving: true, error: '' }));
+
+    try {
+      const resourceId = editingResourceModal.resource.id || editingResourceModal.resource._id;
+      const updated = await updateResource(resourceId, {
+        courseId: editingResourceModal.courseId,
+        title,
+        url,
+        type: editingResourceModal.type,
+        description: editingResourceModal.description,
+      });
+
+      // Update state for this course's resources with the actual updated record
+      setCourseResources((prev) => ({
+        ...prev,
+        [editingResourceModal.courseId]: (prev[editingResourceModal.courseId] || []).map((r) =>
+          (r.id === resourceId || r._id === resourceId)
+            ? { ...r, ...updated, id: updated.id || resourceId, _id: updated._id || resourceId }
+            : r
+        ),
+      }));
+
+      flash.success(`Study material "${title}" updated successfully.`);
+      setEditingResourceModal({
+        open: false,
+        resource: null,
+        courseId: '',
+        title: '',
+        url: '',
+        type: 'pdf',
+        description: '',
+        saving: false,
+        error: '',
+      });
+    } catch (err) {
+      const msg = toErrorMessage(err);
+      setEditingResourceModal((prev) => ({ ...prev, saving: false, error: msg }));
+      flash.error(msg);
     }
   };
 
@@ -178,7 +267,7 @@ export default function AdminCourses() {
     if (!courseLessons[courseId]) {
       setLoadingLessons((prev) => ({ ...prev, [courseId]: true }));
       try {
-        const lessons = await getCourseLessons(courseId);
+        const lessons = await getAdminCourseLessons(courseId);
         setCourseLessons((prev) => ({ ...prev, [courseId]: lessons }));
       } catch (err) {
         flash.error(toErrorMessage(err));
@@ -211,20 +300,6 @@ export default function AdminCourses() {
     }
   };
 
-  const handleDeleteLesson = async (lessonId, lessonTitle, courseId) => {
-    if (!window.confirm(`Delete the lesson "${lessonTitle}"?`)) return;
-    try {
-      await deleteLesson(lessonId);
-      setCourseLessons((prev) => ({ ...prev, [courseId]: prev[courseId].filter((l) => l._id !== lessonId) }));
-      setCourses((prev) =>
-        prev.map((c) => (c._id === courseId ? { ...c, lessons: (c.lessons || []).filter((id) => id !== lessonId) } : c))
-      );
-      flash.success(`Lesson "${lessonTitle}" deleted.`);
-    } catch (err) {
-      flash.error(toErrorMessage(err));
-    }
-  };
-
   const startEditCourse = (e, course) => {
     e.stopPropagation();
     setEditingCourseId(course._id);
@@ -252,29 +327,6 @@ export default function AdminCourses() {
       return updated;
     } catch (err) {
       throw new Error(toErrorMessage(err));
-    }
-  };
-
-  const startEditLesson = (lesson) => {
-    setEditingLessonId(lesson._id);
-    setEditingLessonData({
-      title: lesson.title,
-      description: lesson.description || '',
-      date: lesson.date ? lesson.date.split('T')[0] : '',
-    });
-  };
-
-  const handleSaveLessonEdit = async (courseId, lessonId) => {
-    try {
-      const updated = await updateLesson(lessonId, editingLessonData);
-      setCourseLessons((prev) => ({
-        ...prev,
-        [courseId]: prev[courseId].map((l) => (l._id === lessonId ? { ...l, ...updated } : l)),
-      }));
-      setEditingLessonId(null);
-      flash.success('Lesson updated.');
-    } catch (err) {
-      flash.error(toErrorMessage(err));
     }
   };
 
@@ -589,82 +641,60 @@ export default function AdminCourses() {
                           pricing and publishing — what Browse Courses reads. */}
                       <CourseContentEditor course={course} onSave={handleSaveCourseContent} onSaved={fetchCourseStats} />
 
-                      <div>
-                        <h4 className="mb-3 text-[13px] font-semibold text-ink-800">Lessons</h4>
-                        {loadingLessons[course._id] ? (
-                          <p className="flex items-center gap-2 text-sm text-ink-500">
-                            <Loader2 className="h-4 w-4 animate-spin" /> Loading lessons…
-                          </p>
-                        ) : courseLessons[course._id]?.length === 0 ? (
-                          <p className="text-sm text-ink-500">No lessons added to this course yet.</p>
-                        ) : (
-                          <div className="flex flex-col gap-2">
-                            {courseLessons[course._id]?.map((lesson) => (
-                              <div key={lesson._id} className="flex flex-col gap-3 rounded-xl border border-ink-100 bg-white p-3 sm:flex-row sm:items-center sm:justify-between">
-                                <div className="flex flex-1 items-center gap-3">
-                                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary-50 text-xs font-semibold text-primary-700">
-                                    {lesson.order}
-                                  </span>
-                                  {editingLessonId === lesson._id ? (
-                                    <div className="flex w-full flex-col gap-2">
-                                      <div className="flex flex-col gap-2 sm:flex-row">
-                                        <input
-                                          type="text"
-                                          className="admin-field w-full py-1"
-                                          value={editingLessonData.title}
-                                          onChange={(e) => setEditingLessonData({ ...editingLessonData, title: e.target.value })}
-                                          aria-label="Lesson title"
-                                        />
-                                        <input
-                                          type="date"
-                                          className="admin-field py-1 sm:w-40"
-                                          value={editingLessonData.date}
-                                          onChange={(e) => setEditingLessonData({ ...editingLessonData, date: e.target.value })}
-                                          aria-label="Lesson date"
-                                        />
-                                      </div>
-                                      <textarea
-                                        className="admin-field min-h-[60px] w-full"
-                                        value={editingLessonData.description}
-                                        onChange={(e) => setEditingLessonData({ ...editingLessonData, description: e.target.value })}
-                                        placeholder="Lesson description…"
-                                        aria-label="Lesson description"
-                                      />
-                                    </div>
-                                  ) : (
-                                    <div className="min-w-0">
-                                      <p className="truncate text-sm font-medium text-ink-800">{lesson.title}</p>
-                                      {lesson.description && <p className="mt-0.5 truncate text-xs text-ink-500">{lesson.description}</p>}
-                                    </div>
-                                  )}
-                                </div>
-
-                                <div className="flex items-center gap-1 self-end sm:self-auto">
-                                  {editingLessonId === lesson._id ? (
-                                    <>
-                                      <button onClick={() => handleSaveLessonEdit(course._id, lesson._id)} className="rounded-lg p-1.5 text-emerald-600 transition hover:bg-emerald-50" aria-label="Save lesson">
-                                        <Save className="h-4 w-4" />
-                                      </button>
-                                      <button onClick={() => setEditingLessonId(null)} className="rounded-lg p-1.5 text-ink-400 transition hover:bg-ink-100" aria-label="Cancel">
-                                        <X className="h-4 w-4" />
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <button onClick={() => startEditLesson(lesson)} className="rounded-lg p-1.5 text-primary-600 transition hover:bg-primary-50" aria-label={`Edit ${lesson.title}`}>
-                                        <Pencil className="h-4 w-4" />
-                                      </button>
-                                      <button onClick={() => handleDeleteLesson(lesson._id, lesson.title, course._id)} className="rounded-lg p-1.5 text-red-500 transition hover:bg-red-50" aria-label={`Delete ${lesson.title}`}>
-                                        <Trash2 className="h-4 w-4" />
-                                      </button>
-                                    </>
-                                  )}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                      {/* Course Curriculum & Video Management (Modules, Reorder, Replace Video, Edit, Remove) */}
+                      <CourseVideoManager
+                        course={course}
+                        lessons={courseLessons[course._id] || []}
+                        loading={loadingLessons[course._id]}
+                        onLessonAdded={(newLesson) => {
+                          setCourseLessons((prev) => ({
+                            ...prev,
+                            [course._id]: [...(prev[course._id] || []), newLesson],
+                          }));
+                          setCourses((prev) =>
+                            prev.map((c) =>
+                              c._id === course._id
+                                ? { ...c, lessons: [...(c.lessons || []), newLesson._id] }
+                                : c
+                            )
+                          );
+                          fetchCourseStats();
+                        }}
+                        onLessonUpdated={(updatedLesson) => {
+                          setCourseLessons((prev) => ({
+                            ...prev,
+                            [course._id]: (prev[course._id] || []).map((l) =>
+                              l._id === updatedLesson._id ? { ...l, ...updatedLesson } : l
+                            ),
+                          }));
+                        }}
+                        onLessonDeleted={(deletedLessonId) => {
+                          setCourseLessons((prev) => ({
+                            ...prev,
+                            [course._id]: (prev[course._id] || [])
+                              .filter((l) => l._id !== deletedLessonId)
+                              .map((l, idx) => ({ ...l, order: idx + 1 })),
+                          }));
+                          setCourses((prev) =>
+                            prev.map((c) =>
+                              c._id === course._id
+                                ? {
+                                    ...c,
+                                    lessons: (c.lessons || []).filter((id) => id !== deletedLessonId),
+                                  }
+                                : c
+                            )
+                          );
+                          fetchCourseStats();
+                        }}
+                        onLessonsReordered={(reorderedLessons) => {
+                          setCourseLessons((prev) => ({
+                            ...prev,
+                            [course._id]: reorderedLessons,
+                          }));
+                        }}
+                        flash={flash}
+                      />
 
                       <div>
                         <h4 className="mb-3 text-[13px] font-semibold text-ink-800">Study materials</h4>
@@ -677,25 +707,46 @@ export default function AdminCourses() {
                         ) : (
                           <div className="flex flex-col gap-2">
                             {courseResources[course._id]?.map((resource) => (
-                              <div key={resource.id} className="flex items-center justify-between gap-3 rounded-xl border border-ink-100 bg-white p-3">
+                              <div key={resource.id || resource._id} className="flex items-center justify-between gap-3 rounded-xl border border-ink-100 bg-white p-3 shadow-2xs transition hover:border-ink-200">
                                 <div className="flex min-w-0 items-center gap-3">
                                   <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary-50 text-primary-600">
                                     <FileText className="h-4 w-4" />
                                   </span>
                                   <div className="min-w-0">
-                                    <p className="truncate text-sm font-medium text-ink-800">{resource.title}</p>
+                                    <div className="flex items-center gap-2">
+                                      <p className="truncate text-sm font-medium text-ink-800">{resource.title}</p>
+                                      {resource.type && (
+                                        <span className="rounded bg-ink-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-ink-600">
+                                          {resource.type}
+                                        </span>
+                                      )}
+                                    </div>
                                     <a href={safeExternalUrl(resource.url) || undefined} target="_blank" rel="noopener noreferrer" className="block truncate text-xs text-primary-600 hover:underline">
                                       {resource.url}
                                     </a>
                                   </div>
                                 </div>
-                                <button
-                                  onClick={() => handleDeleteResource(resource.id, resource.title, course._id)}
-                                  className="shrink-0 rounded-lg p-1.5 text-red-500 transition hover:bg-red-50"
-                                  aria-label={`Delete ${resource.title}`}
-                                >
-                                  <Trash2 className="h-4 w-4" />
-                                </button>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEditResourceModal(resource, course._id)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-ink-700 transition hover:bg-ink-50 hover:border-ink-300 shadow-2xs"
+                                    title="Edit study material"
+                                    aria-label={`Edit ${resource.title}`}
+                                  >
+                                    <Pencil className="h-3.5 w-3.5 text-ink-500" />
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteResource(resource.id || resource._id, resource.title, course._id)}
+                                    className="shrink-0 rounded-lg p-1.5 text-red-500 transition hover:bg-red-50"
+                                    title="Delete study material"
+                                    aria-label={`Delete ${resource.title}`}
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                </div>
                               </div>
                             ))}
                           </div>
@@ -709,6 +760,111 @@ export default function AdminCourses() {
           </div>
         )}
       </Panel>
+
+      {/* Edit Study Material Modal */}
+      <Modal
+        open={editingResourceModal.open}
+        onClose={handleCloseEditResourceModal}
+        title="Edit Study Material"
+        description="Modify the title, link, type, or description of this study material."
+        footer={
+          <div className="flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              disabled={editingResourceModal.saving}
+              onClick={handleCloseEditResourceModal}
+              className="rounded-xl border border-ink-200 bg-white px-4 py-2 text-xs font-semibold text-ink-700 transition hover:bg-ink-50 disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={
+                editingResourceModal.saving ||
+                !editingResourceModal.title.trim() ||
+                !editingResourceModal.url.trim()
+              }
+              onClick={handleSaveResourceEdit}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-primary-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-primary-700 disabled:opacity-50"
+            >
+              {editingResourceModal.saving ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Saving Changes...
+                </>
+              ) : (
+                'Save Changes'
+              )}
+            </button>
+          </div>
+        }
+      >
+        <form onSubmit={handleSaveResourceEdit} className="space-y-4 py-1">
+          {editingResourceModal.error && (
+            <div className="rounded-xl border border-red-200 bg-red-50/80 p-3 text-xs text-red-800">
+              {editingResourceModal.error}
+            </div>
+          )}
+
+          <Input
+            label="Material Title"
+            required
+            placeholder="e.g. SQL Cheatsheet & Interview Prep"
+            value={editingResourceModal.title}
+            onChange={(e) =>
+              setEditingResourceModal((prev) => ({ ...prev, title: e.target.value, error: '' }))
+            }
+          />
+
+          <Input
+            label="Material URL"
+            type="url"
+            required
+            placeholder="https://drive.google.com/file/d/..."
+            value={editingResourceModal.url}
+            onChange={(e) =>
+              setEditingResourceModal((prev) => ({ ...prev, url: e.target.value, error: '' }))
+            }
+          />
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="edit-resource-type" className="field-label">
+                Resource Type
+              </label>
+              <select
+                id="edit-resource-type"
+                className="field-input"
+                value={editingResourceModal.type}
+                onChange={(e) =>
+                  setEditingResourceModal((prev) => ({ ...prev, type: e.target.value }))
+                }
+              >
+                <option value="pdf">PDF Document</option>
+                <option value="doc">Text / Word Document</option>
+                <option value="slides">Presentation / Slides</option>
+                <option value="link">External Web Link</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="edit-resource-desc" className="field-label">
+              Description (Optional)
+            </label>
+            <textarea
+              id="edit-resource-desc"
+              rows={2}
+              className="field-input resize-y"
+              placeholder="Brief context or instructions for this study material"
+              value={editingResourceModal.description}
+              onChange={(e) =>
+                setEditingResourceModal((prev) => ({ ...prev, description: e.target.value }))
+              }
+            />
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }
