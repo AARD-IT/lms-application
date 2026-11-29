@@ -1,21 +1,25 @@
 import { useMemo, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  ArrowRight,
   BookOpen,
+  Briefcase,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  FileCode,
+  FileSpreadsheet,
   FileText,
-  Filter,
   Link as LinkIcon,
+  Lock,
   Presentation,
   Search,
   Sparkles,
+  Video,
   X,
 } from 'lucide-react';
 import { usePageMeta } from '../components/layout/DashboardLayout.jsx';
-import Badge from '../components/common/Badge.jsx';
-import EmptyState from '../components/common/EmptyState.jsx';
 import Skeleton from '../components/common/Skeleton.jsx';
 import { ErrorState } from '../components/States.jsx';
 import { getMyResources, toErrorMessage } from '../api/client';
@@ -29,7 +33,7 @@ const TYPE_CONFIG = {
     iconBg: 'bg-rose-100/70 text-rose-600',
   },
   doc: {
-    icon: FileText,
+    icon: FileSpreadsheet,
     label: 'Document',
     badgeClass: 'bg-sky-50 text-sky-700 border-sky-200/80',
     iconBg: 'bg-sky-100/70 text-sky-600',
@@ -46,18 +50,24 @@ const TYPE_CONFIG = {
     badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200/80',
     iconBg: 'bg-indigo-100/70 text-indigo-600',
   },
+  video: {
+    icon: Video,
+    label: 'Video',
+    badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200/80',
+    iconBg: 'bg-emerald-100/70 text-emerald-600',
+  },
 };
 
 /**
- * Single Course Resources Section (for multiple course view or single course)
+ * Single Course Resources Section (rendered in a responsive vertical stack)
  */
-function CourseResourcesSection({ group, isSingleCourse, defaultOpen, typeFilter, searchQuery }) {
+function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery }) {
   const [open, setOpen] = useState(defaultOpen);
-  const { course, resources } = group;
+  const { course, resources, isAuthorized, restriction } = group;
 
   // Filter resources by type and search query
   const filteredResources = useMemo(() => {
-    return resources.filter((res) => {
+    return (resources || []).filter((res) => {
       if (typeFilter && typeFilter !== 'all' && res.type !== typeFilter) {
         return false;
       }
@@ -74,110 +84,195 @@ function CourseResourcesSection({ group, isSingleCourse, defaultOpen, typeFilter
     });
   }, [resources, typeFilter, searchQuery, course.title]);
 
-  // If user searched/filtered and this course has 0 matching resources, hide it in search mode
-  if ((searchQuery || (typeFilter && typeFilter !== 'all')) && filteredResources.length === 0) {
-    return null;
+  // In search mode, hide course if neither course title nor any resource matches
+  if (searchQuery) {
+    const courseMatches = course.title?.toLowerCase().includes(searchQuery.toLowerCase());
+    if (!courseMatches && filteredResources.length === 0) {
+      return null;
+    }
   }
+
+  const coursePriceText =
+    course.price !== undefined && course.price !== null
+      ? course.price > 0
+        ? `₹${Number(course.price).toLocaleString('en-IN')}`
+        : 'Free'
+      : '';
 
   return (
     <div className="card overflow-hidden border border-ink-100 shadow-xs transition hover:border-ink-200">
       {/* Course Heading / Header */}
       <button
         type="button"
-        onClick={() => !isSingleCourse && setOpen((v) => !v)}
-        disabled={isSingleCourse}
+        onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className={`flex w-full items-center justify-between gap-4 p-5 text-left transition ${
-          isSingleCourse ? 'cursor-default bg-ink-50/50' : 'hover:bg-ink-50/80'
-        }`}
+        className="flex w-full items-center justify-between gap-4 p-5 text-left transition hover:bg-ink-50/70"
       >
-        <div className="flex min-w-0 items-center gap-3.5">
-          <span className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-primary-100/80 text-primary-700 font-bold">
-            <BookOpen className="h-5 w-5" />
+        <div className="flex min-w-0 items-start sm:items-center gap-3.5">
+          <span
+            className={`grid h-11 w-11 shrink-0 place-items-center rounded-xl font-bold ${
+              isAuthorized
+                ? 'bg-primary-100/80 text-primary-700'
+                : 'bg-amber-100/80 text-amber-700'
+            }`}
+          >
+            {isAuthorized ? <BookOpen className="h-5 w-5" /> : <Lock className="h-5 w-5" />}
           </span>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h3 className="truncate text-base font-bold text-ink-900">{course.title}</h3>
+
               {course.category && (
                 <span className="hidden sm:inline-block rounded-md bg-ink-100 px-2 py-0.5 text-[11px] font-semibold text-ink-600">
                   {course.category}
                 </span>
               )}
+
+              {course.level && (
+                <span className="hidden sm:inline-block rounded-md border border-ink-200 bg-ink-50 px-2 py-0.5 text-[11px] font-medium text-ink-500">
+                  {course.level}
+                </span>
+              )}
+
+              {!isAuthorized ? (
+                <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                  <Lock className="h-3 w-3 text-amber-600" />
+                  Access Restricted
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                  <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                  Enrolled
+                </span>
+              )}
             </div>
-            <p className="mt-0.5 text-xs text-ink-500">
-              {filteredResources.length} learning {filteredResources.length === 1 ? 'resource' : 'resources'} available
-            </p>
+
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-ink-500">
+              {course.lessonCount > 0 && <span>{course.lessonCount} lessons</span>}
+              {coursePriceText && <span>{coursePriceText}</span>}
+              <span>
+                {filteredResources.length} study {filteredResources.length === 1 ? 'material' : 'materials'}
+              </span>
+              {!isAuthorized && (
+                <span className="text-amber-700 font-medium">· Enrollment required to open files</span>
+              )}
+            </div>
+
+            {course.description && (
+              <p className="mt-1.5 text-xs text-ink-500 line-clamp-1 max-w-2xl">{course.description}</p>
+            )}
           </div>
         </div>
 
-        {!isSingleCourse && (
-          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-white border border-ink-200 text-ink-500 transition hover:bg-ink-50 shrink-0">
-            {open ? (
-              <ChevronUp className="h-4 w-4" aria-hidden="true" />
-            ) : (
-              <ChevronDown className="h-4 w-4" aria-hidden="true" />
-            )}
-          </span>
-        )}
+        <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-white border border-ink-200 text-ink-500 transition hover:bg-ink-50 shrink-0">
+          {open ? (
+            <ChevronUp className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <ChevronDown className="h-4 w-4" aria-hidden="true" />
+          )}
+        </span>
       </button>
 
-      {/* Resources List */}
-      {(open || isSingleCourse) && (
-        <div className="border-t border-ink-100 bg-ink-50/40 p-5">
+      {/* Expanded Course Container */}
+      {open && (
+        <div className="border-t border-ink-100 bg-ink-50/40 p-5 space-y-4">
+          {/* Restricted Course Professional Notice & Enrollment CTA */}
+          {!isAuthorized && (
+            <div className="flex flex-col gap-3 rounded-xl border border-amber-200/90 bg-amber-50/90 p-4 sm:flex-row sm:items-center sm:justify-between shadow-2xs">
+              <div className="flex items-start gap-3 min-w-0 flex-1">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-500 text-white shadow-xs">
+                  <Lock className="h-4 w-4" />
+                </div>
+                <div>
+                  <h4 className="text-xs font-bold text-amber-950 uppercase tracking-wider">
+                    Access Restricted
+                  </h4>
+                  <p className="mt-0.5 text-xs text-amber-900 leading-relaxed">
+                    {restriction?.message ||
+                      'Complete the course enrollment and payment to unlock the study materials.'}
+                  </p>
+                </div>
+              </div>
+              <Link
+                to={restriction?.ctaLink || `/courses/${course.slug || course._id}`}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-amber-700 active:bg-amber-800 shrink-0"
+              >
+                <span>{restriction?.ctaLabel || 'Enroll Now'}</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </div>
+          )}
+
+          {/* Resources Vertical List — each resource occupies a full-width row below the previous */}
           {filteredResources.length === 0 ? (
             <p className="text-xs text-ink-500 italic py-2">
-              No materials match the selected filter in this course.
+              No study materials have been uploaded for this course yet.
             </p>
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col space-y-2.5">
               {filteredResources.map((resource) => {
                 const conf = TYPE_CONFIG[resource.type] || TYPE_CONFIG.pdf;
                 const Icon = conf.icon;
-                const href = safeExternalUrl(resource.url);
+                const href = isAuthorized ? safeExternalUrl(resource.url) : null;
 
                 return (
                   <div
                     key={resource.id || resource._id}
-                    className="flex flex-col justify-between rounded-xl border border-ink-100 bg-white p-4 shadow-2xs transition hover:border-primary-200 hover:shadow-xs"
+                    className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 rounded-xl border p-4 transition ${
+                      isAuthorized
+                        ? 'border-ink-200/80 bg-white hover:border-primary-300 hover:shadow-xs'
+                        : 'border-ink-200/60 bg-white/70 opacity-90'
+                    }`}
                   >
-                    <div>
-                      {/* Badge & Type indicator */}
-                      <div className="flex items-center justify-between gap-2 mb-2">
-                        <span
-                          className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${conf.badgeClass}`}
-                        >
-                          <Icon className="h-3 w-3" />
-                          {conf.label}
-                        </span>
-
-                        <span className="text-[11px] text-ink-400">
-                          {course.title}
-                        </span>
+                    {/* Left: Type Icon, Title, Description, Type badge */}
+                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                      <span
+                        className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl font-bold ${conf.iconBg}`}
+                      >
+                        <Icon className="h-5 w-5" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                          <h4 className="text-sm font-semibold text-ink-900 break-words">
+                            {resource.title}
+                          </h4>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${conf.badgeClass}`}
+                          >
+                            {conf.label}
+                          </span>
+                        </div>
+                        {resource.description && (
+                          <p className="text-xs text-ink-500 leading-relaxed line-clamp-2">
+                            {resource.description}
+                          </p>
+                        )}
                       </div>
-
-                      {/* Title & Description */}
-                      <h4 className="text-sm font-semibold text-ink-900 line-clamp-2">
-                        {resource.title}
-                      </h4>
-
-                      {resource.description && (
-                        <p className="mt-1 text-xs text-ink-500 line-clamp-2 leading-relaxed">
-                          {resource.description}
-                        </p>
-                      )}
                     </div>
 
-                    {/* Action Button */}
-                    <div className="mt-4 pt-3 border-t border-ink-100 flex items-center justify-end">
-                      <a
-                        href={href || undefined}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-primary-50 px-3 py-1.5 text-xs font-semibold text-primary-700 transition hover:bg-primary-100 active:bg-primary-200"
-                      >
-                        <span>Open {conf.label}</span>
-                        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                      </a>
+                    {/* Right: Open Link Button (Authorized) or Locked Status (Unauthorized) */}
+                    <div className="flex items-center gap-2 shrink-0 sm:self-center">
+                      {isAuthorized && href ? (
+                        <a
+                          href={href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700 active:bg-primary-800"
+                        >
+                          <span>Open {conf.label}</span>
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                        </a>
+                      ) : isAuthorized ? (
+                        <span className="text-xs text-ink-400 italic">No link available</span>
+                      ) : (
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-ink-50 px-3 py-1.5 text-xs font-medium text-ink-600"
+                          title="Course access required to open this resource"
+                        >
+                          <Lock className="h-3.5 w-3.5 text-ink-400" />
+                          <span>Locked</span>
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -191,83 +286,113 @@ function CourseResourcesSection({ group, isSingleCourse, defaultOpen, typeFilter
 }
 
 export default function Resources() {
-  const [groups, setGroups] = useState(null);
+  const [courses, setCourses] = useState(null);
+  const [placementChecklist, setPlacementChecklist] = useState(null);
   const [error, setError] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
 
-  usePageMeta('Course Resources', 'Study materials, exercises, slides, and links for your authorized courses.');
+  usePageMeta('Course Resources', 'Study materials, exercises, slides, and links across all LMS courses.');
 
   useEffect(() => {
     getMyResources()
-      .then(setGroups)
+      .then((data) => {
+        if (Array.isArray(data)) {
+          setCourses(data);
+          setPlacementChecklist(null);
+        } else {
+          setCourses(data.courses || []);
+          setPlacementChecklist(data.placementChecklist || null);
+        }
+      })
       .catch((err) => setError(toErrorMessage(err)));
   }, []);
 
   // Compute total counts
   const totalResourcesCount = useMemo(() => {
-    if (!groups) return 0;
-    return groups.reduce((sum, g) => sum + (g.resources?.length || 0), 0);
-  }, [groups]);
+    if (!courses) return 0;
+    return courses.reduce((sum, g) => sum + (g.resources?.length || 0), 0);
+  }, [courses]);
+
+  const authorizedCoursesCount = useMemo(() => {
+    if (!courses) return 0;
+    return courses.filter((g) => g.isAuthorized).length;
+  }, [courses]);
+
+  const restrictedCoursesCount = useMemo(() => {
+    if (!courses) return 0;
+    return courses.filter((g) => !g.isAuthorized).length;
+  }, [courses]);
 
   if (error) return <ErrorState message={error} />;
 
-  if (!groups) {
-    return (
-      <div className="space-y-4">
-        <Skeleton className="h-20 rounded-card" />
-        <Skeleton className="h-20 rounded-card" />
-        <Skeleton className="h-20 rounded-card" />
-      </div>
-    );
-  }
-
-  // Proper Empty State if learner has no authorized courses with available resources
-  if (groups.length === 0) {
+  if (!courses) {
     return (
       <div className="space-y-6">
-        <div className="rounded-2xl border border-ink-100 bg-white p-8 text-center shadow-xs">
-          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-primary-50 text-primary-600">
-            <FileText className="h-7 w-7" />
-          </div>
-          <h3 className="mt-4 text-base font-bold text-ink-900">
-            No course study materials available yet
-          </h3>
-          <p className="mt-2 text-xs text-ink-500 max-w-md mx-auto leading-relaxed">
-            Resources are strictly linked to your authorized courses. Once you purchase or receive verified access to a course, all its study materials, PDFs, documents, and reference links will appear here dynamically.
-          </p>
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-            <Link
-              to="/courses"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-primary-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              Explore Courses
-            </Link>
-            <Link
-              to="/my-courses"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-ink-200 bg-white px-4 py-2 text-xs font-semibold text-ink-700 transition hover:bg-ink-50"
-            >
-              <BookOpen className="h-3.5 w-3.5" />
-              My Courses
-            </Link>
-          </div>
+        <Skeleton className="h-10 w-64 rounded-xl" />
+        <Skeleton className="h-28 w-full rounded-2xl" />
+        <div className="space-y-4">
+          <Skeleton className="h-20 w-full rounded-2xl" />
+          <Skeleton className="h-20 w-full rounded-2xl" />
+          <Skeleton className="h-20 w-full rounded-2xl" />
         </div>
       </div>
     );
   }
 
-  const isSingleCourse = groups.length === 1;
-
   return (
     <div className="space-y-6">
+      {/* Platform-Wide Placement Preparation Checklist Card */}
+      {placementChecklist && (
+        <div className="relative overflow-hidden rounded-2xl border border-primary-200 bg-gradient-to-r from-primary-900 via-primary-800 to-indigo-900 p-5 sm:p-6 text-white shadow-md">
+          <div className="pointer-events-none absolute right-0 top-0 -mt-10 -mr-10 h-48 w-48 rounded-full bg-white/5 blur-2xl" />
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between relative z-10">
+            <div className="flex items-start gap-4 min-w-0 flex-1">
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-white/10 text-white shadow-inner ring-1 ring-white/20">
+                <Briefcase className="h-6 w-6 text-primary-200" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2 mb-1">
+                  <h3 className="text-base sm:text-lg font-bold text-white tracking-tight">
+                    {placementChecklist.title || 'Placement Preparation Checklist'}
+                  </h3>
+                  <span className="inline-flex items-center gap-1 rounded-md bg-white/15 px-2.5 py-0.5 text-[11px] font-semibold text-primary-100 ring-1 ring-white/20">
+                    <CheckCircle2 className="h-3 w-3 text-emerald-300" />
+                    Platform-Wide · All Learners
+                  </span>
+                </div>
+                <p className="text-xs sm:text-[13px] text-primary-100/90 leading-relaxed max-w-3xl">
+                  {placementChecklist.description ||
+                    'Get job-ready with a structured placement preparation checklist covering resume preparation, technical skills, interview practice, portfolio building, communication skills and career readiness.'}
+                </p>
+              </div>
+            </div>
+
+            {placementChecklist.url && (
+              <a
+                href={safeExternalUrl(placementChecklist.url)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-white px-4 py-2.5 text-xs font-bold text-primary-900 shadow-sm transition hover:bg-primary-50 active:scale-[0.98] shrink-0"
+              >
+                <span>Open Placement Checklist</span>
+                <ExternalLink className="h-4 w-4 text-primary-700" />
+              </a>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Page Title & Search/Filter Bar */}
       <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
         <div>
           <h2 className="text-xl font-bold text-ink-900">Course Resources</h2>
           <p className="mt-0.5 text-xs text-ink-500">
-            {totalResourcesCount} study {totalResourcesCount === 1 ? 'material' : 'materials'} across {groups.length}{' '}
-            {groups.length === 1 ? 'authorized course' : 'authorized courses'}.
+            {totalResourcesCount} study {totalResourcesCount === 1 ? 'material' : 'materials'} across {courses.length}{' '}
+            {courses.length === 1 ? 'course' : 'courses'}
+            {restrictedCoursesCount > 0 &&
+              ` (${authorizedCoursesCount} enrolled, ${restrictedCoursesCount} restricted)`}
+            .
           </p>
         </div>
 
@@ -296,7 +421,7 @@ export default function Resources() {
 
           {/* Type Filter Select */}
           <div className="flex items-center gap-1 rounded-xl border border-ink-200 bg-white p-1 text-xs">
-            {['all', 'pdf', 'doc', 'slides', 'link'].map((type) => (
+            {['all', 'pdf', 'doc', 'slides', 'link', 'video'].map((type) => (
               <button
                 key={type}
                 type="button"
@@ -315,18 +440,47 @@ export default function Resources() {
       </div>
 
       {/* Courses & Resources List */}
-      <div className="space-y-4">
-        {groups.map((group, index) => (
-          <CourseResourcesSection
-            key={group.course._id}
-            group={group}
-            isSingleCourse={isSingleCourse}
-            defaultOpen={index === 0}
-            typeFilter={typeFilter}
-            searchQuery={searchQuery}
-          />
-        ))}
-      </div>
+      {courses.length === 0 ? (
+        <div className="rounded-2xl border border-ink-100 bg-white p-8 text-center shadow-xs">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-primary-50 text-primary-600">
+            <FileText className="h-7 w-7" />
+          </div>
+          <h3 className="mt-4 text-base font-bold text-ink-900">
+            No course study materials available yet
+          </h3>
+          <p className="mt-2 text-xs text-ink-500 max-w-md mx-auto leading-relaxed">
+            Course study materials, PDFs, documents, and reference links will appear here once published.
+          </p>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <Link
+              to="/courses"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-primary-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Explore Courses
+            </Link>
+            <Link
+              to="/my-courses"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-ink-200 bg-white px-4 py-2 text-xs font-semibold text-ink-700 transition hover:bg-ink-50"
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              My Courses
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {courses.map((group, index) => (
+            <CourseResourcesSection
+              key={group.course._id || group.course.id}
+              group={group}
+              defaultOpen={index === 0}
+              typeFilter={typeFilter}
+              searchQuery={searchQuery}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

@@ -38,6 +38,7 @@ const AdminLearners = lazy(() => import('./pages/admin/AdminLearners.jsx'));
 const AdminLearnerDetail = lazy(() => import('./pages/admin/AdminLearnerDetail.jsx'));
 const AdminPayments = lazy(() => import('./pages/admin/AdminPayments.jsx'));
 const AdminCourses = lazy(() => import('./pages/admin/AdminCourses.jsx'));
+const AdminResources = lazy(() => import('./pages/admin/AdminResources.jsx'));
 const AdminTasks = lazy(() => import('./pages/admin/AdminTasks.jsx'));
 const AdminEvents = lazy(() => import('./pages/admin/AdminEvents.jsx'));
 const AdminCertificates = lazy(() => import('./pages/admin/AdminCertificates.jsx'));
@@ -181,6 +182,7 @@ export default function App() {
               <Route path="learners/:id" element={<AdminLearnerDetail />} />
               <Route path="payments" element={<AdminPayments />} />
               <Route path="courses" element={<SuperAdminOnly><AdminCourses /></SuperAdminOnly>} />
+              <Route path="resources" element={<SuperAdminOnly><AdminResources /></SuperAdminOnly>} />
               <Route path="tasks" element={<AdminTasks />} />
               <Route path="events" element={<SuperAdminOnly><AdminEvents /></SuperAdminOnly>} />
               <Route path="certificates" element={<AdminCertificates />} />

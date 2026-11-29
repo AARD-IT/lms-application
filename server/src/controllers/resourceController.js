@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const Course = require('../models/Course');
+const DeviceActivation = require('../models/DeviceActivation');
 const Resource = require('../models/Resource');
 const ResourceAccess = require('../models/ResourceAccess');
 const { courseAccessFor, grantedCourseIds } = require('../services/enrolmentService');
@@ -61,11 +62,57 @@ async function getResourceById(req, res, next) {
       return res.status(404).json({ error: 'Resource not found' });
     }
 
+    const isStaff = req.user.role === 'admin';
+    if (isStaff) {
+      return res.json(resource);
+    }
+
+    // Platform-wide Placement Preparation Checklist: accessible to all authenticated learners
+    if (
+      resource.isPlacementChecklist ||
+      resource.category === 'Placement Preparation Checklist' ||
+      /Placement Preparation Checklist/i.test(resource.title || '')
+    ) {
+      return res.json(resource);
+    }
+
+    // Global resource authorization
+    if (resource.isGlobal || !resource.courseId) {
+      if (resource.visibility === 'admin_only') {
+        return res.status(403).json({
+          error: 'This resource is restricted to administrators.',
+          code: 'ADMIN_ACCESS_REQUIRED',
+        });
+      }
+      if (resource.visibility === 'enrolled_only') {
+        const authorizedIds = await grantedCourseIds(req.user._id);
+        const hasActiveCourse = Boolean(req.user.fullAccess || authorizedIds.length > 0);
+        if (!hasActiveCourse) {
+          return res.status(403).json({
+            error: 'Enrollment in at least one course is required to access this resource.',
+            code: 'ENROLLMENT_REQUIRED',
+          });
+        }
+      } else if (resource.visibility === 'restricted' && !req.user.fullAccess) {
+        return res.status(403).json({
+          error: 'Special authorization required to open this global resource.',
+          code: 'RESTRICTED_RESOURCE',
+        });
+      }
+      return res.json(resource);
+    }
+
+    // Course-specific resource authorization
     const courseId = resource.courseId?._id || resource.courseId;
     const access = await courseAccessFor(req.user, courseId);
     if (!access.allowed) {
       return res.status(403).json({
-        error: 'You do not have access to this course resource.',
+        error:
+          access.reason === 'suspended'
+            ? 'Your access to this course is suspended'
+            : access.reason === 'expired'
+            ? 'Your access to this course has expired'
+            : 'You do not have access to this course resource.',
         code: 'COURSE_ACCESS_REQUIRED',
       });
     }
@@ -77,8 +124,13 @@ async function getResourceById(req, res, next) {
 }
 
 /**
- * GET /api/resources/mine — every material this learner can open, grouped by course.
- * Strictly course-specific: students only see resources from their authorized courses.
+ * GET /api/resources/mine — all published courses and platform-wide placement checklist.
+ * Displays all published LMS courses dynamically.
+ * Access control is strictly enforced on the backend:
+ * - Authorized courses provide full resource data (including protected URLs).
+ * - Unauthorized courses return safe preview metadata (title, description, type, count)
+ *   while completely omitting protected URLs, along with an enrollment/payment CTA.
+ * - Dedicated Placement Preparation Checklist is accessible to all authenticated learners.
  */
 async function listMine(req, res, next) {
   try {
@@ -86,45 +138,67 @@ async function listMine(req, res, next) {
     const isStaff = user.role === 'admin';
     const hasFullAccess = Boolean(user.fullAccess);
 
-    let authorizedCourseIds = [];
+    // 1. Fetch Platform-wide Placement Preparation Checklist
+    let placementChecklist = await Resource.findOne({
+      $or: [
+        { isPlacementChecklist: true },
+        { category: 'Placement Preparation Checklist' },
+        { title: /Placement Preparation Checklist/i },
+      ],
+    }).sort({ updatedAt: -1 });
 
-    if (isStaff) {
-      // Staff can view all courses
-      const allCourses = await Course.find().select('_id');
-      authorizedCourseIds = allCourses.map((c) => c._id);
-    } else if (hasFullAccess) {
-      // Full Access covers all published courses
-      const allPublished = await Course.find({ published: { $ne: false } }).select('_id');
-      authorizedCourseIds = allPublished.map((c) => c._id);
-    } else {
-      // Student: dynamically fetch verified authorized course IDs from database
-      const grantedIds = await grantedCourseIds(user._id);
-
-      // Validate each course grant with courseAccessFor to ensure no suspended/expired courses leak
-      const accessChecks = await Promise.all(
-        grantedIds.map(async (cId) => {
-          const access = await courseAccessFor(user, cId);
-          return access.allowed ? cId : null;
-        })
-      );
-      authorizedCourseIds = accessChecks.filter(Boolean);
+    if (!placementChecklist) {
+      try {
+        placementChecklist = await Resource.create({
+          title: 'Placement Preparation Checklist',
+          description:
+            'Get job-ready with a structured placement preparation checklist covering resume preparation, technical skills, interview practice, portfolio building, communication skills and career readiness.',
+          url: 'https://drive.google.com/file/d/1PlacementPreparationChecklistGuide/view?usp=sharing',
+          type: 'link',
+          category: 'Placement Preparation Checklist',
+          visibility: 'all_learners',
+          isGlobal: true,
+          isPlacementChecklist: true,
+        });
+      } catch (_e) {
+        // Fallback if concurrent insert
+        placementChecklist = await Resource.findOne({
+          $or: [
+            { isPlacementChecklist: true },
+            { category: 'Placement Preparation Checklist' },
+            { title: /Placement Preparation Checklist/i },
+          ],
+        });
+      }
     }
 
-    if (!authorizedCourseIds.length) {
-      return res.json([]);
+    let placementChecklistData = null;
+    if (placementChecklist) {
+      placementChecklistData = {
+        _id: placementChecklist._id,
+        id: placementChecklist._id,
+        title: placementChecklist.title,
+        description: placementChecklist.description,
+        url: placementChecklist.url, // Accessible to all authenticated learners
+        type: placementChecklist.type,
+        category: placementChecklist.category,
+        isPlacementChecklist: true,
+        updatedAt: placementChecklist.updatedAt,
+      };
     }
 
-    // Fetch only authorized courses
-    const courseFilter = { _id: { $in: authorizedCourseIds } };
-    if (!isStaff) courseFilter.published = { $ne: false };
-
+    // 2. Fetch all published courses (or all courses for staff)
+    const courseFilter = isStaff ? {} : { published: { $ne: false } };
     const courses = await Course.find(courseFilter)
-      .select('title thumbnail accent category')
+      .select('title slug description thumbnail accent category price level hours lessons published')
       .sort({ createdAt: 1 });
 
-    // Fetch ONLY resources belonging to authorized courses
+    // Fetch resources belonging to these published courses
+    const courseIds = courses.map((c) => c._id);
     const resources = await Resource.find({
-      courseId: { $in: courses.map((c) => c._id) },
+      courseId: { $in: courseIds },
+      isGlobal: { $ne: true },
+      isPlacementChecklist: { $ne: true },
     }).sort({ createdAt: 1 });
 
     const byCourse = new Map();
@@ -134,40 +208,91 @@ async function listMine(req, res, next) {
       byCourse.get(key).push(resource);
     }
 
-    // Group resources by course; include courses that have study materials
-    const groups = courses
-      .map((course) => {
+    // Build course-resource groups
+    const courseGroups = await Promise.all(
+      courses.map(async (course) => {
         const key = String(course._id);
         const courseResources = byCourse.get(key) || [];
+
+        // Dynamic centralized access check: supports manual admin grant, razorpay payment,
+        // PIN/package activation, fullAccess, or staff
+        const accessCheck = await courseAccessFor(user, course._id);
+        const isAuthorized = Boolean(accessCheck.allowed);
+
+        let restriction = null;
+        if (!isAuthorized) {
+          restriction = {
+            reason: 'course_unauthorized',
+            message: 'Complete the course enrollment and payment to unlock the study materials.',
+            ctaType: 'enroll_now',
+            ctaLabel: 'Enroll Now',
+            ctaLink: `/courses/${course.slug || course._id}`,
+          };
+        }
+
+        // Strict Backend Security:
+        // For authorized courses: provide full resource records including protected URL
+        // For unauthorized courses: return safe preview metadata, strictly omitting URL
+        const safeResources = isAuthorized
+          ? courseResources
+          : courseResources.map((r) => ({
+              _id: r._id,
+              id: r._id,
+              courseId: r.courseId,
+              title: r.title,
+              description: r.description || '',
+              type: r.type,
+              category: r.category || 'General',
+              restricted: true,
+              createdAt: r.createdAt,
+            }));
+
         return {
           course: {
             _id: course._id,
+            id: course._id,
             title: course.title,
+            slug: course.slug,
+            description: course.description || '',
             thumbnail: course.thumbnail,
             accent: course.accent,
             category: course.category,
+            price: course.price,
+            level: course.level || 'All Levels',
+            hours: course.hours || 0,
+            lessonCount: Array.isArray(course.lessons) ? course.lessons.length : 0,
           },
-          access: isStaff || hasFullAccess ? 'full' : 'course',
-          resources: courseResources,
+          access: isAuthorized ? (isStaff || hasFullAccess ? 'full' : 'course') : 'restricted',
+          isAuthorized,
+          restriction,
+          resources: safeResources,
+          totalCount: courseResources.length,
         };
       })
-      .filter((group) => group.resources.length > 0);
+    );
 
-    res.json(groups);
+    res.json({
+      courses: courseGroups,
+      placementChecklist: placementChecklistData,
+    });
   } catch (err) {
     next(err);
   }
 }
 
-/** GET /api/admin/resources — every material, for the per-learner picker. */
+/** GET /api/admin/resources — all materials (course-specific + global) for Resource Library */
 async function listAll(_req, res, next) {
   try {
-    const resources = await Resource.find().populate('courseId', 'title').sort({ courseId: 1, createdAt: 1 });
+    const resources = await Resource.find().populate('courseId', 'title slug').sort({ createdAt: -1 });
     res.json(
       resources.map((r) => ({
         ...r.toJSON(),
-        courseId: r.courseId?._id || r.courseId,
-        courseTitle: r.courseId?.title || 'Deleted course',
+        courseId: r.courseId?._id || r.courseId || null,
+        courseTitle: r.courseId?.title || (r.isGlobal || !r.courseId ? 'Global Resource (All LMS)' : 'None'),
+        courseSlug: r.courseId?.slug || null,
+        isGlobal: Boolean(r.isGlobal || !r.courseId),
+        visibility: r.visibility || 'all_learners',
+        category: r.category || 'General',
       }))
     );
   } catch (err) {
