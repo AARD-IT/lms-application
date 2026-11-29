@@ -211,13 +211,54 @@ async function getMe(req, res, next) {
   }
 }
 
+/** Validates that a string is a well-formed Google Drive or Google Docs link */
+function isValidDriveUrl(url) {
+  if (!url) return true;
+  const trimmed = String(url).trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    return /^(drive|docs|colab\.research)\.google\.com$/i.test(parsed.hostname.replace(/^www\./, ''));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * PUT /api/auth/complete-profile
- * Learner submits required personal details during initial onboarding.
+ * Learner submits comprehensive personal, contact, educational, employment,
+ * career gap, document (Drive links) and objective details during onboarding.
  */
 async function completeProfile(req, res, next) {
   try {
-    const { name, phone, city, education, headline, bio } = req.body || {};
+    const {
+      name,
+      phone,
+      phone2,
+      age,
+      city,
+      country,
+      education,
+      headline,
+      bio,
+      learningObjectives,
+      workingProfession,
+      currentDesignation,
+      employmentStatus,
+      hasCareerGap,
+      careerGapDuration,
+      careerGapReason,
+      currentCompany,
+      joiningDate,
+      currentCtc,
+      previousCompany,
+      previousDesignation,
+      resumeUrl,
+      paymentReceiptUrl,
+      paymentReceiptNotes,
+    } = req.body || {};
+
     if (!req.user) {
       return res.status(401).json({ error: 'Authentication required' });
     }
@@ -225,6 +266,30 @@ async function completeProfile(req, res, next) {
     if (!phone || !String(phone).trim()) {
       return res.status(400).json({ error: 'Phone number is required' });
     }
+    const cleanPhone = String(phone).trim();
+    if (!/^[+\d][\d\s-]{6,19}$/.test(cleanPhone)) {
+      return res.status(400).json({ error: 'Please enter a valid contact phone number' });
+    }
+
+    if (phone2 && String(phone2).trim()) {
+      const cleanPhone2 = String(phone2).trim();
+      if (!/^[+\d][\d\s-]{6,19}$/.test(cleanPhone2)) {
+        return res.status(400).json({ error: 'Please enter a valid secondary phone number' });
+      }
+      req.user.phone2 = cleanPhone2.slice(0, 20);
+    } else if (phone2 !== undefined) {
+      req.user.phone2 = '';
+    }
+
+    if (age === undefined || age === null || String(age).trim() === '') {
+      return res.status(400).json({ error: 'Age is required' });
+    }
+    const parsedAge = Number(age);
+    if (isNaN(parsedAge) || parsedAge < 16 || parsedAge > 100) {
+      return res.status(400).json({ error: 'Please enter a valid age between 16 and 100' });
+    }
+    req.user.age = parsedAge;
+
     if (!city || !String(city).trim()) {
       return res.status(400).json({ error: 'City / location is required' });
     }
@@ -232,24 +297,66 @@ async function completeProfile(req, res, next) {
       return res.status(400).json({ error: 'Educational background is required' });
     }
 
+    // Google Drive Link Validations
+    if (resumeUrl && String(resumeUrl).trim()) {
+      const trimmedResume = String(resumeUrl).trim();
+      if (!isValidDriveUrl(trimmedResume)) {
+        return res.status(400).json({ error: 'Resume link must be a valid Google Drive URL (https://drive.google.com/...)' });
+      }
+      req.user.resumeUrl = trimmedResume;
+    } else if (resumeUrl !== undefined) {
+      req.user.resumeUrl = '';
+    }
+
+    if (paymentReceiptUrl && String(paymentReceiptUrl).trim()) {
+      const trimmedReceipt = String(paymentReceiptUrl).trim();
+      if (!isValidDriveUrl(trimmedReceipt)) {
+        return res.status(400).json({ error: 'Payment receipt link must be a valid Google Drive URL (https://drive.google.com/...)' });
+      }
+      req.user.paymentReceiptUrl = trimmedReceipt;
+    } else if (paymentReceiptUrl !== undefined) {
+      req.user.paymentReceiptUrl = '';
+    }
+
     if (name && String(name).trim()) {
       req.user.name = String(name).trim().slice(0, 80);
     }
-    req.user.phone = String(phone).trim().slice(0, 20);
+    req.user.phone = cleanPhone.slice(0, 20);
     req.user.city = String(city).trim().slice(0, 80);
+    req.user.country = country && String(country).trim() ? String(country).trim().slice(0, 80) : req.user.country || 'India';
     req.user.education = String(education).trim().slice(0, 120);
+
+    if (workingProfession !== undefined) req.user.workingProfession = String(workingProfession).trim().slice(0, 120);
+    if (currentDesignation !== undefined) req.user.currentDesignation = String(currentDesignation).trim().slice(0, 120);
+    if (employmentStatus !== undefined) req.user.employmentStatus = String(employmentStatus).trim().slice(0, 40) || 'Fresher';
+    if (hasCareerGap !== undefined) req.user.hasCareerGap = Boolean(hasCareerGap);
+    if (careerGapDuration !== undefined) req.user.careerGapDuration = String(careerGapDuration).trim().slice(0, 80);
+    if (careerGapReason !== undefined) req.user.careerGapReason = String(careerGapReason).trim().slice(0, 500);
+
+    if (currentCompany !== undefined) req.user.currentCompany = String(currentCompany).trim().slice(0, 120);
+    if (joiningDate !== undefined) req.user.joiningDate = joiningDate ? new Date(joiningDate) : null;
+    if (currentCtc !== undefined) req.user.currentCtc = String(currentCtc).trim().slice(0, 60);
+
+    if (previousCompany !== undefined) req.user.previousCompany = String(previousCompany).trim().slice(0, 120);
+    if (previousDesignation !== undefined) req.user.previousDesignation = String(previousDesignation).trim().slice(0, 120);
+
+    if (paymentReceiptNotes !== undefined) req.user.paymentReceiptNotes = String(paymentReceiptNotes).trim().slice(0, 500);
+    if (learningObjectives !== undefined) req.user.learningObjectives = String(learningObjectives).trim().slice(0, 1000);
     if (headline !== undefined) req.user.headline = String(headline).trim().slice(0, 120);
     if (bio !== undefined) req.user.bio = String(bio).trim().slice(0, 1000);
+
     req.user.profileCompleted = true;
-    req.user.onboardingSubmittedAt = new Date();
+    req.user.profileCompletedAt = req.user.profileCompletedAt || new Date();
+    req.user.onboardingSubmittedAt = req.user.onboardingSubmittedAt || new Date();
     await req.user.save();
 
-    // Update DeviceActivation onboarding details timestamp
+    // Update DeviceActivation onboarding details timestamp & metadata
     await DeviceActivation.findOneAndUpdate(
       { studentId: req.user._id },
       {
         $set: {
           onboardingDetailsSubmittedAt: new Date(),
+          ...(req.user.paymentReceiptUrl ? { paymentReceiptUrl: req.user.paymentReceiptUrl } : {}),
         },
         $setOnInsert: {
           studentId: req.user._id,
@@ -266,14 +373,14 @@ async function completeProfile(req, res, next) {
       {
         type: 'learner_registered',
         title: 'New Learner Onboarding Submitted',
-        message: `${req.user.name} (${req.user.email}) completed personal details. Payment verification pending.`,
-        link: `/admin/learners/${req.user._id}?tab=activation`,
+        message: `${req.user.name} (${req.user.email}) submitted comprehensive onboarding profile. Payment verification pending.`,
+        link: `/admin/learners/${req.user._id}?tab=profile`,
       },
       { setting: 'admin.learnerRegistered' }
     );
 
     res.json({
-      message: 'Personal details saved successfully. Please wait for payment verification and activation PIN.',
+      message: 'Comprehensive profile saved successfully. Please wait for payment verification and activation PIN.',
       student: req.user,
     });
   } catch (err) {
@@ -285,13 +392,58 @@ async function completeProfile(req, res, next) {
 async function updateMe(req, res, next) {
   try {
     const body = req.body || {};
-    const limits = { name: 80, phone: 20, city: 80, education: 120, headline: 120, bio: 1000 };
+    const textLimits = {
+      name: 80,
+      phone: 20,
+      phone2: 20,
+      city: 80,
+      country: 80,
+      education: 120,
+      headline: 120,
+      bio: 1000,
+      learningObjectives: 1000,
+      workingProfession: 120,
+      currentDesignation: 120,
+      employmentStatus: 40,
+      careerGapDuration: 80,
+      careerGapReason: 500,
+      currentCompany: 120,
+      currentCtc: 60,
+      previousCompany: 120,
+      previousDesignation: 120,
+      paymentReceiptNotes: 500,
+    };
 
-    for (const [field, max] of Object.entries(limits)) {
+    for (const [field, max] of Object.entries(textLimits)) {
       if (body[field] === undefined) continue;
       const value = String(body[field]).trim().slice(0, max);
       if (field === 'name' && !value) return res.status(400).json({ error: 'Name cannot be empty' });
       req.user[field] = value;
+    }
+
+    if (body.age !== undefined && body.age !== null && String(body.age).trim() !== '') {
+      const ageNum = Number(body.age);
+      if (!isNaN(ageNum) && ageNum >= 16 && ageNum <= 100) req.user.age = ageNum;
+    }
+    if (body.hasCareerGap !== undefined) {
+      req.user.hasCareerGap = Boolean(body.hasCareerGap);
+    }
+    if (body.joiningDate !== undefined) {
+      req.user.joiningDate = body.joiningDate ? new Date(body.joiningDate) : null;
+    }
+    if (body.resumeUrl !== undefined) {
+      const url = String(body.resumeUrl).trim();
+      if (url && !isValidDriveUrl(url)) {
+        return res.status(400).json({ error: 'Resume link must be a valid Google Drive URL (https://drive.google.com/...)' });
+      }
+      req.user.resumeUrl = url;
+    }
+    if (body.paymentReceiptUrl !== undefined) {
+      const url = String(body.paymentReceiptUrl).trim();
+      if (url && !isValidDriveUrl(url)) {
+        return res.status(400).json({ error: 'Payment receipt link must be a valid Google Drive URL (https://drive.google.com/...)' });
+      }
+      req.user.paymentReceiptUrl = url;
     }
 
     if (body.profileCompleted !== undefined) {

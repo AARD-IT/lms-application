@@ -5,13 +5,20 @@ import {
   ArrowLeft,
   Award,
   BookOpen,
+  Briefcase,
+  Building2,
+  Calendar,
+  CheckCircle2,
   ClipboardList,
   Copy,
   CreditCard,
   ExternalLink,
+  FileText,
   FolderOpen,
+  Globe,
   GraduationCap,
   KeyRound,
+  Lock,
   Mail,
   MapPin,
   PauseCircle,
@@ -20,6 +27,7 @@ import {
   ShieldAlert,
   ShieldOff,
   ShieldCheck,
+  Sparkles,
   Trash2,
   User,
 } from 'lucide-react';
@@ -424,6 +432,11 @@ export default function AdminLearnerDetail() {
 
   const tabs = [
     {
+      value: 'profile',
+      label: 'Learner Profile & Onboarding',
+      icon: User,
+    },
+    {
       value: 'activation',
       label: 'Device Activation & PIN',
       icon: KeyRound,
@@ -497,6 +510,15 @@ export default function AdminLearnerDetail() {
                 >
                   <Mail className="h-4 w-4" aria-hidden="true" />
                   Email reset link
+                </Button>
+
+                <Button
+                  size="sm"
+                  variant={tab === 'profile' ? 'primary' : 'secondary'}
+                  onClick={() => setTab('profile')}
+                >
+                  <User className="h-4 w-4" aria-hidden="true" />
+                  Onboarding Profile
                 </Button>
 
                 <Button
@@ -595,19 +617,43 @@ export default function AdminLearnerDetail() {
 
             <Detail icon={Phone} label="Phone">
               {learner.phone ? (
-                <a
-                  href={`tel:${learner.phone}`}
-                  className="hover:text-primary-700"
-                >
-                  {learner.phone}
-                </a>
+                <div>
+                  <a
+                    href={`tel:${learner.phone}`}
+                    className="hover:text-primary-700 font-medium"
+                  >
+                    {learner.phone}
+                  </a>
+                  {learner.phone2 && (
+                    <span className="block text-[11px] text-ink-500">
+                      Alt:{' '}
+                      <a
+                        href={`tel:${learner.phone2}`}
+                        className="hover:text-primary-700"
+                      >
+                        {learner.phone2}
+                      </a>
+                    </span>
+                  )}
+                </div>
               ) : (
                 'Not provided'
               )}
             </Detail>
 
-            <Detail icon={MapPin} label="City">
-              {learner.city || 'Not provided'}
+            <Detail icon={MapPin} label="Location">
+              {learner.city || learner.country ? (
+                <span>
+                  {[learner.city, learner.country].filter(Boolean).join(', ')}
+                </span>
+              ) : (
+                'Not provided'
+              )}
+              {learner.age ? (
+                <span className="block text-[11px] text-ink-500">
+                  Age: {learner.age} yrs
+                </span>
+              ) : null}
             </Detail>
 
             <Detail icon={User} label="Joined">
@@ -655,6 +701,423 @@ export default function AdminLearnerDetail() {
       </section>
 
       <AdminTabs tabs={tabs} value={tab} onChange={setTab} />
+
+      {/* --- learner profile & onboarding --------------------------------- */}
+      {tab === 'profile' && (
+        <div className="space-y-6">
+          {/* Status banner */}
+          <div
+            className={`flex flex-col gap-3 rounded-2xl border p-4 sm:flex-row sm:items-center sm:justify-between ${
+              learner.profileCompleted
+                ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+                : 'border-amber-200 bg-amber-50/70 text-amber-950'
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              {learner.profileCompleted ? (
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-sm">
+                  <CheckCircle2 className="h-5 w-5" />
+                </div>
+              ) : (
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-white shadow-sm">
+                  <ShieldAlert className="h-5 w-5" />
+                </div>
+              )}
+              <div>
+                <h3 className="text-sm font-semibold">
+                  {learner.profileCompleted
+                    ? 'Learner Onboarding Profile Completed'
+                    : 'Onboarding Profile Pending / Incomplete'}
+                </h3>
+                <p className="text-xs text-ink-600">
+                  {learner.profileCompleted
+                    ? `Personal, educational, professional, and verification details submitted on ${formatDate(
+                        learner.profileCompletedAt || learner.updatedAt,
+                        true
+                      )}.`
+                    : 'The learner has registered but has not yet completed the full 6-step onboarding profile.'}
+                </p>
+              </div>
+            </div>
+            {learner.profileCompleted && (
+              <span className="inline-flex items-center rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-800">
+                Verified Onboarding
+              </span>
+            )}
+          </div>
+
+          <div className="grid gap-6 lg:grid-cols-2">
+            {/* 1. Personal & Contact Information */}
+            <Panel icon={User} title="1. Personal & Contact Information">
+              <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Detail icon={User} label="Full Name">
+                  {learner.name || 'Not provided'}
+                </Detail>
+                <Detail icon={Mail} label="Registered Email (Read-only)">
+                  <a
+                    href={`mailto:${learner.email}`}
+                    className="text-primary-700 hover:underline"
+                  >
+                    {learner.email}
+                  </a>
+                </Detail>
+                <Detail icon={Phone} label="Primary Phone (Phone 1)">
+                  {learner.phone ? (
+                    <a
+                      href={`tel:${learner.phone}`}
+                      className="text-primary-700 hover:underline font-medium"
+                    >
+                      {learner.phone}
+                    </a>
+                  ) : (
+                    'Not provided'
+                  )}
+                </Detail>
+                <Detail icon={Phone} label="Secondary Phone (Phone 2)">
+                  {learner.phone2 ? (
+                    <a
+                      href={`tel:${learner.phone2}`}
+                      className="text-primary-700 hover:underline"
+                    >
+                      {learner.phone2}
+                    </a>
+                  ) : (
+                    <span className="text-ink-400 italic">None provided</span>
+                  )}
+                </Detail>
+                <Detail icon={Calendar} label="Age">
+                  {learner.age ? `${learner.age} years old` : 'Not provided'}
+                </Detail>
+                <Detail icon={MapPin} label="City">
+                  {learner.city || 'Not provided'}
+                </Detail>
+                <Detail icon={Globe} label="Country">
+                  {learner.country || 'India'}
+                </Detail>
+                <Detail icon={Calendar} label="Account Created">
+                  {formatDate(learner.createdAt, true)}
+                </Detail>
+              </dl>
+            </Panel>
+
+            {/* 2. Educational Background */}
+            <Panel icon={GraduationCap} title="2. Educational Background">
+              <div className="space-y-4">
+                <Detail icon={GraduationCap} label="Highest Qualification / Degree">
+                  <span className="font-semibold text-ink-900">
+                    {learner.education || 'Not specified'}
+                  </span>
+                </Detail>
+                <div className="rounded-xl border border-ink-100 bg-ink-50/60 p-3.5 text-xs text-ink-600">
+                  <p>
+                    Educational background helps instructors and mentors tailor curriculum pacing, project assignments, and interview preparation tracks.
+                  </p>
+                </div>
+              </div>
+            </Panel>
+
+            {/* 3. Professional Status & Career Background */}
+            <Panel icon={Briefcase} title="3. Professional Status & Background">
+              <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Detail icon={Briefcase} label="Working Profession">
+                  {learner.workingProfession || 'Not specified'}
+                </Detail>
+                <Detail icon={User} label="Current Designation">
+                  {learner.currentDesignation || 'Not specified'}
+                </Detail>
+                <Detail icon={Briefcase} label="Employment Status">
+                  <span className="inline-flex items-center rounded-lg bg-primary-50 px-2.5 py-1 text-xs font-semibold text-primary-800 capitalize">
+                    {learner.employmentStatus
+                      ? learner.employmentStatus.replace('_', ' ')
+                      : 'Not specified'}
+                  </span>
+                </Detail>
+                <Detail icon={Calendar} label="Career Gap">
+                  <span
+                    className={`inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-semibold ${
+                      learner.hasCareerGap
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {learner.hasCareerGap ? 'Yes' : 'No'}
+                  </span>
+                </Detail>
+              </dl>
+              {learner.hasCareerGap && (
+                <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 text-xs text-amber-900 space-y-1.5">
+                  <p>
+                    <strong>Gap Duration:</strong>{' '}
+                    {learner.careerGapDuration || 'Not specified'}
+                  </p>
+                  {learner.careerGapReason && (
+                    <p>
+                      <strong>Reason for Gap:</strong> {learner.careerGapReason}
+                    </p>
+                  )}
+                </div>
+              )}
+            </Panel>
+
+            {/* 4. Detailed Employment Information */}
+            <Panel icon={Building2} title="4. Employment History & Compensation">
+              {learner.employmentStatus === 'Currently Employed' ||
+              learner.employmentStatus === 'employed' ? (
+                <div className="space-y-4">
+                  <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <Detail icon={Building2} label="Current Company">
+                      {learner.currentCompany || 'Not provided'}
+                    </Detail>
+                    <Detail icon={Briefcase} label="Designation / Role">
+                      {learner.currentDesignation || 'Not provided'}
+                    </Detail>
+                    <Detail icon={Calendar} label="Joining Date">
+                      {learner.joiningDate
+                        ? formatDate(learner.joiningDate)
+                        : 'Not provided'}
+                    </Detail>
+                    <Detail icon={Lock} label="Current CTC (Admin Only)">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-ink-900">
+                          {learner.currentCtc
+                            ? `₹${learner.currentCtc} LPA`
+                            : 'Not provided'}
+                        </span>
+                        <span
+                          className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800"
+                          title="Confidential compensation data restricted to Admins"
+                        >
+                          <Lock className="h-2.5 w-2.5" /> Confidential
+                        </span>
+                      </div>
+                    </Detail>
+                  </dl>
+                </div>
+              ) : learner.employmentStatus === 'Unemployed' ||
+                learner.employmentStatus === 'Career Break' ||
+                learner.employmentStatus === 'unemployed' ||
+                learner.employmentStatus === 'break' ? (
+                <div className="space-y-4">
+                  <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <Detail icon={Building2} label="Previous Company">
+                      {learner.previousCompany || 'Not provided'}
+                    </Detail>
+                    <Detail icon={Briefcase} label="Previous Designation">
+                      {learner.previousDesignation || 'Not provided'}
+                    </Detail>
+                  </dl>
+                </div>
+              ) : learner.employmentStatus === 'Fresher' ||
+                learner.employmentStatus === 'fresher' ? (
+                <div className="rounded-xl border border-ink-100 bg-ink-50 p-4 text-xs text-ink-600">
+                  <p className="font-semibold text-ink-800">Fresher Account</p>
+                  <p className="mt-1">
+                    Learner is a recent graduate or student entering the industry. No prior corporate experience recorded.
+                  </p>
+                </div>
+              ) : (
+                <p className="text-xs text-ink-500 italic">
+                  No specific employment history records submitted.
+                </p>
+              )}
+            </Panel>
+
+            {/* 5. Documents & Verification */}
+            <Panel
+              icon={FileText}
+              title="5. Documents & Verification Links"
+              className="lg:col-span-2"
+            >
+              <div className="grid gap-4 md:grid-cols-2">
+                {/* Resume Card */}
+                <div className="flex flex-col justify-between rounded-xl border border-ink-200 bg-white p-4 shadow-sm">
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <FileText className="h-4 w-4 text-primary-600" />
+                        <h4 className="text-xs font-semibold text-ink-900">
+                          Learner Resume / CV
+                        </h4>
+                      </div>
+                      {learner.resumeUrl ? (
+                        <span className="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                          Submitted
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded-full bg-ink-100 px-2 py-0.5 text-[11px] font-semibold text-ink-600">
+                          Not Provided
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-2 text-xs text-ink-500">
+                      Google Drive link to learner&apos;s updated resume for placement &amp; mentorship evaluation.
+                    </p>
+                    {learner.resumeUrl && (
+                      <p className="mt-2 truncate font-mono text-[11px] text-ink-600 bg-ink-50 rounded p-1.5 border border-ink-100">
+                        {learner.resumeUrl}
+                      </p>
+                    )}
+                  </div>
+                  <div className="mt-4 flex flex-wrap items-center gap-2 pt-2 border-t border-ink-100">
+                    {learner.resumeUrl ? (
+                      <>
+                        <a
+                          href={learner.resumeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-primary-700"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          Open Resume in Drive
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(learner.resumeUrl);
+                            flash.success('Resume link copied to clipboard.');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-ink-50"
+                        >
+                          <Copy className="h-3 w-3" />
+                          Copy Link
+                        </button>
+                      </>
+                    ) : (
+                      <span className="text-xs text-ink-400 italic">
+                        No resume URL uploaded yet
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Payment Receipt Card */}
+                <div className="flex flex-col justify-between rounded-xl border border-ink-200 bg-white p-4 shadow-sm">
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <CreditCard className="h-4 w-4 text-emerald-600" />
+                        <h4 className="text-xs font-semibold text-ink-900">
+                          Payment Receipt / Proof
+                        </h4>
+                      </div>
+                      {learner.paymentReceiptUrl ? (
+                        <span className="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                          Submitted
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded-full bg-ink-100 px-2 py-0.5 text-[11px] font-semibold text-ink-600">
+                          None Uploaded
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-2 text-xs text-ink-500">
+                      Payment screenshot or invoice Drive link submitted by learner for payment verification.
+                    </p>
+                    {learner.paymentReceiptUrl && (
+                      <p className="mt-2 truncate font-mono text-[11px] text-ink-600 bg-ink-50 rounded p-1.5 border border-ink-100">
+                        {learner.paymentReceiptUrl}
+                      </p>
+                    )}
+                    {learner.paymentReceiptNotes && (
+                      <div className="mt-2 rounded-lg bg-ink-50 p-2 text-xs text-ink-700 border border-ink-100">
+                        <strong>Learner Notes:</strong> {learner.paymentReceiptNotes}
+                      </div>
+                    )}
+                  </div>
+                  <div className="mt-4 flex flex-wrap items-center gap-2 pt-2 border-t border-ink-100">
+                    {learner.paymentReceiptUrl ? (
+                      <>
+                        <a
+                          href={learner.paymentReceiptUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          View Receipt in Drive
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(
+                              learner.paymentReceiptUrl
+                            );
+                            flash.success(
+                              'Payment receipt link copied to clipboard.'
+                            );
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-ink-50"
+                        >
+                          <Copy className="h-3 w-3" />
+                          Copy Link
+                        </button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setTab('activation')}
+                          className="text-xs"
+                        >
+                          <KeyRound className="h-3.5 w-3.5 mr-1" />
+                          Verify &amp; Issue PIN
+                        </Button>
+                      </>
+                    ) : (
+                      <span className="text-xs text-ink-400 italic">
+                        No receipt submitted
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/70 p-3.5 text-xs text-sky-950 flex items-start gap-2.5">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-sky-600 mt-0.5" />
+                <p>
+                  <strong>Admin Payment Notice:</strong> Submitting a receipt link does not automatically activate device PINs or grant course authorization. After verifying the bank/UPI transaction proof, open the <strong>Device Activation &amp; PIN</strong> tab to select the package and generate the learner&apos;s single-use activation PIN.
+                </p>
+              </div>
+            </Panel>
+
+            {/* 6. Learning Goals & Aspirations */}
+            <Panel
+              icon={Sparkles}
+              title="6. Learning Goals & Aspirations"
+              className="lg:col-span-2"
+            >
+              <div className="space-y-4">
+                <div>
+                  <h4 className="text-xs font-semibold text-ink-700">
+                    Career Headline / Target Role
+                  </h4>
+                  <p className="mt-1 text-sm font-medium text-ink-900">
+                    {learner.headline || 'Not specified'}
+                  </p>
+                </div>
+                {learner.learningObjectives && (
+                  <div>
+                    <h4 className="text-xs font-semibold text-ink-700">
+                      Learning Objectives &amp; Expectations
+                    </h4>
+                    <p className="mt-1 whitespace-pre-line rounded-xl bg-ink-50 p-3.5 text-xs leading-relaxed text-ink-800 border border-ink-100">
+                      {learner.learningObjectives}
+                    </p>
+                  </div>
+                )}
+                {learner.bio && (
+                  <div>
+                    <h4 className="text-xs font-semibold text-ink-700">
+                      Learner Bio
+                    </h4>
+                    <p className="mt-1 whitespace-pre-line rounded-xl bg-ink-50 p-3.5 text-xs leading-relaxed text-ink-800 border border-ink-100">
+                      {learner.bio}
+                    </p>
+                  </div>
+                )}
+              </div>
+            </Panel>
+          </div>
+        </div>
+      )}
 
       {/* --- device activation & PIN ---------------------------------------- */}
       {tab === 'activation' && (

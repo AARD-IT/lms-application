@@ -20,11 +20,51 @@ const userSchema = new mongoose.Schema(
 
     // --- profile / contact -------------------------------------------------
     phone: { type: String, default: '', trim: true },
+    phone2: { type: String, default: '', trim: true },
+    age: { type: Number, min: 1, max: 120 },
     city: { type: String, default: '', trim: true },
+    country: { type: String, default: 'India', trim: true },
     education: { type: String, default: '', trim: true },
     headline: { type: String, default: '', trim: true },
     bio: { type: String, default: '', trim: true },
+    learningObjectives: { type: String, default: '', trim: true },
+
+    // --- professional & employment details ---------------------------------
+    workingProfession: { type: String, default: '', trim: true },
+    currentDesignation: { type: String, default: '', trim: true },
+    employmentStatus: {
+      type: String,
+      enum: [
+        'Fresher',
+        'Currently Employed',
+        'Unemployed',
+        'Career Break',
+        'Other',
+        'employed',
+        'unemployed',
+        'break',
+        'fresher',
+        'other',
+        '',
+      ],
+      default: 'Fresher',
+    },
+    hasCareerGap: { type: Boolean, default: false },
+    careerGapDuration: { type: String, default: '', trim: true },
+    careerGapReason: { type: String, default: '', trim: true },
+    currentCompany: { type: String, default: '', trim: true },
+    joiningDate: { type: Date, default: null },
+    currentCtc: { type: String, default: '', trim: true },
+    previousCompany: { type: String, default: '', trim: true },
+    previousDesignation: { type: String, default: '', trim: true },
+
+    // --- documents (Google Drive links) ------------------------------------
+    resumeUrl: { type: String, default: '', trim: true },
+    paymentReceiptUrl: { type: String, default: '', trim: true },
+    paymentReceiptNotes: { type: String, default: '', trim: true },
+
     profileCompleted: { type: Boolean, default: false, index: true },
+    profileCompletedAt: { type: Date },
     onboardingSubmittedAt: { type: Date },
 
     // --- account state -----------------------------------------------------
