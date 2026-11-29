@@ -78,6 +78,7 @@ export default function AdminResources() {
   const [resources, setResources] = useState([]);
   const [courses, setCourses] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   // Filters
@@ -95,11 +96,12 @@ export default function AdminResources() {
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    setError('');
     try {
       const [resList, courseList] = await Promise.all([
         getAllResources().catch((err) => {
           console.error('Failed to load resources:', err);
-          return [];
+          throw err;
         }),
         getCourses().catch((err) => {
           console.error('Failed to load courses:', err);
@@ -109,11 +111,13 @@ export default function AdminResources() {
       setResources(Array.isArray(resList) ? resList : []);
       setCourses(Array.isArray(courseList) ? courseList : []);
     } catch (err) {
-      flash.error(toErrorMessage(err, 'Failed to load resource library'));
+      const msg = toErrorMessage(err, 'Failed to load resource library');
+      setError(msg);
+      flash.error(msg);
     } finally {
       setLoading(false);
     }
-  }, [flash]);
+  }, []);
 
   useEffect(() => {
     loadData();
@@ -139,7 +143,7 @@ export default function AdminResources() {
 
       // Specific course
       if (filterCourse !== 'all') {
-        const itemCourseId = item.courseId?._id || item.courseId;
+        const itemCourseId = item.courseId?._id || item.courseId?.id || item.courseId;
         if (itemCourseId !== filterCourse) return false;
       }
 
@@ -188,7 +192,7 @@ export default function AdminResources() {
       scopeMode,
       isPlacementChecklist: isChecklist,
       isGlobal: Boolean(res.isGlobal || !res.courseId || isChecklist),
-      courseId: res.courseId?._id || res.courseId || '',
+      courseId: res.courseId?._id || res.courseId?.id || res.courseId || '',
       title: res.title || '',
       url: res.url || '',
       type: res.type || 'link',
@@ -233,15 +237,18 @@ export default function AdminResources() {
       };
 
       if (editingResource) {
-        const updated = await updateResource(editingResource._id, payload);
+        const editId = editingResource.id || editingResource._id;
+        const updated = await updateResource(editId, payload);
         flash.success('Resource updated successfully.');
+        const updatedRes = { ...editingResource, ...updated, id: editId, _id: editId };
         setResources((prev) =>
-          prev.map((r) => (r._id === editingResource._id ? { ...r, ...updated } : r))
+          prev.map((r) => ((r.id || r._id) === editId ? updatedRes : r))
         );
       } else {
         const created = await addResource(payload);
         flash.success('Resource added successfully.');
-        setResources((prev) => [created, ...prev]);
+        const newRes = { ...created, id: created?.id || created?._id, _id: created?._id || created?.id };
+        setResources((prev) => [newRes, ...prev]);
       }
       setAddModalOpen(false);
       setEditingResource(null);
@@ -255,10 +262,11 @@ export default function AdminResources() {
   const handleDelete = async () => {
     if (!deleteConfirm) return;
     setSubmitting(true);
+    const targetId = deleteConfirm.id || deleteConfirm._id;
     try {
-      await deleteResource(deleteConfirm._id);
+      await deleteResource(targetId);
       flash.success('Resource deleted successfully.');
-      setResources((prev) => prev.filter((r) => r._id !== deleteConfirm._id));
+      setResources((prev) => prev.filter((r) => (r.id || r._id) !== targetId));
       setDeleteConfirm(null);
     } catch (err) {
       flash.error(toErrorMessage(err, 'Failed to delete resource'));
@@ -307,6 +315,8 @@ export default function AdminResources() {
         }
       />
 
+      {flash.node}
+
       {/* Stat Tiles */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <StatTile label="Total Resources" value={stats.total} />
@@ -353,11 +363,14 @@ export default function AdminResources() {
               className="field-input"
             >
               <option value="all">All Courses</option>
-              {courses.map((c) => (
-                <option key={c._id} value={c._id}>
-                  {c.title}
-                </option>
-              ))}
+              {courses.map((c) => {
+                const cId = c.id || c._id;
+                return (
+                  <option key={cId} value={cId}>
+                    {c.title}
+                  </option>
+                );
+              })}
             </select>
           </FilterField>
         )}
@@ -399,40 +412,71 @@ export default function AdminResources() {
         description="Comprehensive list of downloadable study materials and reference guides."
         bodyClassName="p-0"
       >
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-ink-100 bg-ink-50/50 text-[12px] font-semibold uppercase tracking-wider text-ink-500">
-              <tr>
-                <th className="px-5 py-3.5 sm:px-6">Resource Title & Info</th>
-                <th className="px-4 py-3.5">Scope / Course</th>
-                <th className="px-4 py-3.5">Category</th>
-                <th className="px-4 py-3.5">Visibility</th>
-                <th className="px-4 py-3.5">Link</th>
-                <th className="px-5 py-3.5 text-right sm:px-6">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-ink-100">
-              {loading ? (
-                <LoadingRow colSpan={6} />
-              ) : filtered.length === 0 ? (
-                <EmptyRow
-                  colSpan={6}
-                  title="No resources found"
-                  description={
-                    search || filterScope !== 'all' || filterType !== 'all' || filterVisibility !== 'all'
-                      ? 'Try adjusting your filters or search terms.'
-                      : 'Click "Add Resource" above to upload your first study material.'
-                  }
-                />
+        {loading ? (
+          <LoadingRow label="Loading resource library…" />
+        ) : error ? (
+          <div className="flex flex-col items-center justify-center p-8 text-center">
+            <p className="text-sm font-medium text-red-600">{error}</p>
+            <Button variant="secondary" size="sm" className="mt-4 inline-flex items-center gap-1.5" onClick={loadData}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              Retry
+            </Button>
+          </div>
+        ) : filtered.length === 0 ? (
+          <EmptyRow
+            icon={FolderOpen}
+            title={resources.length === 0 ? 'No study materials in library' : 'No resources match filters'}
+            description={
+              resources.length === 0
+                ? 'Get started by creating your first course-specific or platform-wide resource.'
+                : 'Try adjusting your search terms, scope, or type filters.'
+            }
+            action={
+              resources.length === 0 ? (
+                <Button onClick={handleOpenAdd} size="sm" className="inline-flex items-center gap-1.5">
+                  <Plus className="h-4 w-4" />
+                  Add Resource
+                </Button>
               ) : (
-                filtered.map((res) => {
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setSearch('');
+                    setFilterScope('all');
+                    setFilterCourse('all');
+                    setFilterType('all');
+                    setFilterVisibility('all');
+                  }}
+                >
+                  Clear Filters
+                </Button>
+              )
+            }
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-ink-100 bg-ink-50/50 text-[12px] font-semibold uppercase tracking-wider text-ink-500">
+                <tr>
+                  <th className="px-5 py-3.5 sm:px-6">Resource Title & Info</th>
+                  <th className="px-4 py-3.5">Scope / Course</th>
+                  <th className="px-4 py-3.5">Category</th>
+                  <th className="px-4 py-3.5">Visibility</th>
+                  <th className="px-4 py-3.5">Link</th>
+                  <th className="px-5 py-3.5 text-right sm:px-6">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-ink-100">
+                {filtered.map((res) => {
+                  const resKey = res.id || res._id;
                   const TypeIcon = getTypeIcon(res.type);
                   const isChecklist = isChecklistResource(res);
                   const isGlobalRes = Boolean(res.isGlobal || !res.courseId);
                   const courseTitle = res.courseId?.title || (typeof res.courseId === 'string' ? res.courseId : '');
 
                   return (
-                    <tr key={res._id} className="transition-colors hover:bg-ink-50/40">
+                    <tr key={resKey} className="transition-colors hover:bg-ink-50/40">
                       <td className="px-5 py-4 sm:px-6">
                         <div className="flex items-start gap-3">
                           <div className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
@@ -518,11 +562,11 @@ export default function AdminResources() {
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </Panel>
 
       {/* Add / Edit Resource Modal */}
@@ -638,11 +682,14 @@ export default function AdminResources() {
                 required={formData.scopeMode === 'course'}
               >
                 <option value="">Select a course...</option>
-                {courses.map((c) => (
-                  <option key={c._id} value={c._id}>
-                    {c.title}
-                  </option>
-                ))}
+                {courses.map((c) => {
+                  const cId = c.id || c._id;
+                  return (
+                    <option key={cId} value={cId}>
+                      {c.title}
+                    </option>
+                  );
+                })}
               </select>
             </div>
           )}

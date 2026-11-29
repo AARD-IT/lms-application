@@ -285,15 +285,21 @@ async function listAll(_req, res, next) {
   try {
     const resources = await Resource.find().populate('courseId', 'title slug').sort({ createdAt: -1 });
     res.json(
-      resources.map((r) => ({
-        ...r.toJSON(),
-        courseId: r.courseId?._id || r.courseId || null,
-        courseTitle: r.courseId?.title || (r.isGlobal || !r.courseId ? 'Global Resource (All LMS)' : 'None'),
-        courseSlug: r.courseId?.slug || null,
-        isGlobal: Boolean(r.isGlobal || !r.courseId),
-        visibility: r.visibility || 'all_learners',
-        category: r.category || 'General',
-      }))
+      resources.map((r) => {
+        const json = r.toJSON();
+        const resId = r._id ? String(r._id) : (json.id ? String(json.id) : null);
+        return {
+          ...json,
+          _id: resId,
+          id: resId,
+          courseId: r.courseId?._id ? String(r.courseId._id) : (r.courseId || null),
+          courseTitle: r.courseId?.title || (r.isGlobal || !r.courseId ? 'Global Resource (All LMS)' : 'None'),
+          courseSlug: r.courseId?.slug || null,
+          isGlobal: Boolean(r.isGlobal || !r.courseId),
+          visibility: r.visibility || 'all_learners',
+          category: r.category || 'General',
+        };
+      })
     );
   } catch (err) {
     next(err);
