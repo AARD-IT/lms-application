@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   BookOpen,
   ChevronDown,
@@ -193,10 +193,12 @@ export default function AdminCourses() {
     });
   };
 
-  const handleCloseEditResourceModal = () => {
-    if (editingResourceModal.saving) return;
-    setEditingResourceModal((prev) => ({ ...prev, open: false, error: '' }));
-  };
+  const handleCloseEditResourceModal = useCallback(() => {
+    setEditingResourceModal((prev) => {
+      if (prev.saving) return prev;
+      return { ...prev, open: false, error: '' };
+    });
+  }, []);
 
   const handleSaveResourceEdit = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
@@ -807,24 +809,32 @@ export default function AdminCourses() {
           )}
 
           <Input
+            id="edit-material-title"
+            name="title"
             label="Material Title"
             required
+            autoComplete="off"
             placeholder="e.g. SQL Cheatsheet & Interview Prep"
             value={editingResourceModal.title}
-            onChange={(e) =>
-              setEditingResourceModal((prev) => ({ ...prev, title: e.target.value, error: '' }))
-            }
+            onChange={(e) => {
+              const val = e.target.value;
+              setEditingResourceModal((prev) => ({ ...prev, title: val, error: '' }));
+            }}
           />
 
           <Input
+            id="edit-material-url"
+            name="url"
             label="Material URL"
             type="url"
             required
+            autoComplete="off"
             placeholder="https://drive.google.com/file/d/..."
             value={editingResourceModal.url}
-            onChange={(e) =>
-              setEditingResourceModal((prev) => ({ ...prev, url: e.target.value, error: '' }))
-            }
+            onChange={(e) => {
+              const val = e.target.value;
+              setEditingResourceModal((prev) => ({ ...prev, url: val, error: '' }));
+            }}
           />
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -836,9 +846,10 @@ export default function AdminCourses() {
                 id="edit-resource-type"
                 className="field-input"
                 value={editingResourceModal.type}
-                onChange={(e) =>
-                  setEditingResourceModal((prev) => ({ ...prev, type: e.target.value }))
-                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setEditingResourceModal((prev) => ({ ...prev, type: val }));
+                }}
               >
                 <option value="pdf">PDF Document</option>
                 <option value="doc">Text / Word Document</option>
@@ -858,9 +869,10 @@ export default function AdminCourses() {
               className="field-input resize-y"
               placeholder="Brief context or instructions for this study material"
               value={editingResourceModal.description}
-              onChange={(e) =>
-                setEditingResourceModal((prev) => ({ ...prev, description: e.target.value }))
-              }
+              onChange={(e) => {
+                const val = e.target.value;
+                setEditingResourceModal((prev) => ({ ...prev, description: val }));
+              }}
             />
           </div>
         </form>
