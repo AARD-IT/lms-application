@@ -123,7 +123,7 @@ export default function CourseCard({
         ) : (
           <span className="absolute bottom-3 left-3">
             <Badge tone="overlay" icon={Lock}>
-              Locked
+              Access Restricted
             </Badge>
           </span>
         )}
@@ -248,10 +248,16 @@ export default function CourseCard({
             )
           ) : (
             <div className="flex items-center justify-between gap-3 border-t border-ink-100 pt-3.5">
-              <span className="truncate text-xs text-ink-500">{course.instructor}</span>
-              <span className="inline-flex items-center gap-1 text-[13px] font-semibold text-primary-700 group-hover:text-primary-800">
-                View Course <ArrowRight className="h-3.5 w-3.5" />
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-600">
+                <Lock className="h-3.5 w-3.5 text-ink-400" />
+                Access Restricted
               </span>
+              <Link
+                to={`/courses/${course._id}/enrol`}
+                className="relative z-10 inline-flex items-center gap-1 text-[13px] font-semibold text-primary-700 hover:text-primary-800"
+              >
+                Unlock Course <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
             </div>
           )}
         </div>

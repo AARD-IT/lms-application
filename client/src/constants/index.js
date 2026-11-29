@@ -70,9 +70,9 @@ export const COURSE_ACCESS_PRESENTATION = Object.freeze({
   },
   [COURSE_ACCESS_STATUS.LOCKED]: {
     badgeTone: 'overlay',
-    badgeText: 'Locked',
-    description: 'Curriculum preview available. Enrol to unlock full course lessons and materials.',
-    primaryActionLabel: 'View Course',
+    badgeText: 'Access Restricted',
+    description: 'Curriculum preview available. Unlock course to access full lessons and materials.',
+    primaryActionLabel: 'Unlock Course',
     isAccessible: false,
   },
   [COURSE_ACCESS_STATUS.SUSPENDED]: {

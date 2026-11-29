@@ -169,7 +169,7 @@ export default function CourseDetails() {
         : !isAccessGranted
           ? {
               to: `/courses/${course._id}/enrol`,
-              label: course.price > 0 ? 'Proceed to Payment' : 'Enrol for Free',
+              label: 'Unlock Course',
             }
           : nextLesson
             ? {
@@ -209,7 +209,11 @@ export default function CourseDetails() {
               <Badge tone="error" icon={Lock}>
                 Access Suspended
               </Badge>
-            ) : null}
+            ) : (
+              <Badge tone="overlay" icon={Lock}>
+                Access Restricted
+              </Badge>
+            )}
           </div>
 
           {/* The dashboard header already renders this page's <h1>. */}
@@ -265,6 +269,30 @@ export default function CourseDetails() {
                   )}
                   <div className="pt-1">
                     <Badge tone="error" icon={Lock}>Status: Access Suspended</Badge>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!isAccessGranted && !isSuspended && !isActivationPending && !awaitingPayment && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/90 p-5 shadow-sm">
+              <div className="flex items-start gap-3.5">
+                <div className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-amber-100 text-amber-700">
+                  <Lock className="h-5 w-5" aria-hidden="true" />
+                </div>
+                <div className="flex-1 space-y-1.5">
+                  <h3 className="text-base font-bold text-amber-950">
+                    Access Restricted – Complete Payment or Obtain Course Authorization to Unlock This Course
+                  </h3>
+                  <p className="text-sm leading-relaxed text-amber-800">
+                    You are viewing a restricted curriculum preview. To access full video lessons, downloadable study materials, assignments, and certificates, unlock this course via Razorpay checkout or package activation.
+                  </p>
+                  <div className="pt-1.5">
+                    <Button to={`/courses/${course._id}/enrol`} size="sm">
+                      Unlock Course
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Button>
                   </div>
                 </div>
               </div>
@@ -391,18 +419,18 @@ export default function CourseDetails() {
                   </p>
                 </div>
               ) : !isAccessGranted ? (
-                <div className="border-b border-ink-100 bg-ink-50/70 p-4 text-xs text-ink-700">
+                <div className="border-b border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-900">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
-                      <p className="font-semibold flex items-center gap-1.5">
-                        <Lock className="h-4 w-4 text-ink-500" /> Curriculum Preview
+                      <p className="font-semibold flex items-center gap-1.5 text-amber-950">
+                        <Lock className="h-4 w-4 text-amber-700" /> Access Restricted – Complete Payment or Obtain Course Authorization to Unlock This Course
                       </p>
-                      <p className="mt-1 text-ink-600">
-                        Browse the course syllabus below. Enrol to unlock complete lessons and downloadable materials.
+                      <p className="mt-1 text-amber-800">
+                        Curriculum preview only. Complete payment or obtain course authorization to unlock full lessons.
                       </p>
                     </div>
                     <Button to={`/courses/${course._id}/enrol`} size="sm" className="shrink-0">
-                      {course.price > 0 ? 'Proceed to Payment' : 'Enrol for Free'}
+                      Unlock Course
                       <ArrowRight className="h-3.5 w-3.5" />
                     </Button>
                   </div>

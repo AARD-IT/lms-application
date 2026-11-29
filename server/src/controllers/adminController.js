@@ -1053,11 +1053,41 @@ async function addResource(req, res, next) {
 /** PUT /api/admin/resources/:id */
 async function updateResource(req, res, next) {
   try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Resource not found' });
+    }
+
+    const resource = await Resource.findById(id);
+    if (!resource) {
+      return res.status(404).json({ error: 'Resource not found' });
+    }
+
+    // Validate course relationship when courseId is supplied
+    const targetCourseId = req.body?.courseId || req.query?.courseId;
+    if (targetCourseId) {
+      if (!mongoose.isValidObjectId(targetCourseId)) {
+        return res.status(400).json({ error: 'Invalid course ID' });
+      }
+      if (String(resource.courseId) !== String(targetCourseId)) {
+        return res.status(400).json({ error: 'Resource does not belong to the specified course.' });
+      }
+    }
+
     const { fields, error } = buildResourceFields(req.body, { partial: true });
     if (error) return res.status(400).json({ error });
 
-    const resource = await Resource.findByIdAndUpdate(req.params.id, fields, { new: true, runValidators: true });
-    if (!resource) return res.status(404).json({ error: 'Resource not found' });
+    Object.assign(resource, fields);
+    await resource.save();
+
+    await activity.log(req, {
+      category: 'course',
+      action: 'resource.updated',
+      summary: `Updated study material "${resource.title}"`,
+      entityType: 'course',
+      entityId: resource.courseId,
+    });
+
     res.json(resource);
   } catch (err) {
     next(err);
