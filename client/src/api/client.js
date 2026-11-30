@@ -253,6 +253,14 @@ export const setLearnerMaterials = (id, resourceIds) =>
 /** mode: 'link' emails a reset link, 'temporary' returns a one-time password. */
 export const resetUserPassword = (id, mode) =>
   api.post(`/admin/users/${id}/reset-password`, { mode }).then((r) => r.data);
+export const updateLearnerProfile = (id, payload) =>
+  api.put(`/admin/learners/${id}/profile`, payload).then((r) => r.data);
+export const syncLearnerToSheets = (id) =>
+  api.post(`/admin/learners/${id}/sync-sheets`).then((r) => r.data);
+export const syncAllLearnersToSheets = (options = {}) =>
+  api.post('/admin/learners-sheets/sync-all', options).then((r) => r.data);
+export const testLearnersSheets = (spreadsheetId) =>
+  api.get('/admin/learners-sheets/test', { params: spreadsheetId ? { spreadsheetId } : undefined }).then((r) => r.data);
 
 // --- admin: payments ------------------------------------------------------------
 export const getPayments = (params) => api.get('/admin/payments', { params }).then((r) => r.data);

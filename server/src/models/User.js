@@ -67,6 +67,18 @@ const userSchema = new mongoose.Schema(
     profileCompletedAt: { type: Date },
     onboardingSubmittedAt: { type: Date },
 
+    // --- google sheets synchronization tracking ----------------------------
+    googleSheetsSyncStatus: {
+      type: String,
+      enum: ['pending', 'synced', 'failed'],
+      default: 'pending',
+      index: true,
+    },
+    googleSheetsSyncedAt: { type: Date, default: null },
+    googleSheetsSyncError: { type: String, default: '', trim: true },
+    googleSheetsRowIndex: { type: Number, default: null },
+    googleSheetsTabName: { type: String, default: '', trim: true },
+
     // --- account state -----------------------------------------------------
     // A suspended or deleted account cannot sign in, and any token it still holds stops
     // working on the next request.

@@ -133,6 +133,10 @@ router.post('/admin/learners/:id/courses/:courseId/reactivate', ...superAdmin, l
 router.post('/admin/learners/:id/suspend-course', ...superAdmin, learnerController.suspendCourseAccess);
 router.post('/admin/learners/:id/reactivate-course', ...superAdmin, learnerController.reactivateCourseAccess);
 router.post('/admin/users/:id/reset-password', ...superAdmin, learnerController.resetUserPassword);
+router.put('/admin/learners/:id/profile', ...superAdmin, learnerController.updateLearnerProfile);
+router.post('/admin/learners/:id/sync-sheets', ...staff, learnerController.syncLearnerToSheets);
+router.post('/admin/learners-sheets/sync-all', ...staff, learnerController.syncAllLearnersToSheets);
+router.get('/admin/learners-sheets/test', ...staff, learnerController.testSheetsConnection);
 
 // --- admin: per-student course access (used by the notification composer) ---
 router.get('/admin/students', ...staff, adminController.listStudents);

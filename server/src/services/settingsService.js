@@ -56,9 +56,13 @@ const DEFAULTS = {
     // ensureSheetSecret() and baked into the script the admin copies.
     googleSheetSecret: '',
     // Only used for the "Open sheet" button.
-    googleSheetId: '1Zem5lhcOYiys20LsjTRuIyqTeZD5HLoD-QkM7mKkgao',
+    googleSheetId: '1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM',
     // Blank = the LMS_ENQUIRIES tab (the script's default), created if missing.
     googleSheetTab: '',
+    // Spreadsheet ID for learner onboarding profile synchronization.
+    onboardingSheetId: '1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM',
+    // Optional specific sheet tab name (blank = auto-detects from workbook's 3 sheets).
+    onboardingSheetTab: '',
   },
   // Fixed text on the certificate template. The learner name, course name and
   // month/year are filled in per certificate.
@@ -270,6 +274,13 @@ function validateLinks(clean) {
     const id = extractSpreadsheetId(raw);
     if (raw && !id) throw badRequest('Paste the Google Sheet link, or the long id from it.');
     clean.integrations.googleSheetId = id;
+  }
+
+  if (clean.integrations?.onboardingSheetId !== undefined) {
+    const raw = clean.integrations.onboardingSheetId;
+    const id = extractSpreadsheetId(raw);
+    if (raw && !id) throw badRequest('Paste the Google Sheet link, or the long id from it.');
+    clean.integrations.onboardingSheetId = id;
   }
 
   if (clean.integrations?.googleSheetWebAppUrl !== undefined) {

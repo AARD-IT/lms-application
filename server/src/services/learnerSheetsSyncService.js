@@ -1,0 +1,879 @@
+/**
+ * Learner Onboarding Google Sheets Synchronization Service
+ * --------------------------------------------------------
+ * Dynamically synchronizes LMS learner onboarding profiles with the
+ * configured Google Sheets workbook (Spreadsheet ID: 1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM).
+ *
+ * Requirements:
+ * - Uses existing Google Service Account credentials.
+ * - Dynamically inspects the existing workbook and its 3 sheets.
+ * - Selects the appropriate sheet based on tab names and column headers.
+ * - Maps all learner onboarding fields accurately.
+ * - Prevents duplicates: updates existing learner row (matched by User ID or Email) or appends new row.
+ * - Preserves existing data, sheet names, and unrelated columns.
+ * - Non-blocking: database is primary source of truth; sync failures are recorded for retry without failing profile saves.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const mongoose = require('mongoose');
+const { google } = require('googleapis');
+const User = require('../models/User');
+const DeviceActivation = require('../models/DeviceActivation');
+const Package = require('../models/Package');
+const settingsService = require('./settingsService');
+const { prepareLearnerSpreadsheetRow, SPREADSHEET_COLUMNS } = require('./learnerExportService');
+
+const DEFAULT_SPREADSHEET_ID = '1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM';
+const DEFAULT_TAB_NAME = 'LMS Onboarding Profile';
+const SERVER_ROOT = path.join(__dirname, '..', '..');
+
+let cachedJwtClient = null;
+
+/**
+ * Loads service account credentials and returns an authenticated JWT client.
+ */
+function getAuthClient() {
+  if (cachedJwtClient) return cachedJwtClient;
+
+  let credentials = null;
+  const keyFilePath =
+    process.env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE || process.env.GOOGLE_APPLICATION_CREDENTIALS;
+
+  if (keyFilePath) {
+    const resolved = path.isAbsolute(keyFilePath)
+      ? keyFilePath
+      : path.join(SERVER_ROOT, keyFilePath);
+
+    if (fs.existsSync(resolved)) {
+      try {
+        const json = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+        if (json.client_email && json.private_key) {
+          credentials = {
+            clientEmail: json.client_email,
+            privateKey: json.private_key,
+            projectId: json.project_id,
+          };
+        }
+      } catch (err) {
+        console.warn('[sheets-sync] Failed to parse key file:', err.message);
+      }
+    }
+  }
+
+  if (!credentials && process.env.GOOGLE_CLIENT_EMAIL && process.env.GOOGLE_PRIVATE_KEY) {
+    credentials = {
+      clientEmail: process.env.GOOGLE_CLIENT_EMAIL,
+      privateKey: process.env.GOOGLE_PRIVATE_KEY.replace(/\\n/g, '\n'),
+      projectId: process.env.GOOGLE_PROJECT_ID,
+    };
+  }
+
+  if (!credentials) {
+    throw new Error(
+      'Google service account credentials not configured. Please set GOOGLE_SERVICE_ACCOUNT_KEY_FILE in server/.env.'
+    );
+  }
+
+  cachedJwtClient = new google.auth.JWT({
+    email: credentials.clientEmail,
+    key: credentials.privateKey,
+    scopes: [
+      'https://www.googleapis.com/auth/spreadsheets',
+      'https://www.googleapis.com/auth/drive',
+    ],
+  });
+
+  return cachedJwtClient;
+}
+
+/** Returns the active Google service account email. */
+function getServiceAccountEmail() {
+  try {
+    const auth = getAuthClient();
+    return auth.email || 'lms-application@canvas-advice-507405-r6.iam.gserviceaccount.com';
+  } catch {
+    return 'lms-application@canvas-advice-507405-r6.iam.gserviceaccount.com';
+  }
+}
+
+/**
+ * Resolves the target spreadsheet ID from settings, env, or default.
+ */
+async function getTargetSpreadsheetId() {
+  try {
+    if (mongoose.connection && mongoose.connection.readyState === 1) {
+      const settings = await settingsService.get();
+      if (settings?.integrations?.onboardingSheetId) {
+        return settings.integrations.onboardingSheetId;
+      }
+      if (settings?.integrations?.googleSheetId) {
+        return settings.integrations.googleSheetId;
+      }
+    }
+  } catch (err) {
+    console.warn('[sheets-sync] Could not read settings:', err.message);
+  }
+
+  return (
+    process.env.GOOGLE_ONBOARDING_SPREADSHEET_ID ||
+    process.env.GOOGLE_SPREADSHEET_ID ||
+    DEFAULT_SPREADSHEET_ID
+  );
+}
+
+/**
+ * Normalizes header strings for flexible matching (case-insensitive, trims symbols).
+ */
+function normalizeKey(str) {
+  if (!str) return '';
+  return String(str)
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Maps known field synonyms to canonical learner record fields.
+ */
+const FIELD_SYNONYMS = {
+  userid: 'User ID',
+  id: 'User ID',
+  studentid: 'User ID',
+  uid: 'User ID',
+
+  name: 'Full Name',
+  fullname: 'Full Name',
+  learnername: 'Full Name',
+  studentname: 'Full Name',
+
+  email: 'Email Address',
+  emailaddress: 'Email Address',
+
+  phone: 'Primary Phone (Phone 1)',
+  phone1: 'Primary Phone (Phone 1)',
+  primaryphone: 'Primary Phone (Phone 1)',
+  primaryphonephone1: 'Primary Phone (Phone 1)',
+  mobilenumber: 'Primary Phone (Phone 1)',
+  mobile: 'Primary Phone (Phone 1)',
+  contactnumber: 'Primary Phone (Phone 1)',
+
+  phone2: 'Secondary Phone (Phone 2)',
+  secondaryphone: 'Secondary Phone (Phone 2)',
+  secondaryphonephone2: 'Secondary Phone (Phone 2)',
+  alternatephone: 'Secondary Phone (Phone 2)',
+  alternatephonenumber: 'Secondary Phone (Phone 2)',
+
+  age: 'Age',
+  city: 'City',
+  location: 'City',
+  country: 'Country',
+
+  education: 'Highest Qualification',
+  qualification: 'Highest Qualification',
+  highestqualification: 'Highest Qualification',
+  degree: 'Highest Qualification',
+
+  workingprofession: 'Working Profession',
+  profession: 'Working Profession',
+  occupation: 'Working Profession',
+
+  currentdesignation: 'Current Designation',
+  designation: 'Current Designation',
+  role: 'Current Designation',
+  jobtitle: 'Current Designation',
+
+  employmentstatus: 'Employment Status',
+  status: 'Employment Status',
+
+  careergap: 'Career Gap',
+  hascareergap: 'Career Gap',
+  careergapduration: 'Career Gap Duration',
+  gapduration: 'Career Gap Duration',
+  careergapreason: 'Career Gap Reason',
+  gapreason: 'Career Gap Reason',
+
+  currentcompany: 'Current Company',
+  company: 'Current Company',
+  organization: 'Current Company',
+
+  joiningdate: 'Joining Date',
+  dateofjoining: 'Joining Date',
+  doj: 'Joining Date',
+
+  currentctc: 'Current CTC (LPA)',
+  currentctclpa: 'Current CTC (LPA)',
+  ctc: 'Current CTC (LPA)',
+  salary: 'Current CTC (LPA)',
+
+  previouscompany: 'Previous Company',
+  previousdesignation: 'Previous Designation',
+
+  resumedrivelink: 'Resume Drive Link',
+  resumelink: 'Resume Drive Link',
+  resume: 'Resume Drive Link',
+  cv: 'Resume Drive Link',
+  cvdrivelink: 'Resume Drive Link',
+
+  paymentreceiptdrivelink: 'Payment Receipt Drive Link',
+  paymentreceiptlink: 'Payment Receipt Drive Link',
+  paymentreceipt: 'Payment Receipt Drive Link',
+  paymentinvoicedrivelink: 'Payment Receipt Drive Link',
+  invoicedrivelink: 'Payment Receipt Drive Link',
+  invoice: 'Payment Receipt Drive Link',
+
+  paymentreceiptnotes: 'Payment Receipt Notes',
+  paymentnotes: 'Payment Receipt Notes',
+
+  learningobjectives: 'Learning Objectives',
+  objectives: 'Learning Objectives',
+  careerheadline: 'Career Headline',
+  headline: 'Career Headline',
+
+  profilecompleted: 'Profile Completed',
+  onboardingsubmittedat: 'Onboarding Submitted At',
+  assignedpackage: 'Assigned Package',
+  package: 'Assigned Package',
+  activationstatus: 'Activation Status',
+  paymentstatus: 'Payment Status',
+  registeredat: 'Registered At',
+  createdat: 'Registered At',
+};
+
+/**
+ * Inspects the workbook metadata and identifies the most suitable sheet
+ * for onboarding profiles. If none matches, creates the 'LMS Onboarding Profile' tab.
+ */
+async function selectAppropriateSheet(sheetsApi, spreadsheetId, preferredTab = '') {
+  const meta = await sheetsApi.spreadsheets.get({ spreadsheetId });
+  const sheets = meta.data.sheets || [];
+
+  if (sheets.length === 0) {
+    throw new Error('Workbook contains no sheets.');
+  }
+
+  const requestedTab = (preferredTab || DEFAULT_TAB_NAME).trim();
+
+  // 1. If explicit or default tab exists (case-insensitive), use it
+  if (requestedTab) {
+    const found = sheets.find(
+      (s) => s.properties.title.trim().toLowerCase() === requestedTab.toLowerCase()
+    );
+    if (found) return found.properties.title;
+  }
+
+  // 2. Check if default tab exists in workbook
+  const foundDefault = sheets.find(
+    (s) => s.properties.title.trim().toLowerCase() === DEFAULT_TAB_NAME.toLowerCase()
+  );
+  if (foundDefault) return foundDefault.properties.title;
+
+  // 3. Look for sheet title that specifically relates to learners/onboarding/profiles
+  const nameRegex = /learner|onboard|profile|student|registration|enrollment/i;
+  for (const s of sheets) {
+    if (nameRegex.test(s.properties.title)) {
+      return s.properties.title;
+    }
+  }
+
+  // 4. Inspect the header rows of each sheet to check for matching learner fields
+  let bestSheet = null;
+  let highestScore = 0;
+
+  for (const s of sheets) {
+    const title = s.properties.title;
+    try {
+      const headerRes = await sheetsApi.spreadsheets.values.get({
+        spreadsheetId,
+        range: `'${title}'!1:1`,
+      });
+      const row = headerRes.data.values?.[0] || [];
+      let score = 0;
+      for (const cell of row) {
+        const norm = normalizeKey(cell);
+        if (FIELD_SYNONYMS[norm]) score += 1;
+      }
+      if (score > highestScore && score >= 3) {
+        highestScore = score;
+        bestSheet = title;
+      }
+    } catch {
+      // If a sheet cannot be read, continue
+    }
+  }
+
+  if (bestSheet) return bestSheet;
+
+  // 5. If no suitable tab exists, create 'LMS Onboarding Profile' tab in the workbook
+  try {
+    await sheetsApi.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        requests: [
+          {
+            addSheet: {
+              properties: {
+                title: DEFAULT_TAB_NAME,
+              },
+            },
+          },
+        ],
+      },
+    });
+    console.log(`[sheets-sync] Created new sheet tab "${DEFAULT_TAB_NAME}".`);
+    return DEFAULT_TAB_NAME;
+  } catch (createErr) {
+    console.warn(`[sheets-sync] Could not create tab "${DEFAULT_TAB_NAME}":`, createErr.message);
+    return sheets[0].properties.title;
+  }
+}
+
+/**
+ * Synchronizes a single learner's complete onboarding profile to the Google Sheets workbook.
+ *
+ * @param {Object|string} userOrId Mongoose user document or user ID
+ * @param {Object} [options]
+ * @returns {Promise<{ success: boolean, action?: string, sheet?: string, rowIndex?: number, error?: string }>}
+ */
+async function syncLearnerProfileToSheets(userOrId, options = {}) {
+  let user = null;
+  if (typeof userOrId === 'string' || userOrId instanceof User.base.Types.ObjectId) {
+    user = await User.findById(userOrId);
+  } else if (userOrId && userOrId._id) {
+    user = userOrId;
+  }
+
+  if (!user) {
+    return { success: false, error: 'User record not found for synchronization' };
+  }
+
+  const spreadsheetId = options.spreadsheetId || (await getTargetSpreadsheetId());
+  const serviceEmail = getServiceAccountEmail();
+
+  try {
+    const auth = getAuthClient();
+    const sheets = google.sheets({ version: 'v4', auth });
+
+    // Fetch related activation data if available
+    const activation = await DeviceActivation.findOne({ studentId: user._id })
+      .populate('packageId', 'name identifier slug tier')
+      .lean();
+
+    // Prepare standard dictionary of all onboarding fields
+    const rowDict = prepareLearnerSpreadsheetRow(user, activation);
+
+    // Identify the appropriate sheet from the workbook
+    let configuredTab = '';
+    try {
+      if (mongoose.connection && mongoose.connection.readyState === 1) {
+        configuredTab = (await settingsService.get())?.integrations?.onboardingSheetTab || '';
+      }
+    } catch {}
+
+    const targetSheet = await selectAppropriateSheet(
+      sheets,
+      spreadsheetId,
+      options.tabName || configuredTab || DEFAULT_TAB_NAME
+    );
+
+    // Fetch Row 1 headers from the target sheet
+    const headerRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!1:1`);
+    let headers = headerRes.data.values?.[0] || [];
+
+    // If sheet has no headers, write standard headers
+    if (!headers || headers.length === 0 || !headers.some((h) => String(h).trim() !== '')) {
+      headers = [...SPREADSHEET_COLUMNS];
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `'${targetSheet}'!1:1`,
+        valueInputOption: 'USER_ENTERED',
+        requestBody: { values: [headers] },
+      });
+      console.log(`[sheets-sync] Initialized header row in sheet "${targetSheet}".`);
+    }
+
+    // Build column-to-data mapping
+    const columnMap = headers.map((col) => {
+      const trimmed = String(col || '').trim();
+      const norm = normalizeKey(trimmed);
+      return FIELD_SYNONYMS[norm] || trimmed;
+    });
+
+    // Fetch all existing rows (from row 2 downwards) to search for existing learner
+    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`);
+    const existingRows = dataRes.data.values || [];
+
+    // Identify index of 'User ID' and 'Email Address' in headers
+    const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
+    const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
+
+    const learnerIdStr = String(user._id || user.id || '').trim();
+    const learnerEmailStr = String(user.email || '').trim().toLowerCase();
+
+    let targetRowIndex = -1; // 1-based index in sheet
+
+    for (let i = 0; i < existingRows.length; i++) {
+      const r = existingRows[i];
+      const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
+      const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
+
+      if (
+        (learnerIdStr && rowUserId && rowUserId === learnerIdStr) ||
+        (learnerEmailStr && rowEmail && rowEmail === learnerEmailStr)
+      ) {
+        targetRowIndex = i + 2; // +2 because 1 is header and 0-indexed array starts at row 2
+        break;
+      }
+    }
+
+    // Build the row array aligned with the sheet's existing columns
+    const buildRowArray = (baseRow = []) => {
+      const row = [...baseRow];
+      // Ensure row array has enough length
+      while (row.length < headers.length) {
+        row.push('');
+      }
+
+      columnMap.forEach((fieldKey, idx) => {
+        if (fieldKey && rowDict[fieldKey] !== undefined) {
+          const val = rowDict[fieldKey];
+          row[idx] = val === null || val === undefined ? '' : String(val);
+        }
+      });
+      return row;
+    };
+
+    let action = 'appended';
+
+    if (targetRowIndex > 0) {
+      // UPDATE EXISTING ROW in-place (preserves any unmapped/manual columns)
+      const existingRowData = existingRows[targetRowIndex - 2] || [];
+      const updatedRow = buildRowArray(existingRowData);
+
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `'${targetSheet}'!A${targetRowIndex}`,
+        valueInputOption: 'USER_ENTERED',
+        requestBody: { values: [updatedRow] },
+      });
+
+      action = 'updated';
+      console.log(
+        `[sheets-sync] Successfully updated row ${targetRowIndex} for ${user.email} in "${targetSheet}".`
+      );
+    } else {
+      // APPEND NEW ROW
+      const newRow = buildRowArray([]);
+      const appendRes = await sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: `'${targetSheet}'!A1`,
+        valueInputOption: 'USER_ENTERED',
+        insertDataOption: 'INSERT_ROWS',
+        requestBody: { values: [newRow] },
+      });
+
+      action = 'appended';
+      // Extract updated range row if available
+      const updatedRange = appendRes.data.updates?.updatedRange || '';
+      const rowMatch = updatedRange.match(/!A(\d+)/);
+      if (rowMatch) targetRowIndex = parseInt(rowMatch[1], 10);
+      console.log(`[sheets-sync] Successfully appended new row for ${user.email} in "${targetSheet}".`);
+    }
+
+    // Update user sync state in LMS database
+    user.googleSheetsSyncStatus = 'synced';
+    user.googleSheetsSyncedAt = new Date();
+    user.googleSheetsSyncError = '';
+    if (targetRowIndex > 0) user.googleSheetsRowIndex = targetRowIndex;
+    user.googleSheetsTabName = targetSheet;
+
+    if (typeof user.save === 'function') {
+      await user.save();
+    } else {
+      await User.findByIdAndUpdate(user._id, {
+        googleSheetsSyncStatus: 'synced',
+        googleSheetsSyncedAt: user.googleSheetsSyncedAt,
+        googleSheetsSyncError: '',
+        googleSheetsRowIndex: user.googleSheetsRowIndex,
+        googleSheetsTabName: targetSheet,
+      });
+    }
+
+    return {
+      success: true,
+      action,
+      sheet: targetSheet,
+      rowIndex: targetRowIndex,
+      spreadsheetId,
+    };
+  } catch (err) {
+    const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
+    console.error(`[sheets-sync] Synchronization failed for learner ${user.email}:`, errorMsg);
+
+    // Record failure in DB without throwing so caller operation succeeds
+    try {
+      if (typeof user.save === 'function') {
+        user.googleSheetsSyncStatus = 'failed';
+        user.googleSheetsSyncError = errorMsg;
+        await user.save();
+      } else {
+        await User.findByIdAndUpdate(user._id, {
+          googleSheetsSyncStatus: 'failed',
+          googleSheetsSyncError: errorMsg,
+        });
+      }
+    } catch (saveErr) {
+      console.error('[sheets-sync] Could not record sync status to DB:', saveErr.message);
+    }
+
+    return {
+      success: false,
+      error: errorMsg,
+      spreadsheetId,
+    };
+  }
+}
+
+/** Helper to handle reading empty ranges gracefully. */
+async function sheetsApiGetSafe(sheets, spreadsheetId, range) {
+  try {
+    return await sheets.spreadsheets.values.get({ spreadsheetId, range });
+  } catch (err) {
+    if (err.message && /range/i.test(err.message)) {
+      return { data: { values: [] } };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Formats a user-friendly, actionable diagnostic message for synchronization failures.
+ */
+function formatSyncError(err, spreadsheetId, serviceEmail) {
+  const msg = err?.message || String(err);
+
+  if (/The caller does not have permission/i.test(msg)) {
+    return `Permission required: Please share Google Sheet "${spreadsheetId}" with Editor access to service account: ${serviceEmail}`;
+  }
+  if (/File not found/i.test(msg) || /Requested entity was not found/i.test(msg)) {
+    return `Spreadsheet not found: Either ID "${spreadsheetId}" is incorrect or it has not been shared with ${serviceEmail}`;
+  }
+  if (/API key not valid|invalid_grant|unauthorized/i.test(msg)) {
+    return `Service account authentication failed: Please verify server/credentials/service-account.json.`;
+  }
+  return `Google Sheets sync error: ${msg}`;
+}
+
+/**
+ * Checks connection to the Google Sheets workbook and returns diagnostic info.
+ */
+async function testWorkbookConnection(customSpreadsheetId = null) {
+  const spreadsheetId = customSpreadsheetId || (await getTargetSpreadsheetId());
+  const serviceEmail = getServiceAccountEmail();
+
+  try {
+    const auth = getAuthClient();
+    const sheets = google.sheets({ version: 'v4', auth });
+    const meta = await sheets.spreadsheets.get({ spreadsheetId });
+
+    const sheetList = (meta.data.sheets || []).map((s) => ({
+      title: s.properties.title,
+      sheetId: s.properties.sheetId,
+      rowCount: s.properties.gridProperties?.rowCount || 0,
+      columnCount: s.properties.gridProperties?.columnCount || 0,
+    }));
+
+    return {
+      ok: true,
+      title: meta.data.properties.title,
+      spreadsheetId,
+      sheets: sheetList,
+      serviceEmail,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatSyncError(err, spreadsheetId, serviceEmail),
+      spreadsheetId,
+      serviceEmail,
+    };
+  }
+}
+
+/**
+ * Migrates and synchronizes all historical registered learners to Google Sheets.
+ *
+ * @param {Object} [options]
+ * @param {boolean} [options.onlyCompleted=false] Only sync learners who completed onboarding
+ * @param {boolean} [options.onlyPending=false] Only sync learners with status != 'synced'
+ * @param {string} [options.tabName]
+ * @param {string} [options.spreadsheetId]
+ * @returns {Promise<{
+ *   success: boolean,
+ *   total: number,
+ *   processed: number,
+ *   inserted: number,
+ *   updated: number,
+ *   skipped: number,
+ *   failed: number,
+ *   errors: Array<{ email: string, error: string }>,
+ *   sheet: string,
+ *   spreadsheetId: string
+ * }>}
+ */
+async function migrateHistoricalLearners(options = {}) {
+  const spreadsheetId = options.spreadsheetId || (await getTargetSpreadsheetId());
+  const serviceEmail = getServiceAccountEmail();
+
+  try {
+    const auth = getAuthClient();
+    const sheets = google.sheets({ version: 'v4', auth });
+
+    // 1. Identify target sheet
+    let configuredTab = '';
+    try {
+      if (mongoose.connection && mongoose.connection.readyState === 1) {
+        configuredTab = (await settingsService.get())?.integrations?.onboardingSheetTab || '';
+      }
+    } catch {}
+
+    const targetSheet = await selectAppropriateSheet(
+      sheets,
+      spreadsheetId,
+      options.tabName || configuredTab || DEFAULT_TAB_NAME
+    );
+
+    // 2. Fetch Row 1 headers from target sheet
+    const headerRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!1:1`);
+    let headers = headerRes.data.values?.[0] || [];
+
+    if (!headers || headers.length === 0 || !headers.some((h) => String(h).trim() !== '')) {
+      headers = [...SPREADSHEET_COLUMNS];
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `'${targetSheet}'!1:1`,
+        valueInputOption: 'USER_ENTERED',
+        requestBody: { values: [headers] },
+      });
+      console.log(`[sheets-sync] Initialized header row in sheet "${targetSheet}".`);
+    }
+
+    // Build column-to-data mapping
+    const columnMap = headers.map((col) => {
+      const trimmed = String(col || '').trim();
+      const norm = normalizeKey(trimmed);
+      return FIELD_SYNONYMS[norm] || trimmed;
+    });
+
+    const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
+    const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
+
+    // 3. Read all existing rows (row 2 downwards) to build existing row index map
+    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`);
+    const existingRows = dataRes.data.values || [];
+
+    const rowMapByUserId = new Map();
+    const rowMapByEmail = new Map();
+
+    for (let i = 0; i < existingRows.length; i++) {
+      const r = existingRows[i];
+      const sheetRowNumber = i + 2; // Row 1 is header
+      const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
+      const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
+
+      if (rowUserId) rowMapByUserId.set(rowUserId, sheetRowNumber);
+      if (rowEmail) rowMapByEmail.set(rowEmail, sheetRowNumber);
+    }
+
+    // 4. Query eligible learners from MongoDB
+    const query = {
+      role: 'student',
+      status: { $ne: 'deleted' },
+      email: { $not: /@deleted\.local$/i },
+    };
+
+    if (options.onlyCompleted) {
+      query.profileCompleted = true;
+    }
+    if (options.onlyPending) {
+      query.googleSheetsSyncStatus = { $ne: 'synced' };
+    }
+
+    const learners = await User.find(query).sort({ createdAt: 1 });
+    const learnerIds = learners.map((l) => l._id);
+
+    // Fetch activations for all learners
+    const activations = await DeviceActivation.find({ studentId: { $in: learnerIds } })
+      .populate('packageId', 'name identifier slug tier')
+      .lean();
+    const activationMap = new Map();
+    for (const a of activations) {
+      activationMap.set(String(a.studentId), a);
+    }
+
+    // Helper to build row values aligned with sheet headers
+    const buildRowArray = (rowDict, baseRow = []) => {
+      const row = [...baseRow];
+      while (row.length < headers.length) {
+        row.push('');
+      }
+      columnMap.forEach((fieldKey, idx) => {
+        if (fieldKey && rowDict[fieldKey] !== undefined) {
+          const val = rowDict[fieldKey];
+          row[idx] = val === null || val === undefined ? '' : String(val);
+        }
+      });
+      return row;
+    };
+
+    const batchUpdates = [];
+    const newRowsToAppend = [];
+    const appendLearnerMeta = [];
+    const updateLearnerMeta = [];
+    const errors = [];
+
+    for (const learner of learners) {
+      const learnerIdStr = String(learner._id).trim();
+      const learnerEmailStr = String(learner.email || '').trim().toLowerCase();
+
+      const existingRowIdx =
+        (learnerIdStr && rowMapByUserId.get(learnerIdStr)) ||
+        (learnerEmailStr && rowMapByEmail.get(learnerEmailStr)) ||
+        null;
+
+      const activation = activationMap.get(learnerIdStr) || null;
+      const rowDict = prepareLearnerSpreadsheetRow(learner, activation);
+
+      if (existingRowIdx) {
+        // UPDATE existing row
+        const existingRowData = existingRows[existingRowIdx - 2] || [];
+        const updatedRow = buildRowArray(rowDict, existingRowData);
+
+        batchUpdates.push({
+          range: `'${targetSheet}'!A${existingRowIdx}`,
+          values: [updatedRow],
+        });
+        updateLearnerMeta.push({
+          learner,
+          rowIndex: existingRowIdx,
+        });
+      } else {
+        // APPEND new row
+        const newRow = buildRowArray(rowDict, []);
+        newRowsToAppend.push(newRow);
+        appendLearnerMeta.push({
+          learner,
+        });
+      }
+    }
+
+    const now = new Date();
+
+    // Execute batch updates if any
+    if (batchUpdates.length > 0) {
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          valueInputOption: 'USER_ENTERED',
+          data: batchUpdates,
+        },
+      });
+
+      for (const item of updateLearnerMeta) {
+        await User.findByIdAndUpdate(item.learner._id, {
+          googleSheetsSyncStatus: 'synced',
+          googleSheetsSyncedAt: now,
+          googleSheetsSyncError: '',
+          googleSheetsRowIndex: item.rowIndex,
+          googleSheetsTabName: targetSheet,
+        });
+      }
+    }
+
+    // Execute append if any
+    let nextAppendRow = existingRows.length + 2;
+    if (newRowsToAppend.length > 0) {
+      const appendRes = await sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: `'${targetSheet}'!A1`,
+        valueInputOption: 'USER_ENTERED',
+        insertDataOption: 'INSERT_ROWS',
+        requestBody: {
+          values: newRowsToAppend,
+        },
+      });
+
+      const updatedRange = appendRes.data.updates?.updatedRange || '';
+      const rowMatch = updatedRange.match(/!A(\d+)/);
+      if (rowMatch) {
+        nextAppendRow = parseInt(rowMatch[1], 10);
+      }
+
+      for (let i = 0; i < appendLearnerMeta.length; i++) {
+        const item = appendLearnerMeta[i];
+        const assignedRow = nextAppendRow + i;
+        await User.findByIdAndUpdate(item.learner._id, {
+          googleSheetsSyncStatus: 'synced',
+          googleSheetsSyncedAt: now,
+          googleSheetsSyncError: '',
+          googleSheetsRowIndex: assignedRow,
+          googleSheetsTabName: targetSheet,
+        });
+      }
+    }
+
+    const insertedCount = newRowsToAppend.length;
+    const updatedCount = batchUpdates.length;
+
+    console.log(
+      `[sheets-sync] Historical migration complete: ${learners.length} processed (${insertedCount} inserted, ${updatedCount} updated, ${errors.length} failed) in "${targetSheet}".`
+    );
+
+    return {
+      success: true,
+      total: learners.length,
+      processed: learners.length,
+      inserted: insertedCount,
+      updated: updatedCount,
+      skipped: 0,
+      failed: errors.length,
+      errors,
+      sheet: targetSheet,
+      spreadsheetId,
+    };
+  } catch (err) {
+    const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
+    console.error('[sheets-sync] Historical migration failed:', errorMsg);
+    return {
+      success: false,
+      total: 0,
+      processed: 0,
+      inserted: 0,
+      updated: 0,
+      skipped: 0,
+      failed: 1,
+      errors: [{ email: 'all', error: errorMsg }],
+      error: errorMsg,
+      spreadsheetId,
+      sheet: options.tabName || DEFAULT_TAB_NAME,
+    };
+  }
+}
+
+/**
+ * Synchronizes all learners whose sync status is not yet 'synced'.
+ */
+async function syncAllPendingLearners() {
+  return await migrateHistoricalLearners({ onlyPending: true });
+}
+
+module.exports = {
+  syncLearnerProfileToSheets,
+  migrateHistoricalLearners,
+  syncAllPendingLearners,
+  testWorkbookConnection,
+  getTargetSpreadsheetId,
+  getServiceAccountEmail,
+  getAuthClient,
+  DEFAULT_SPREADSHEET_ID,
+  DEFAULT_TAB_NAME,
+};

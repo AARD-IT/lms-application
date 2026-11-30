@@ -21,6 +21,13 @@ const settingsService = require('../services/settingsService');
 const { grantCourseAccess, revokeCourseAccess, isGrantLive, setFullAccess } = require('../services/enrolmentService');
 const { notifyUser } = require('../services/notificationService');
 const { sendResetLink } = require('./authController');
+const {
+  syncLearnerProfileToSheets,
+  migrateHistoricalLearners,
+  testWorkbookConnection,
+  getTargetSpreadsheetId,
+  getServiceAccountEmail,
+} = require('../services/learnerSheetsSyncService');
 
 /**
  * Admin → Learners: the directory of registered learners, one learner's full
@@ -915,6 +922,160 @@ async function deleteLearner(req, res, next) {
   }
 }
 
+/** PUT /api/admin/learners/:id/profile — Admin updates learner onboarding profile details */
+async function updateLearnerProfile(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Learner not found' });
+    }
+
+    const learner = await User.findOne({ _id: id, ...LEARNER_FILTER });
+    if (!learner) return res.status(404).json({ error: 'Learner not found' });
+
+    const body = req.body || {};
+    const textFields = {
+      name: 80,
+      phone: 20,
+      phone2: 20,
+      city: 80,
+      country: 80,
+      education: 120,
+      workingProfession: 120,
+      currentDesignation: 120,
+      employmentStatus: 40,
+      careerGapDuration: 80,
+      careerGapReason: 500,
+      currentCompany: 120,
+      currentCtc: 60,
+      previousCompany: 120,
+      previousDesignation: 120,
+      paymentReceiptNotes: 500,
+      headline: 120,
+      bio: 1000,
+      learningObjectives: 1000,
+    };
+
+    for (const [field, max] of Object.entries(textFields)) {
+      if (body[field] !== undefined) {
+        const val = String(body[field]).trim().slice(0, max);
+        if (field === 'name' && !val) return res.status(400).json({ error: 'Name cannot be empty' });
+        learner[field] = val;
+      }
+    }
+
+    if (body.age !== undefined && body.age !== null && String(body.age).trim() !== '') {
+      const ageNum = Number(body.age);
+      if (!isNaN(ageNum) && ageNum >= 16 && ageNum <= 100) learner.age = ageNum;
+    }
+    if (body.hasCareerGap !== undefined) learner.hasCareerGap = Boolean(body.hasCareerGap);
+    if (body.joiningDate !== undefined) {
+      learner.joiningDate = body.joiningDate ? new Date(body.joiningDate) : null;
+    }
+
+    if (body.resumeUrl !== undefined) {
+      learner.resumeUrl = String(body.resumeUrl).trim();
+    }
+    if (body.paymentReceiptUrl !== undefined) {
+      learner.paymentReceiptUrl = String(body.paymentReceiptUrl).trim();
+    }
+    if (body.profileCompleted !== undefined) {
+      learner.profileCompleted = Boolean(body.profileCompleted);
+    }
+
+    await learner.save();
+
+    await activity.log(req, {
+      category: 'learner',
+      action: 'learner.profile_updated',
+      summary: `Updated onboarding profile for learner ${learner.name} (${learner.email})`,
+      entityType: 'user',
+      entityId: learner._id,
+    });
+
+    // Synchronize to Google Sheets
+    const syncResult = await syncLearnerProfileToSheets(learner);
+
+    res.json({
+      learner,
+      syncResult,
+      message: 'Learner onboarding profile updated successfully.',
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** POST /api/admin/learners/:id/sync-sheets — Admin explicitly triggers or retries Google Sheets sync */
+async function syncLearnerToSheets(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Learner not found' });
+    }
+
+    const learner = await User.findOne({ _id: id, ...LEARNER_FILTER });
+    if (!learner) return res.status(404).json({ error: 'Learner not found' });
+
+    const result = await syncLearnerProfileToSheets(learner);
+
+    await activity.log(req, {
+      category: 'learner',
+      action: 'learner.sheets_synced',
+      summary: result.success
+        ? `Synchronized learner ${learner.email} to Google Sheets (${result.action} row ${result.rowIndex || ''} in "${result.sheet}")`
+        : `Google Sheets sync failed for learner ${learner.email}: ${result.error}`,
+      entityType: 'user',
+      entityId: learner._id,
+    });
+
+    res.json({
+      success: result.success,
+      result,
+      learner,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** GET /api/admin/learners-sheets/test — Tests workbook connection & lists existing sheets */
+async function testSheetsConnection(req, res, next) {
+  try {
+    const customId = req.query?.spreadsheetId || null;
+    const result = await testWorkbookConnection(customId);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** POST /api/admin/learners-sheets/sync-all — Admin triggers historical/batch sync of onboarding profiles */
+async function syncAllLearnersToSheets(req, res, next) {
+  try {
+    const { onlyCompleted, onlyPending, tabName, spreadsheetId } = req.body || {};
+    const result = await migrateHistoricalLearners({
+      onlyCompleted: Boolean(onlyCompleted),
+      onlyPending: Boolean(onlyPending),
+      tabName,
+      spreadsheetId,
+    });
+
+    await activity.log(req, {
+      category: 'learner',
+      action: 'learner.sheets_migrated',
+      summary: result.success
+        ? `Migrated learner onboarding profiles to Google Sheets: ${result.inserted} inserted, ${result.updated} updated, ${result.failed} failed (${result.sheet})`
+        : `Google Sheets migration failed: ${result.error}`,
+      entityType: 'user',
+    });
+
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   listLearners,
   getLearner,
@@ -928,4 +1089,8 @@ module.exports = {
   reactivateCourseAccess,
   resetUserPassword,
   temporaryPassword,
+  updateLearnerProfile,
+  syncLearnerToSheets,
+  syncAllLearnersToSheets,
+  testSheetsConnection,
 };
