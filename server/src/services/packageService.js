@@ -1,15 +1,16 @@
 const Package = require('../models/Package');
 const Course = require('../models/Course');
+const DeviceActivation = require('../models/DeviceActivation');
 
 /**
  * Predefined package definitions matching LMS requirements:
  * Tier 1: Core Skills (SQL, Python, Power BI)
- * Tier 2: Advanced Skills (Data Science, Generative AI)
+ * Tier 2: Advanced Skills (SQL, Python, Power BI, Data Science, Generative AI)
  * Tier 3: Full LMS (All eligible published courses)
  */
 const DEFAULT_PACKAGE_DEFINITIONS = [
   {
-    name: 'Core Skills Package',
+    name: 'Core Skills Package – Tier 1',
     slug: 'core-skills-package',
     identifier: 'core-skills',
     tier: 1,
@@ -26,15 +27,29 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
     ],
   },
   {
-    name: 'Advanced Skills Package',
+    name: 'Advanced Skills Package – Tier 2',
     slug: 'advanced-skills-package',
     identifier: 'advanced-skills',
     tier: 2,
-    description: 'Cutting-edge specialization in Data Science and Generative AI & Prompt Engineering Masterclass.',
-    matchKeywords: ['data science', 'data-science', 'generative ai', 'generative-ai', 'prompt engineering'],
+    description:
+      'Comprehensive advanced learning package covering SQL, Python for Data Analytics, Power BI, Data Science, and Generative AI & Prompt Engineering, combining foundational analytical skills with advanced data and AI specialization.',
+    matchKeywords: [
+      'sql',
+      'python',
+      'power bi',
+      'power-bi',
+      'data science',
+      'data-science',
+      'generative ai',
+      'generative-ai',
+      'prompt engineering',
+    ],
     isFullAccess: false,
     price: 7999,
     features: [
+      'SQL – Database Management & Querying',
+      'Python – Introduction to Data Analytics Using Python',
+      'Power BI – Data Visualization & Business Intelligence',
       'Data Science & Predictive Modeling',
       'Generative AI & Prompt Engineering Masterclass',
       'Advanced projects and case studies',
@@ -42,7 +57,7 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
     ],
   },
   {
-    name: 'Full LMS Package',
+    name: 'Full LMS Package – Tier 3',
     slug: 'full-lms-package',
     identifier: 'full-lms',
     tier: 3,
@@ -100,10 +115,29 @@ async function ensureDefaultPackages() {
           features: def.features,
         });
       } else {
-        // Update course inclusions if package currently has no courses assigned or new courses exist
-        if ((!existing.courses || existing.courses.length === 0) && matchedCourseIds.length > 0) {
+        // Sync package updates: name, description, price, features, and mapped courses
+        existing.name = def.name;
+        existing.description = def.description;
+        existing.price = def.price;
+        existing.features = def.features;
+
+        if (def.identifier === 'advanced-skills') {
           existing.courses = matchedCourseIds;
-          await existing.save();
+        } else if (def.isFullAccess) {
+          existing.courses = matchedCourseIds;
+        } else if (!existing.courses || existing.courses.length === 0) {
+          existing.courses = matchedCourseIds;
+        }
+        await existing.save();
+
+        if (def.identifier === 'advanced-skills' && matchedCourseIds.length > 0) {
+          await DeviceActivation.updateMany(
+            { packageIdentifier: 'advanced-skills' },
+            {
+              $addToSet: { authorizedCourses: { $each: matchedCourseIds } },
+              $set: { packageName: def.name },
+            }
+          );
         }
       }
     }

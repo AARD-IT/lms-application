@@ -29,68 +29,82 @@ function isGrantLive(grant) {
 
 /**
  * Whether `user` may open a course's lessons, videos and materials.
- * Returns { allowed, via: 'staff' | 'full' | 'grant', reason?: 'none' | 'expired' | 'suspended', suspensionReason?: string }.
+ * Returns { allowed, via: 'staff' | 'full' | 'grant' | 'enrollment' | 'activation', reason?: 'none' | 'expired' | 'suspended', suspensionReason?: string }.
+ * Valid access sources include:
+ * - Staff role
+ * - Full Access (User.fullAccess)
+ * - Live CourseAccess grant (manual admin grant, complimentary access, bulk)
+ * - Completed Enrollment (verified individual Razorpay payment)
+ * - Valid PIN / DeviceActivation package including this course
  */
 async function courseAccessFor(user, courseId) {
   if (!user || !courseId) return { allowed: false, reason: 'none' };
   if (user.role === 'admin') return { allowed: true, via: 'staff' };
 
-  // Explicit course-specific suspension check
+  // 1. Explicit course-specific suspension check
   const grant = await CourseAccess.findOne({ studentId: user._id, courseId });
   if (grant?.suspended) {
     return {
       allowed: false,
       reason: 'suspended',
-      suspensionReason: grant.suspensionReason || '',
+      suspensionReason: grant.suspensionReason || 'Your access to this course has been suspended.',
       suspendedAt: grant.suspendedAt || null,
       grant,
     };
   }
 
-  // If an explicit grant exists and is inactive, learner has been unenrolled from this course
-  if (grant && !grant.active) {
-    return { allowed: false, reason: 'none' };
+  // 2. Full Access: User.fullAccess opens every non-suspended course
+  if (user.fullAccess) {
+    return { allowed: true, via: 'full' };
   }
 
-  // Check centralized Device Activation settings:
-  const settings = await settingsService.get();
-  const activationEnabled = settings.activation?.systemEnabled !== false;
+  // 3. Direct CourseAccess grant check (manual admin grant, razorpay grant, complimentary)
+  if (grant && isGrantLive(grant)) {
+    return { allowed: true, via: 'grant', grant };
+  }
 
-  if (activationEnabled) {
-    const activation = await DeviceActivation.findOne({ studentId: user._id });
-    if (!activation) {
-      return { allowed: false, reason: 'none' };
-    }
+  // 4. Completed Enrollment check (verified individual Razorpay payment or admin enrollment)
+  const enrollment = await Enrollment.findOne({
+    studentId: user._id,
+    courseId,
+    status: 'completed',
+  });
+  if (enrollment) {
+    return { allowed: true, via: 'enrollment', enrollment };
+  }
+
+  // 5. Centralized PIN / Package activation check
+  const activation = await DeviceActivation.findOne({
+    $or: [{ studentId: user._id }, { email: user.email }],
+  });
+  if (activation) {
     if (activation.status === ACTIVATION_STATUS.REVOKED) {
       return {
         allowed: false,
         reason: 'suspended',
-        suspensionReason: activation.revocationReason || 'Your course activation has been revoked by the administrator.',
+        suspensionReason: activation.revocationReason || 'Your course activation has been revoked.',
       };
     }
-    if (!activation.isActivated || activation.status !== ACTIVATION_STATUS.ACTIVATED) {
-      return {
-        allowed: false,
-        reason: 'none',
-      };
-    }
-    if (activation.paymentStatus !== PAYMENT_STATUS.VERIFIED) {
-      return {
-        allowed: false,
-        reason: 'none',
-      };
-    }
-    const isAuthorized =
-      (activation.authorizedCourses || []).some((cId) => String(cId) === String(courseId)) ||
-      (grant && isGrantLive(grant));
-    if (!isAuthorized) {
-      return { allowed: false, reason: 'none' };
+    if (
+      activation.isActivated &&
+      activation.status === ACTIVATION_STATUS.ACTIVATED &&
+      activation.paymentStatus === PAYMENT_STATUS.VERIFIED
+    ) {
+      const isIncluded = (activation.authorizedCourses || []).some(
+        (cId) => String(cId) === String(courseId)
+      );
+      if (isIncluded) {
+        return { allowed: true, via: 'activation', activation };
+      }
     }
   }
 
-  if (!grant || !grant.active) return { allowed: false, reason: 'none' };
-  if (!isGrantLive(grant)) return { allowed: false, reason: 'expired' };
-  return { allowed: true, via: 'grant', grant };
+  // Check if grant exists but has expired
+  if (grant && !isGrantLive(grant) && grant.expiresAt && new Date(grant.expiresAt) <= new Date()) {
+    return { allowed: false, reason: 'expired', grant };
+  }
+
+  return { allowed: false, reason: 'none' };
 }
 
 /**
@@ -110,37 +124,64 @@ async function learnerIdsWithAccess(courseId) {
   });
 }
 
-/** Ids of the courses a learner can open through their own grants. Strictly requires verified device activation when enabled. */
+/**
+ * Ids of the courses a learner can open through their own grants, verified payments,
+ * manual authorizations, or activated PIN/packages.
+ */
 async function grantedCourseIds(studentId) {
-  const settings = await settingsService.get();
-  const activationEnabled = settings.activation?.systemEnabled !== false;
-
-  if (activationEnabled) {
-    const activation = await DeviceActivation.findOne({ studentId });
-    if (
-      !activation ||
-      !activation.isActivated ||
-      activation.status !== ACTIVATION_STATUS.ACTIVATED ||
-      activation.paymentStatus !== PAYMENT_STATUS.VERIFIED
-    ) {
-      return [];
-    }
-
-    const grants = await CourseAccess.find({
-      studentId,
-      courseId: { $in: activation.authorizedCourses || [] },
-      active: true,
-      suspended: { $ne: true },
-    }).select('courseId active suspended expiresAt');
-    return grants.filter(isGrantLive).map((g) => g.courseId);
+  const user = await User.findById(studentId);
+  if (!user) return [];
+  if (user.role === 'admin' || user.fullAccess) {
+    const allPublished = await Course.find({ published: { $ne: false } }).select('_id');
+    return allPublished.map((c) => c._id);
   }
 
+  const courseIdSet = new Set();
+
+  // 1. Live CourseAccess grants (manual admin authorization, razorpay, bulk, free)
   const grants = await CourseAccess.find({
     studentId,
     active: true,
     suspended: { $ne: true },
   }).select('courseId active suspended expiresAt');
-  return grants.filter(isGrantLive).map((g) => g.courseId);
+  for (const g of grants.filter(isGrantLive)) {
+    courseIdSet.add(String(g.courseId));
+  }
+
+  // 2. Completed Enrollments (verified Razorpay payments)
+  const enrollments = await Enrollment.find({
+    studentId,
+    status: 'completed',
+  }).select('courseId');
+  for (const e of enrollments) {
+    if (e.courseId) courseIdSet.add(String(e.courseId));
+  }
+
+  // 3. Activated DeviceActivation / Package PIN
+  const activation = await DeviceActivation.findOne({
+    $or: [{ studentId }, { email: user.email }],
+  });
+  if (
+    activation &&
+    activation.isActivated &&
+    activation.status === ACTIVATION_STATUS.ACTIVATED &&
+    activation.paymentStatus === PAYMENT_STATUS.VERIFIED
+  ) {
+    for (const cId of activation.authorizedCourses || []) {
+      courseIdSet.add(String(cId));
+    }
+  }
+
+  // Exclude any explicitly suspended courses
+  const suspendedGrants = await CourseAccess.find({
+    studentId,
+    suspended: true,
+  }).select('courseId');
+  for (const sg of suspendedGrants) {
+    courseIdSet.delete(String(sg.courseId));
+  }
+
+  return Array.from(courseIdSet);
 }
 
 /**

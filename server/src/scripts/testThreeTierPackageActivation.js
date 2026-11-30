@@ -192,6 +192,9 @@ async function runTests() {
 
     const advCourses = await packageService.resolveCoursesForPackage(advPkg);
     const advCourseIds = advCourses.map((c) => String(c._id));
+    assert(advCourseIds.includes(String(sqlCourse._id)), 'Advanced Skills includes SQL course');
+    assert(advCourseIds.includes(String(pythonCourse._id)), 'Advanced Skills includes Python course');
+    assert(advCourseIds.includes(String(powerBiCourse._id)), 'Advanced Skills includes Power BI course');
     assert(advCourseIds.includes(String(dataScienceCourse._id)), 'Advanced Skills includes Data Science course');
     assert(advCourseIds.includes(String(genAiCourse._id)), 'Advanced Skills includes Generative AI course');
 
@@ -436,10 +439,11 @@ async function runTests() {
 
     const grants2 = await CourseAccess.find({ studentId: student2._id, active: true });
     const grantedIds2 = grants2.map((g) => String(g.courseId));
+    assert(grantedIds2.includes(String(sqlCourse._id)), 'SQL unlocked for Student 2');
+    assert(grantedIds2.includes(String(pythonCourse._id)), 'Python unlocked for Student 2');
+    assert(grantedIds2.includes(String(powerBiCourse._id)), 'Power BI unlocked for Student 2');
     assert(grantedIds2.includes(String(dataScienceCourse._id)), 'Data Science unlocked for Student 2');
     assert(grantedIds2.includes(String(genAiCourse._id)), 'Generative AI unlocked for Student 2');
-    assert(!grantedIds2.includes(String(sqlCourse._id)), 'SQL remains locked for Student 2');
-    assert(!grantedIds2.includes(String(powerBiCourse._id)), 'Power BI remains locked for Student 2');
 
     // --- 8. Package 3 (Full LMS Package) Activation ---
     console.log('\n--- 8. Testing Package 3 (Full LMS Package) Activation ---');

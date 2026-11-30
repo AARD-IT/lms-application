@@ -26,7 +26,7 @@ export default function AuthLayout({ title, subtitle, points: fallbackPoints = [
   return (
     <div className="grid min-h-screen lg:grid-cols-2">
       {/* Brand panel */}
-      <aside className="relative hidden overflow-hidden bg-gradient-to-br from-primary-800 via-primary-700 to-primary-600 p-12 lg:flex lg:flex-col">
+      <aside className="relative hidden overflow-y-auto bg-gradient-to-br from-primary-800 via-primary-700 to-primary-600 p-8 xl:p-12 lg:flex lg:flex-col">
         <div className="pointer-events-none absolute inset-0 bg-grid opacity-20" aria-hidden="true" />
         <div
           className="pointer-events-none absolute -right-20 -top-24 h-72 w-72 rounded-full bg-white/10 blur-3xl"
@@ -37,29 +37,29 @@ export default function AuthLayout({ title, subtitle, points: fallbackPoints = [
           aria-hidden="true"
         />
 
-        <div className="relative">
-          <Logo tone="light" variant="full" size="3xl" />
+        <div className="relative shrink-0 mb-8 xl:mb-10">
+          <Logo tone="light" variant="full" size="2xl" />
         </div>
 
         <motion.div
           initial={{ opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-          className="relative mt-auto max-w-md"
+          className="relative max-w-md"
         >
           {loginPage.heading && (
-            <h2 className="text-[2rem] leading-tight tracking-tight text-white">{loginPage.heading}</h2>
+            <h2 className="text-2xl xl:text-[1.85rem] font-bold leading-tight tracking-tight text-white">{loginPage.heading}</h2>
           )}
           {loginPage.description && (
-            <p className="mt-4 whitespace-pre-line text-[15px] leading-relaxed text-primary-100">{loginPage.description}</p>
+            <p className="mt-3.5 whitespace-pre-line text-sm xl:text-[15px] leading-relaxed text-primary-100">{loginPage.description}</p>
           )}
 
           {points.length > 0 && (
-            <ul className="mt-9 space-y-3.5">
+            <ul className="mt-6 space-y-3">
               {points.map((point) => (
                 <li key={point} className="flex items-start gap-3 text-sm text-primary-50">
                   <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-primary-200" aria-hidden="true" />
-                  {point}
+                  <span className="leading-snug">{point}</span>
                 </li>
               ))}
             </ul>
@@ -69,12 +69,12 @@ export default function AuthLayout({ title, subtitle, points: fallbackPoints = [
             <img
               src={image}
               alt={loginPage.imageAlt || ''}
-              className="mt-9 max-h-64 w-full rounded-2xl bg-white/10 object-cover shadow-lg ring-1 ring-white/20"
+              className="mt-6 max-h-52 w-full rounded-2xl bg-white/10 object-cover shadow-lg ring-1 ring-white/20"
             />
           )}
         </motion.div>
 
-        <p className="relative mt-auto pt-10 text-xs text-primary-200/80">
+        <p className="relative mt-auto pt-8 text-xs text-primary-200/80 shrink-0">
           &copy; {new Date().getFullYear()} {branding.platformName} {branding.tagline}
         </p>
       </aside>

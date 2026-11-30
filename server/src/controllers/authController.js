@@ -7,6 +7,7 @@ const mailService = require('../services/mailService');
 const settingsService = require('../services/settingsService');
 const { notifyAdmins } = require('../services/notificationService');
 const { notifySessionTerminated } = require('../services/socketService');
+const { syncLearnerProfileToSheets } = require('../services/learnerSheetsSyncService');
 const { appUrl } = require('../utils/url');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback-dev-secret-key-change-in-prod';
@@ -379,6 +380,11 @@ async function completeProfile(req, res, next) {
       { setting: 'admin.learnerRegistered' }
     );
 
+    // Synchronize complete onboarding profile to Google Sheets (non-blocking)
+    syncLearnerProfileToSheets(req.user).catch((err) => {
+      console.error('[sheets-sync] completeProfile error:', err.message);
+    });
+
     res.json({
       message: 'Comprehensive profile saved successfully. Please wait for payment verification and activation PIN.',
       student: req.user,
@@ -454,6 +460,14 @@ async function updateMe(req, res, next) {
     }
 
     await req.user.save();
+
+    // Synchronize updated profile to Google Sheets (non-blocking)
+    if (req.user.role === 'student') {
+      syncLearnerProfileToSheets(req.user).catch((err) => {
+        console.error('[sheets-sync] updateMe error:', err.message);
+      });
+    }
+
     res.json(req.user);
   } catch (err) {
     next(err);

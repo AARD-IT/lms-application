@@ -22,8 +22,10 @@ import {
   Mail,
   MapPin,
   PauseCircle,
+  Pencil,
   Phone,
   Plus,
+  RefreshCw,
   ShieldAlert,
   ShieldOff,
   ShieldCheck,
@@ -43,8 +45,10 @@ import {
   setLearnerMaterials,
   setLearnerStatus,
   suspendCourseAccess,
+  syncLearnerToSheets,
   toErrorMessage,
   unenrolLearner,
+  updateLearnerProfile,
 } from '../../api/client';
 import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
 import Button from '../../components/common/Button.jsx';
@@ -146,6 +150,86 @@ export default function AdminLearnerDetail() {
     open: false,
     course: null,
   });
+
+  const [syncingSheets, setSyncingSheets] = useState(false);
+  const [editProfileModal, setEditProfileModal] = useState({
+    open: false,
+    saving: false,
+    form: {},
+  });
+
+  const handleOpenEditProfile = () => {
+    if (!record?.learner) return;
+    const l = record.learner;
+    setEditProfileModal({
+      open: true,
+      saving: false,
+      form: {
+        name: l.name || '',
+        phone: l.phone || '',
+        phone2: l.phone2 || '',
+        age: l.age != null ? String(l.age) : '',
+        city: l.city || '',
+        country: l.country || 'India',
+        education: l.education || '',
+        workingProfession: l.workingProfession || '',
+        currentDesignation: l.currentDesignation || '',
+        employmentStatus: l.employmentStatus || 'Fresher',
+        hasCareerGap: Boolean(l.hasCareerGap),
+        careerGapDuration: l.careerGapDuration || '',
+        careerGapReason: l.careerGapReason || '',
+        currentCompany: l.currentCompany || '',
+        joiningDate: l.joiningDate ? new Date(l.joiningDate).toISOString().split('T')[0] : '',
+        currentCtc: l.currentCtc || '',
+        previousCompany: l.previousCompany || '',
+        previousDesignation: l.previousDesignation || '',
+        resumeUrl: l.resumeUrl || '',
+        paymentReceiptUrl: l.paymentReceiptUrl || '',
+        paymentReceiptNotes: l.paymentReceiptNotes || '',
+        headline: l.headline || '',
+        bio: l.bio || '',
+        learningObjectives: l.learningObjectives || '',
+      },
+    });
+  };
+
+  const handleSaveLearnerProfile = async (e) => {
+    e.preventDefault();
+    setEditProfileModal((prev) => ({ ...prev, saving: true }));
+    try {
+      const res = await updateLearnerProfile(
+        record.learner.id || record.learner._id,
+        editProfileModal.form
+      );
+      flash.success(res.message || 'Learner profile updated and synchronized with Google Sheets.');
+      setEditProfileModal({ open: false, saving: false, form: {} });
+      await load();
+    } catch (err) {
+      flash.error(toErrorMessage(err));
+      setEditProfileModal((prev) => ({ ...prev, saving: false }));
+    }
+  };
+
+  const handleSyncSheets = async () => {
+    setSyncingSheets(true);
+    try {
+      const res = await syncLearnerToSheets(record.learner.id || record.learner._id);
+      await load();
+      if (res.success) {
+        flash.success(
+          `Learner synchronized to Google Sheets (${res.result?.action || 'updated'} row ${
+            res.result?.rowIndex || ''
+          } in sheet "${res.result?.sheet || ''}")`
+        );
+      } else {
+        flash.error(`Google Sheets sync status: ${res.result?.error || res.error || 'Failed'}`);
+      }
+    } catch (err) {
+      flash.error(toErrorMessage(err));
+    } finally {
+      setSyncingSheets(false);
+    }
+  };
 
   const load = useCallback(
     () =>
@@ -744,6 +828,81 @@ export default function AdminLearnerDetail() {
                 Verified Onboarding
               </span>
             )}
+          </div>
+
+          {/* Google Sheets Synchronization Card */}
+          <div className="flex flex-col gap-3 rounded-2xl border border-ink-200 bg-white p-4 shadow-sm sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-3">
+              <div
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                  learner.googleSheetsSyncStatus === 'synced'
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : learner.googleSheetsSyncStatus === 'failed'
+                    ? 'bg-red-100 text-red-700'
+                    : 'bg-amber-100 text-amber-700'
+                }`}
+              >
+                <RefreshCw
+                  className={`h-5 w-5 ${syncingSheets ? 'animate-spin' : ''}`}
+                />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-sm font-semibold text-ink-900">
+                    Google Sheets Synchronization
+                  </h4>
+                  <span
+                    className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                      learner.googleSheetsSyncStatus === 'synced'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : learner.googleSheetsSyncStatus === 'failed'
+                        ? 'bg-red-100 text-red-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {learner.googleSheetsSyncStatus === 'synced'
+                      ? 'Synchronized'
+                      : learner.googleSheetsSyncStatus === 'failed'
+                      ? 'Sync Failed / Action Required'
+                      : 'Sync Pending'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-ink-500">
+                  {learner.googleSheetsSyncStatus === 'synced' ? (
+                    <>
+                      Last synced on {formatDate(learner.googleSheetsSyncedAt, true)}
+                      {learner.googleSheetsTabName && ` in tab "${learner.googleSheetsTabName}"`}
+                      {learner.googleSheetsRowIndex && ` (row ${learner.googleSheetsRowIndex})`}.
+                    </>
+                  ) : learner.googleSheetsSyncError ? (
+                    <span className="text-red-600 font-medium">{learner.googleSheetsSyncError}</span>
+                  ) : (
+                    'Profile details will synchronize with workbook 1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM.'
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleSyncSheets}
+                loading={syncingSheets}
+                disabled={syncingSheets}
+              >
+                <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${syncingSheets ? 'animate-spin' : ''}`} />
+                {learner.googleSheetsSyncStatus === 'failed' ? 'Retry Sync' : 'Sync to Sheets'}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleOpenEditProfile}
+              >
+                <Pencil className="mr-1.5 h-3.5 w-3.5" />
+                Edit Onboarding
+              </Button>
+            </div>
           </div>
 
           <div className="grid gap-6 lg:grid-cols-2">
@@ -2031,6 +2190,401 @@ export default function AdminLearnerDetail() {
             />
           </div>
         </div>
+      </Modal>
+
+      {/* Edit Learner Onboarding Profile Modal */}
+      <Modal
+        open={editProfileModal.open}
+        onClose={() => !editProfileModal.saving && setEditProfileModal({ open: false, saving: false, form: {} })}
+        title={`Edit Onboarding Profile – ${record?.learner?.name}`}
+      >
+        <form onSubmit={handleSaveLearnerProfile} className="space-y-4 max-h-[75vh] overflow-y-auto pr-1">
+          <p className="text-xs text-ink-500">
+            Changes saved here update the LMS database and synchronize to the Google Sheets workbook.
+          </p>
+
+          {/* 1. Personal & Contact */}
+          <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-3.5 space-y-3">
+            <h4 className="text-xs font-bold text-ink-900 uppercase tracking-wider">1. Personal & Contact</h4>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="field-label">Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={editProfileModal.form.name || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, name: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">Primary Phone *</label>
+                <input
+                  type="text"
+                  required
+                  value={editProfileModal.form.phone || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, phone: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">Secondary Phone (Optional)</label>
+                <input
+                  type="text"
+                  value={editProfileModal.form.phone2 || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, phone2: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">Age</label>
+                <input
+                  type="number"
+                  min="16"
+                  max="100"
+                  value={editProfileModal.form.age || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, age: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">City</label>
+                <input
+                  type="text"
+                  value={editProfileModal.form.city || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, city: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">Country</label>
+                <input
+                  type="text"
+                  value={editProfileModal.form.country || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, country: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 2. Education */}
+          <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-3.5 space-y-3">
+            <h4 className="text-xs font-bold text-ink-900 uppercase tracking-wider">2. Education</h4>
+            <div>
+              <label className="field-label">Highest Qualification</label>
+              <input
+                type="text"
+                value={editProfileModal.form.education || ''}
+                onChange={(e) =>
+                  setEditProfileModal((prev) => ({
+                    ...prev,
+                    form: { ...prev.form, education: e.target.value },
+                  }))
+                }
+                className="field-input"
+                placeholder="e.g. Bachelor's Degree in Tech, Commerce, etc."
+              />
+            </div>
+          </div>
+
+          {/* 3. Employment & Career */}
+          <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-3.5 space-y-3">
+            <h4 className="text-xs font-bold text-ink-900 uppercase tracking-wider">3. Employment & Career</h4>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="field-label">Working Profession</label>
+                <input
+                  type="text"
+                  value={editProfileModal.form.workingProfession || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, workingProfession: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">Current Designation</label>
+                <input
+                  type="text"
+                  value={editProfileModal.form.currentDesignation || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, currentDesignation: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">Employment Status</label>
+                <select
+                  value={editProfileModal.form.employmentStatus || 'Fresher'}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, employmentStatus: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                >
+                  <option value="Fresher">Fresher / College Student</option>
+                  <option value="Currently Employed">Currently Employed</option>
+                  <option value="Unemployed">Unemployed</option>
+                  <option value="Career Break">Career Break</option>
+                  <option value="Other">Other</option>
+                </select>
+              </div>
+              <div>
+                <label className="field-label">Current Company</label>
+                <input
+                  type="text"
+                  value={editProfileModal.form.currentCompany || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, currentCompany: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">Current CTC (LPA)</label>
+                <input
+                  type="text"
+                  value={editProfileModal.form.currentCtc || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, currentCtc: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                  placeholder="e.g. 6.5"
+                />
+              </div>
+              <div>
+                <label className="field-label">Joining Date</label>
+                <input
+                  type="date"
+                  value={editProfileModal.form.joiningDate || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, joiningDate: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">Previous Company</label>
+                <input
+                  type="text"
+                  value={editProfileModal.form.previousCompany || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, previousCompany: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+              <div>
+                <label className="field-label">Previous Designation</label>
+                <input
+                  type="text"
+                  value={editProfileModal.form.previousDesignation || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, previousDesignation: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
+            </div>
+
+            <div className="pt-2">
+              <label className="flex items-center gap-2 text-xs font-semibold text-ink-900 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(editProfileModal.form.hasCareerGap)}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, hasCareerGap: e.target.checked },
+                    }))
+                  }
+                  className="rounded border-ink-300 text-primary-600"
+                />
+                Learner has Career Gap
+              </label>
+              {editProfileModal.form.hasCareerGap && (
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    placeholder="Gap Duration (e.g. 1 year)"
+                    value={editProfileModal.form.careerGapDuration || ''}
+                    onChange={(e) =>
+                      setEditProfileModal((prev) => ({
+                        ...prev,
+                        form: { ...prev.form, careerGapDuration: e.target.value },
+                      }))
+                    }
+                    className="field-input"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Reason for Gap"
+                    value={editProfileModal.form.careerGapReason || ''}
+                    onChange={(e) =>
+                      setEditProfileModal((prev) => ({
+                        ...prev,
+                        form: { ...prev.form, careerGapReason: e.target.value },
+                      }))
+                    }
+                    className="field-input"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 4. Goals & Headline */}
+          <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-3.5 space-y-3">
+            <h4 className="text-xs font-bold text-ink-900 uppercase tracking-wider">4. Goals & Learning Objectives</h4>
+            <div>
+              <label className="field-label">Headline</label>
+              <input
+                type="text"
+                value={editProfileModal.form.headline || ''}
+                onChange={(e) =>
+                  setEditProfileModal((prev) => ({
+                    ...prev,
+                    form: { ...prev.form, headline: e.target.value },
+                  }))
+                }
+                className="field-input"
+              />
+            </div>
+            <div>
+              <label className="field-label">Learning Objectives</label>
+              <textarea
+                rows={2}
+                value={editProfileModal.form.learningObjectives || ''}
+                onChange={(e) =>
+                  setEditProfileModal((prev) => ({
+                    ...prev,
+                    form: { ...prev.form, learningObjectives: e.target.value },
+                  }))
+                }
+                className="field-input resize-y"
+              />
+            </div>
+          </div>
+
+          {/* 5. Documents (Drive Links) */}
+          <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-3.5 space-y-3">
+            <h4 className="text-xs font-bold text-ink-900 uppercase tracking-wider">5. Documents (Google Drive Links)</h4>
+            <div>
+              <label className="field-label">Resume Drive URL</label>
+              <input
+                type="url"
+                value={editProfileModal.form.resumeUrl || ''}
+                onChange={(e) =>
+                  setEditProfileModal((prev) => ({
+                    ...prev,
+                    form: { ...prev.form, resumeUrl: e.target.value },
+                  }))
+                }
+                className="field-input"
+                placeholder="https://drive.google.com/..."
+              />
+            </div>
+            <div>
+              <label className="field-label">Payment Receipt Drive URL</label>
+              <input
+                type="url"
+                value={editProfileModal.form.paymentReceiptUrl || ''}
+                onChange={(e) =>
+                  setEditProfileModal((prev) => ({
+                    ...prev,
+                    form: { ...prev.form, paymentReceiptUrl: e.target.value },
+                  }))
+                }
+                className="field-input"
+                placeholder="https://drive.google.com/..."
+              />
+            </div>
+            <div>
+              <label className="field-label">Payment Transaction Notes</label>
+              <input
+                type="text"
+                value={editProfileModal.form.paymentReceiptNotes || ''}
+                onChange={(e) =>
+                  setEditProfileModal((prev) => ({
+                    ...prev,
+                    form: { ...prev.form, paymentReceiptNotes: e.target.value },
+                  }))
+                }
+                className="field-input"
+                placeholder="e.g. UTR / Transaction ID"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-3 border-t border-ink-100">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={editProfileModal.saving}
+              onClick={() => setEditProfileModal({ open: false, saving: false, form: {} })}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" loading={editProfileModal.saving}>
+              Save &amp; Sync to Sheets
+            </Button>
+          </div>
+        </form>
       </Modal>
     </div>
   );

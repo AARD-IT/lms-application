@@ -8,6 +8,7 @@ import {
   CalendarClock,
   ClipboardCheck,
   CreditCard,
+  FolderOpen,
   History,
   LayoutDashboard,
   LogOut,
@@ -49,6 +50,7 @@ const GROUPS = [
     label: 'Learning',
     links: [
       { to: '/admin/courses', label: 'Courses', icon: BookOpen, superOnly: true },
+      { to: '/admin/resources', label: 'Resource Library', icon: FolderOpen, superOnly: true },
       { to: '/admin/tasks', label: 'Tasks & reviews', icon: ClipboardCheck },
       { to: '/admin/events', label: 'Events', icon: CalendarClock, superOnly: true },
       { to: '/admin/certificates', label: 'Certificates', icon: Award },

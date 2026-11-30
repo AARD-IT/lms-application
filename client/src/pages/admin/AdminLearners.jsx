@@ -4,6 +4,7 @@ import {
   AlertCircle,
   BookOpen,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -11,6 +12,7 @@ import {
   Copy,
   CreditCard,
   ExternalLink,
+  FileSpreadsheet,
   Filter,
   GraduationCap,
   Mail,
@@ -26,7 +28,16 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { deleteLearner, getCourses, getLearners, setLearnerStatus, toErrorMessage } from '../../api/client';
+import {
+  deleteLearner,
+  getCourses,
+  getLearners,
+  setLearnerStatus,
+  syncLearnerToSheets,
+  syncAllLearnersToSheets,
+  testLearnersSheets,
+  toErrorMessage,
+} from '../../api/client';
 import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
 import Modal from '../../components/common/Modal.jsx';
 import {
@@ -100,6 +111,76 @@ export default function AdminLearners() {
     confirmationInput: '',
     loading: false,
   });
+
+  // Google Sheets sync modal state
+  const [syncModal, setSyncModal] = useState({
+    open: false,
+    loading: false,
+    testingConnection: false,
+    connectionInfo: null,
+    scope: 'all',
+    result: null,
+    error: '',
+  });
+  const [rowSyncingId, setRowSyncingId] = useState(null);
+
+  const handleTestConnection = async () => {
+    setSyncModal((prev) => ({ ...prev, testingConnection: true, error: '' }));
+    try {
+      const res = await testLearnersSheets();
+      setSyncModal((prev) => ({ ...prev, testingConnection: false, connectionInfo: res }));
+    } catch (err) {
+      setSyncModal((prev) => ({
+        ...prev,
+        testingConnection: false,
+        error: toErrorMessage(err) || 'Failed to connect to Google Sheets.',
+      }));
+    }
+  };
+
+  const handleStartHistoricalSync = async () => {
+    setSyncModal((prev) => ({ ...prev, loading: true, error: '', result: null }));
+    try {
+      const options = {
+        onlyPending: syncModal.scope === 'pending',
+        onlyCompleted: syncModal.scope === 'completed',
+      };
+      const res = await syncAllLearnersToSheets(options);
+      setSyncModal((prev) => ({ ...prev, loading: false, result: res }));
+      if (res.success) {
+        flash.success(
+          `Google Sheets migration complete: ${res.inserted || 0} inserted, ${res.updated || 0} updated in "${res.sheet}".`
+        );
+        loadLearners();
+      } else {
+        setSyncModal((prev) => ({ ...prev, error: res.error || 'Failed to complete migration.' }));
+      }
+    } catch (err) {
+      setSyncModal((prev) => ({
+        ...prev,
+        loading: false,
+        error: toErrorMessage(err) || 'Failed to execute Google Sheets synchronization.',
+      }));
+    }
+  };
+
+  const handleSingleLearnerSync = async (learner) => {
+    const learnerId = learner.id || learner._id;
+    setRowSyncingId(learnerId);
+    try {
+      const res = await syncLearnerToSheets(learnerId);
+      if (res.success) {
+        flash.success(`Learner ${learner.email} synced to Google Sheets (${res.result?.action || 'updated'}).`);
+        loadLearners();
+      } else {
+        flash.error(res.result?.error || 'Failed to sync learner to Google Sheets.');
+      }
+    } catch (err) {
+      flash.error(toErrorMessage(err) || 'Failed to sync learner to Google Sheets.');
+    } finally {
+      setRowSyncingId(null);
+    }
+  };
 
   const handleDeleteLearner = async () => {
     if (!deleteModal.learner) return;
@@ -272,6 +353,25 @@ export default function AdminLearners() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setSyncModal((prev) => ({
+                ...prev,
+                open: true,
+                error: '',
+                result: null,
+              }));
+              if (!syncModal.connectionInfo) {
+                handleTestConnection();
+              }
+            }}
+            className="inline-flex items-center gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 shadow-sm transition hover:bg-emerald-100 hover:border-emerald-400"
+            title="Synchronize learner onboarding profiles to Google Sheets"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+            Sync to Google Sheets
+          </button>
           <button
             type="button"
             onClick={loadLearners}
@@ -675,6 +775,17 @@ export default function AdminLearners() {
                                 <span className="text-ink-400 italic">No phone</span>
                               )}
                             </p>
+                            {learner.googleSheetsSyncStatus === 'synced' ? (
+                              <p className="mt-0.5 inline-flex items-center gap-1 text-[10.5px] font-medium text-emerald-600">
+                                <Check className="h-2.5 w-2.5" />
+                                <span>Sheets (Row {learner.googleSheetsRowIndex || '—'})</span>
+                              </p>
+                            ) : learner.googleSheetsSyncStatus === 'failed' ? (
+                              <p className="mt-0.5 inline-flex items-center gap-1 text-[10.5px] font-medium text-red-600" title={learner.googleSheetsSyncError}>
+                                <AlertCircle className="h-2.5 w-2.5" />
+                                <span>Sync Failed</span>
+                              </p>
+                            ) : null}
                           </div>
                         </td>
 
@@ -827,6 +938,19 @@ export default function AdminLearners() {
                                   <ShieldCheck className="h-3.5 w-3.5 text-primary-600" />
                                   Manage Activation
                                 </Link>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenActionId(null);
+                                    handleSingleLearnerSync(learner);
+                                  }}
+                                  disabled={rowSyncingId === (learner.id || learner._id)}
+                                  className="flex w-full items-center gap-2.5 px-3.5 py-2 text-[13px] font-medium text-emerald-700 hover:bg-emerald-50 transition"
+                                >
+                                  <FileSpreadsheet className={`h-3.5 w-3.5 text-emerald-600 ${rowSyncingId === (learner.id || learner._id) ? 'animate-spin' : ''}`} />
+                                  {rowSyncingId === (learner.id || learner._id) ? 'Syncing...' : 'Sync to Google Sheets'}
+                                </button>
 
                                 <div className="my-1 border-t border-ink-100" />
 
@@ -1230,6 +1354,222 @@ export default function AdminLearners() {
               autoComplete="off"
             />
           </div>
+        </div>
+      </Modal>
+
+      {/* 8. Google Sheets Synchronization & Historical Migration Modal */}
+      <Modal
+        open={syncModal.open}
+        onClose={() =>
+          !syncModal.loading &&
+          setSyncModal((prev) => ({ ...prev, open: false, error: '' }))
+        }
+        title="Google Sheets Onboarding Synchronization"
+        description="Synchronize and migrate learner onboarding profile details into the official Google Sheets workbook."
+        footer={
+          <div className="flex items-center justify-between w-full">
+            <button
+              type="button"
+              disabled={syncModal.testingConnection || syncModal.loading}
+              onClick={handleTestConnection}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-600 hover:text-ink-900 transition"
+            >
+              <RotateCcw className={`h-3 w-3 ${syncModal.testingConnection ? 'animate-spin text-primary-600' : ''}`} />
+              {syncModal.testingConnection ? 'Checking...' : 'Test Sheet Access'}
+            </button>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                disabled={syncModal.loading}
+                onClick={() => setSyncModal((prev) => ({ ...prev, open: false, error: '' }))}
+                className="rounded-xl border border-ink-200 bg-white px-4 py-2 text-xs font-semibold text-ink-700 transition hover:bg-ink-50 disabled:opacity-50"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={syncModal.loading}
+                onClick={handleStartHistoricalSync}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {syncModal.loading ? (
+                  <>
+                    <RotateCcw className="h-3.5 w-3.5 animate-spin" />
+                    Synchronizing...
+                  </>
+                ) : (
+                  <>
+                    <FileSpreadsheet className="h-3.5 w-3.5" />
+                    Start Sync
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-4 py-1 text-xs">
+          {/* Target Sheet Card */}
+          <div className="rounded-xl border border-ink-150 bg-ink-50/50 p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-ink-800 flex items-center gap-1.5">
+                <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
+                Target Spreadsheet
+              </span>
+              <a
+                href="https://docs.google.com/spreadsheets/d/1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM/edit"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary-700 hover:underline"
+              >
+                Open in Google Sheets
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-[11.5px] text-ink-600">
+              <div>
+                <span className="text-ink-400 block text-[10.5px]">Spreadsheet ID:</span>
+                <span className="font-mono text-ink-900 break-all">1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM</span>
+              </div>
+              <div>
+                <span className="text-ink-400 block text-[10.5px]">Target Sheet / Tab:</span>
+                <span className="font-semibold text-emerald-700">LMS Onboarding Profile</span>
+              </div>
+            </div>
+
+            {syncModal.connectionInfo && (
+              <div className="pt-2 border-t border-ink-100 flex items-center justify-between text-[11px]">
+                <span className="text-emerald-700 flex items-center gap-1 font-medium">
+                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                  Connected: &quot;{syncModal.connectionInfo.title || 'website data'}&quot;
+                </span>
+                <span className="text-ink-400">
+                  Tabs: {syncModal.connectionInfo.sheets?.map((s) => s.title).join(', ')}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Scope Selection */}
+          <div className="space-y-2">
+            <label className="block font-semibold text-ink-800">Migration & Sync Scope</label>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <label
+                className={`flex cursor-pointer flex-col rounded-xl border p-3 transition ${
+                  syncModal.scope === 'all'
+                    ? 'border-emerald-500 bg-emerald-50/50 text-emerald-900 ring-1 ring-emerald-500'
+                    : 'border-ink-200 bg-white hover:bg-ink-50 text-ink-700'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="syncScope"
+                    checked={syncModal.scope === 'all'}
+                    onChange={() => setSyncModal((prev) => ({ ...prev, scope: 'all' }))}
+                    className="accent-emerald-600"
+                  />
+                  <span className="font-semibold text-xs">All Registered Learners</span>
+                </div>
+                <span className="mt-1 text-[11px] text-ink-500">
+                  Migrates historical and current active learners.
+                </span>
+              </label>
+
+              <label
+                className={`flex cursor-pointer flex-col rounded-xl border p-3 transition ${
+                  syncModal.scope === 'pending'
+                    ? 'border-emerald-500 bg-emerald-50/50 text-emerald-900 ring-1 ring-emerald-500'
+                    : 'border-ink-200 bg-white hover:bg-ink-50 text-ink-700'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="syncScope"
+                    checked={syncModal.scope === 'pending'}
+                    onChange={() => setSyncModal((prev) => ({ ...prev, scope: 'pending' }))}
+                    className="accent-emerald-600"
+                  />
+                  <span className="font-semibold text-xs">Only Pending / Unsynced</span>
+                </div>
+                <span className="mt-1 text-[11px] text-ink-500">
+                  Skips learners already marked as synced.
+                </span>
+              </label>
+
+              <label
+                className={`flex cursor-pointer flex-col rounded-xl border p-3 transition ${
+                  syncModal.scope === 'completed'
+                    ? 'border-emerald-500 bg-emerald-50/50 text-emerald-900 ring-1 ring-emerald-500'
+                    : 'border-ink-200 bg-white hover:bg-ink-50 text-ink-700'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="syncScope"
+                    checked={syncModal.scope === 'completed'}
+                    onChange={() => setSyncModal((prev) => ({ ...prev, scope: 'completed' }))}
+                    className="accent-emerald-600"
+                  />
+                  <span className="font-semibold text-xs">Only Completed Profiles</span>
+                </div>
+                <span className="mt-1 text-[11px] text-ink-500">
+                  Only learners who submitted onboarding details.
+                </span>
+              </label>
+            </div>
+          </div>
+
+          {/* Idempotent upsert note */}
+          <div className="rounded-xl border border-blue-150 bg-blue-50/60 p-3 text-[11.5px] text-blue-900 flex items-start gap-2">
+            <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0 mt-0.5" />
+            <p>
+              <strong>Duplicate Prevention:</strong> The sync matches learners by unique User ID and Email Address. Existing sheet rows will be updated in place without duplicating records or disturbing other sheets.
+            </p>
+          </div>
+
+          {/* Error display */}
+          {syncModal.error && (
+            <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-[11.5px] text-red-800 flex items-start gap-2">
+              <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold">Sync Failure</p>
+                <p className="mt-0.5 text-red-700">{syncModal.error}</p>
+              </div>
+            </div>
+          )}
+
+          {/* Sync Result Summary */}
+          {syncModal.result && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between font-semibold text-emerald-900 text-xs">
+                <span>Migration Completed Successfully</span>
+                <span className="text-[11px] font-normal text-emerald-700">
+                  Tab: {syncModal.result.sheet}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-2 text-center">
+                <div className="rounded-lg bg-white p-2 shadow-xs border border-emerald-100">
+                  <span className="text-[10px] text-ink-400 uppercase tracking-wider block">Total</span>
+                  <span className="text-base font-bold text-ink-900">{syncModal.result.processed || 0}</span>
+                </div>
+                <div className="rounded-lg bg-white p-2 shadow-xs border border-emerald-100">
+                  <span className="text-[10px] text-emerald-600 uppercase tracking-wider block">Inserted</span>
+                  <span className="text-base font-bold text-emerald-600">{syncModal.result.inserted || 0}</span>
+                </div>
+                <div className="rounded-lg bg-white p-2 shadow-xs border border-emerald-100">
+                  <span className="text-[10px] text-blue-600 uppercase tracking-wider block">Updated</span>
+                  <span className="text-base font-bold text-blue-600">{syncModal.result.updated || 0}</span>
+                </div>
+                <div className="rounded-lg bg-white p-2 shadow-xs border border-emerald-100">
+                  <span className="text-[10px] text-ink-400 uppercase tracking-wider block">Failed</span>
+                  <span className="text-base font-bold text-ink-600">{syncModal.result.failed || 0}</span>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </Modal>
     </div>

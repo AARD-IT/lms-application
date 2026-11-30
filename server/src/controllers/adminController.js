@@ -984,10 +984,11 @@ async function broadcastNotification(req, res, next) {
   }
 }
 
-const RESOURCE_TYPES = ['pdf', 'doc', 'slides', 'link'];
+const RESOURCE_TYPES = ['pdf', 'doc', 'slides', 'link', 'video'];
+const VISIBILITY_OPTIONS = ['all_learners', 'enrolled_only', 'restricted', 'admin_only'];
 
 /**
- * Validates a study-material body. With `partial`, only the fields present
+ * Validates a study-material or global resource body. With `partial`, only the fields present
  * are checked (an edit). Returns { fields } or { error }.
  */
 function buildResourceFields(body = {}, { partial = false } = {}) {
@@ -995,53 +996,97 @@ function buildResourceFields(body = {}, { partial = false } = {}) {
 
   if (!partial || body.title !== undefined) {
     const title = String(body.title ?? '').trim();
-    if (!title) return { error: 'Give the material a title.' };
+    if (!title) return { error: 'Give the resource a title.' };
     if (title.length > 160) return { error: 'Keep the title under 160 characters.' };
     fields.title = title;
   }
-  if (body.description !== undefined) fields.description = String(body.description).trim().slice(0, 1000);
+  if (body.description !== undefined) {
+    fields.description = String(body.description || '').trim().slice(0, 1000);
+  }
   if (!partial || body.url !== undefined) {
-    const link = checkUrl(body.url, { allowEmpty: false, label: 'The material link' });
+    const link = checkUrl(body.url, { allowEmpty: false, label: 'The resource link' });
     if (link.error) return { error: link.error };
     fields.url = normaliseDriveLink(link.value);
   }
   if (!partial || body.type !== undefined) {
     const type = body.type || 'pdf';
-    if (!RESOURCE_TYPES.includes(type)) return { error: 'Type must be PDF, Document, Slides or Link.' };
+    if (!RESOURCE_TYPES.includes(type)) return { error: 'Type must be PDF, Document, Slides, Link or Video.' };
     fields.type = type;
+  }
+  if (body.category !== undefined) {
+    fields.category = String(body.category || 'General').trim().slice(0, 80) || 'General';
+  }
+  if (body.visibility !== undefined) {
+    const vis = String(body.visibility || 'all_learners').trim();
+    if (!VISIBILITY_OPTIONS.includes(vis)) {
+      return { error: 'Visibility must be all_learners, enrolled_only, restricted, or admin_only.' };
+    }
+    fields.visibility = vis;
+  }
+  if (body.isPlacementChecklist !== undefined) {
+    fields.isPlacementChecklist = Boolean(body.isPlacementChecklist);
   }
   return { fields };
 }
 
-/** POST /api/admin/resources  body: { courseId, title, description, url, type } */
+/** POST /api/admin/resources  body: { courseId, title, description, url, type, category, visibility } */
 async function addResource(req, res, next) {
   try {
     const { courseId } = req.body || {};
-    if (!courseId || !mongoose.isValidObjectId(courseId)) return res.status(400).json({ error: 'Choose a course.' });
+    const hasCourse = courseId && courseId !== '' && courseId !== 'global';
 
     const { fields, error } = buildResourceFields(req.body);
     if (error) return res.status(400).json({ error });
 
-    const course = await Course.findById(courseId);
-    if (!course) return res.status(404).json({ error: 'Course not found' });
+    let course = null;
+    let isGlobal = true;
 
-    const resource = await Resource.create({ courseId, ...fields });
+    const isChecklist = Boolean(
+      req.body.isPlacementChecklist ||
+      req.body.category === 'Placement Preparation Checklist' ||
+      /Placement Preparation Checklist/i.test(req.body.title || '')
+    );
 
-    // Learners who can open the course see the new material straight away.
-    await notifyUsers(await learnerIdsWithAccess(course._id), {
-      type: 'course_update',
-      title: 'New study material',
-      message: `"${resource.title}" was added to ${course.title}.`,
-      courseId: course._id,
-      link: '/resources',
+    if (isChecklist) {
+      isGlobal = true;
+      fields.isPlacementChecklist = true;
+      fields.category = 'Placement Preparation Checklist';
+      fields.visibility = 'all_learners';
+    } else if (hasCourse) {
+      if (!mongoose.isValidObjectId(courseId)) {
+        return res.status(400).json({ error: 'Invalid course ID.' });
+      }
+      course = await Course.findById(courseId);
+      if (!course) return res.status(404).json({ error: 'Course not found.' });
+      isGlobal = false;
+    }
+
+    const resource = await Resource.create({
+      courseId: isChecklist ? null : (course ? course._id : null),
+      isGlobal,
+      ...fields,
+      createdBy: req.user._id,
     });
+
+    if (course) {
+      // Learners who can open the course see the new material straight away.
+      await notifyUsers(await learnerIdsWithAccess(course._id), {
+        type: 'course_update',
+        title: 'New study material',
+        message: `"${resource.title}" was added to ${course.title}.`,
+        courseId: course._id,
+        link: '/resources',
+      });
+    }
 
     await activity.log(req, {
       category: 'course',
-      action: 'resource.created',
-      summary: `Added study material "${resource.title}" to "${course.title}"`,
-      entityType: 'course',
-      entityId: course._id,
+      action: isGlobal ? 'resource.created_global' : 'resource.created',
+      summary: isGlobal
+        ? `Added global resource "${resource.title}"`
+        : `Added study material "${resource.title}" to "${course.title}"`,
+      entityType: isGlobal ? 'resource' : 'course',
+      entityId: isGlobal ? resource._id : course._id,
     });
 
     res.status(201).json(resource);
@@ -1063,19 +1108,37 @@ async function updateResource(req, res, next) {
       return res.status(404).json({ error: 'Resource not found' });
     }
 
-    // Validate course relationship when courseId is supplied
-    const targetCourseId = req.body?.courseId || req.query?.courseId;
-    if (targetCourseId) {
-      if (!mongoose.isValidObjectId(targetCourseId)) {
-        return res.status(400).json({ error: 'Invalid course ID' });
-      }
-      if (String(resource.courseId) !== String(targetCourseId)) {
-        return res.status(400).json({ error: 'Resource does not belong to the specified course.' });
+    // Optional courseId change: allow switching to global or assigning to another course
+    if (req.body.courseId !== undefined) {
+      const cId = req.body.courseId;
+      if (!cId || cId === 'global' || cId === '') {
+        resource.courseId = null;
+        resource.isGlobal = true;
+      } else if (mongoose.isValidObjectId(cId)) {
+        const course = await Course.findById(cId);
+        if (!course) return res.status(404).json({ error: 'Course not found.' });
+        resource.courseId = course._id;
+        resource.isGlobal = false;
+      } else {
+        return res.status(400).json({ error: 'Invalid course ID.' });
       }
     }
 
     const { fields, error } = buildResourceFields(req.body, { partial: true });
     if (error) return res.status(400).json({ error });
+
+    if (
+      req.body.isPlacementChecklist ||
+      req.body.category === 'Placement Preparation Checklist' ||
+      /Placement Preparation Checklist/i.test(req.body.title || resource.title || '')
+    ) {
+      if (req.body.isPlacementChecklist !== false) {
+        resource.isPlacementChecklist = true;
+        resource.isGlobal = true;
+        resource.courseId = null;
+        resource.visibility = 'all_learners';
+      }
+    }
 
     Object.assign(resource, fields);
     await resource.save();
@@ -1083,9 +1146,9 @@ async function updateResource(req, res, next) {
     await activity.log(req, {
       category: 'course',
       action: 'resource.updated',
-      summary: `Updated study material "${resource.title}"`,
-      entityType: 'course',
-      entityId: resource.courseId,
+      summary: `Updated resource "${resource.title}"`,
+      entityType: 'resource',
+      entityId: resource._id,
     });
 
     res.json(resource);
