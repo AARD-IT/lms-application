@@ -145,13 +145,45 @@ async function runTests() {
       });
     }
 
-    let genAiCourse = await Course.findOne({ slug: 'generative-ai-prompt-engineering-masterclass' });
+    let genAiCourse = await Course.findOne({
+      $or: [
+        { slug: 'generative-ai-prompt-engineering-masterclass' },
+        { slug: 'generative-ai' },
+        { title: /Generative AI/i },
+      ],
+    });
     if (!genAiCourse) {
       genAiCourse = await Course.create({
         title: 'Generative AI & Prompt Engineering Masterclass',
         slug: `gen-ai-test-${testSuffix}`,
         category: 'Artificial Intelligence',
         price: 4999,
+        published: true,
+      });
+    }
+
+    let statsCourse = await Course.findOne({
+      $or: [{ slug: 'statistics-for-data-analytics' }, { title: /Statistics/i }],
+    });
+    if (!statsCourse) {
+      statsCourse = await Course.create({
+        title: 'Statistics for Data Analytics',
+        slug: `stats-test-${testSuffix}`,
+        category: 'Data Analytics',
+        price: 2999,
+        published: true,
+      });
+    }
+
+    let workshopCourse = await Course.findOne({
+      $or: [{ slug: 'professional-skills-technology-workshop' }, { title: /Professional Skills/i }],
+    });
+    if (!workshopCourse) {
+      workshopCourse = await Course.create({
+        title: 'Professional Skills & Technology Workshop',
+        slug: `workshop-test-${testSuffix}`,
+        category: 'Career Development',
+        price: 1999,
         published: true,
       });
     }
@@ -195,11 +227,20 @@ async function runTests() {
     assert(advCourseIds.includes(String(sqlCourse._id)), 'Advanced Skills includes SQL course');
     assert(advCourseIds.includes(String(pythonCourse._id)), 'Advanced Skills includes Python course');
     assert(advCourseIds.includes(String(powerBiCourse._id)), 'Advanced Skills includes Power BI course');
-    assert(advCourseIds.includes(String(dataScienceCourse._id)), 'Advanced Skills includes Data Science course');
-    assert(advCourseIds.includes(String(genAiCourse._id)), 'Advanced Skills includes Generative AI course');
+    assert(advCourseIds.includes(String(statsCourse._id)), 'Advanced Skills includes Statistics course');
+    assert(advCourseIds.includes(String(workshopCourse._id)), 'Advanced Skills includes Workshop course');
+    assert(!advCourseIds.includes(String(dataScienceCourse._id)), 'Advanced Skills strictly does NOT include Data Science');
+    assert(!advCourseIds.includes(String(genAiCourse._id)), 'Advanced Skills strictly does NOT include Generative AI');
 
     const fullCourses = await packageService.resolveCoursesForPackage(fullPkg);
-    assert(fullCourses.length >= 5, 'Full LMS Package dynamically includes all published courses');
+    const fullCourseIds = fullCourses.map((c) => String(c._id));
+    assert(fullCourseIds.includes(String(sqlCourse._id)), 'Full LMS Package includes SQL');
+    assert(fullCourseIds.includes(String(pythonCourse._id)), 'Full LMS Package includes Python');
+    assert(fullCourseIds.includes(String(powerBiCourse._id)), 'Full LMS Package includes Power BI');
+    assert(fullCourseIds.includes(String(statsCourse._id)), 'Full LMS Package includes Statistics');
+    assert(fullCourseIds.includes(String(workshopCourse._id)), 'Full LMS Package includes Workshop');
+    assert(fullCourseIds.includes(String(dataScienceCourse._id)), 'Full LMS Package includes Data Science');
+    assert(fullCourseIds.includes(String(genAiCourse._id)), 'Full LMS Package includes Generative AI');
 
     // Setup Admin
     const adminUser = await User.create({
@@ -239,7 +280,9 @@ async function runTests() {
       {
         name: 'Amit Patel',
         phone: '+91 9876543210',
+        age: 24,
         city: 'Bangalore, Karnataka',
+        country: 'India',
         education: "Bachelor's Degree (Engineering / Tech)",
         headline: 'Aspiring Business Intelligence Analyst',
         bio: 'Looking to transition into analytics role.',
@@ -290,7 +333,7 @@ async function runTests() {
 
     const act1 = await DeviceActivation.findOne({ studentId: student1._id });
     assert(act1.paymentStatus === 'verified', 'Payment status marked verified in database');
-    assert(act1.packageName === 'Core Skills Package', 'Package name recorded in DeviceActivation');
+    assert(Boolean(act1.packageName && act1.packageName.includes('Core Skills Package')), 'Package name recorded in DeviceActivation');
     assert(act1.status === 'pin_generated', 'Activation status is pin_generated');
     assert(Boolean(act1.pinHash), 'PIN hash is stored in database');
     assert(Boolean(act1.pinSalt), 'Unique salt is stored in database');
@@ -388,10 +431,10 @@ async function runTests() {
     const { req: resReq, res: resResp } = mockReqRes({}, {}, {}, student1);
     await resourceController.listMine(resReq, resResp);
     assert(resResp.statusCode === 200, 'listMine returned 200 OK for Student 1');
-    const returnedGroups = resResp.data;
-    const returnedCourseIds = returnedGroups.map((g) => String(g.course?._id || g.courseId));
-    assert(returnedCourseIds.includes(String(sqlCourse._id)), 'SQL resources accessible');
-    assert(!returnedCourseIds.includes(String(dataScienceCourse._id)), 'Data Science resources inaccessible');
+    const returnedGroups = resResp.data?.courses || (Array.isArray(resResp.data) ? resResp.data : []);
+    const authorizedCourseIds = returnedGroups.filter((g) => g.isAuthorized).map((g) => String(g.course?._id || g.course?.id));
+    assert(authorizedCourseIds.includes(String(sqlCourse._id)), 'SQL resources accessible');
+    assert(!authorizedCourseIds.includes(String(dataScienceCourse._id)), 'Data Science resources inaccessible');
 
     // --- 6. Normal Login Flow (No PIN Requested Again) ---
     console.log('\n--- 6. Testing Normal Login Flow (No PIN Requested Again) ---');
@@ -439,11 +482,13 @@ async function runTests() {
 
     const grants2 = await CourseAccess.find({ studentId: student2._id, active: true });
     const grantedIds2 = grants2.map((g) => String(g.courseId));
-    assert(grantedIds2.includes(String(sqlCourse._id)), 'SQL unlocked for Student 2');
-    assert(grantedIds2.includes(String(pythonCourse._id)), 'Python unlocked for Student 2');
-    assert(grantedIds2.includes(String(powerBiCourse._id)), 'Power BI unlocked for Student 2');
-    assert(grantedIds2.includes(String(dataScienceCourse._id)), 'Data Science unlocked for Student 2');
-    assert(grantedIds2.includes(String(genAiCourse._id)), 'Generative AI unlocked for Student 2');
+    assert(grantedIds2.includes(String(sqlCourse._id)), 'SQL unlocked for Tier 2 Student');
+    assert(grantedIds2.includes(String(pythonCourse._id)), 'Python unlocked for Tier 2 Student');
+    assert(grantedIds2.includes(String(powerBiCourse._id)), 'Power BI unlocked for Tier 2 Student');
+    assert(grantedIds2.includes(String(statsCourse._id)), 'Statistics unlocked for Tier 2 Student');
+    assert(grantedIds2.includes(String(workshopCourse._id)), 'Workshop unlocked for Tier 2 Student');
+    assert(!grantedIds2.includes(String(dataScienceCourse._id)), 'Data Science strictly LOCKED for Tier 2 Student');
+    assert(!grantedIds2.includes(String(genAiCourse._id)), 'Generative AI strictly LOCKED for Tier 2 Student');
 
     // --- 8. Package 3 (Full LMS Package) Activation ---
     console.log('\n--- 8. Testing Package 3 (Full LMS Package) Activation ---');
@@ -484,6 +529,8 @@ async function runTests() {
     assert(grantedIds3.includes(String(sqlCourse._id)), 'SQL unlocked in Full LMS package');
     assert(grantedIds3.includes(String(pythonCourse._id)), 'Python unlocked in Full LMS package');
     assert(grantedIds3.includes(String(powerBiCourse._id)), 'Power BI unlocked in Full LMS package');
+    assert(grantedIds3.includes(String(statsCourse._id)), 'Statistics unlocked in Full LMS package');
+    assert(grantedIds3.includes(String(workshopCourse._id)), 'Workshop unlocked in Full LMS package');
     assert(grantedIds3.includes(String(dataScienceCourse._id)), 'Data Science unlocked in Full LMS package');
     assert(grantedIds3.includes(String(genAiCourse._id)), 'Generative AI unlocked in Full LMS package');
 

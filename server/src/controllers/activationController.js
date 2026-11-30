@@ -1124,6 +1124,12 @@ async function activateDevice(req, res, next) {
       );
     }
 
+    // For Tier 3 (Full LMS Package), also enable user.fullAccess for unrestricted platform access
+    if (activation.packageIdentifier === 'full-lms') {
+      student.fullAccess = true;
+      await student.save();
+    }
+
     // Send LMS confirmation notification to student
     try {
       await Notification.create({
