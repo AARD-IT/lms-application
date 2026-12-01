@@ -91,20 +91,28 @@ async function decorateCourses(courses, student) {
     } else if (hasFullAccess) {
       accessStatus = COURSE_ACCESS_STATUS.ACCESS_GRANTED;
       accessVia = 'full';
+    } else if (grant && isGrantLive(grant) && grant.source !== 'package') {
+      // Independent Admin manual authorization, Razorpay individual payment, bulk, or free course grant
+      accessStatus = COURSE_ACCESS_STATUS.ACCESS_GRANTED;
+      accessVia = 'grant';
+    } else if (enrollment?.status === PAYMENT_STATUS.COMPLETED) {
+      // Completed individual course purchase / confirmed enrollment
+      accessStatus = COURSE_ACCESS_STATUS.ACCESS_GRANTED;
+      accessVia = 'enrollment';
     } else if (activation) {
-      const isCourseAuthorized = authorizedCourseSet.has(key) || (grant && isGrantLive(grant));
-      if (isCourseAuthorized) {
-        if (isActivationActivated) {
+      const isPackageCourse = authorizedCourseSet.has(key) || grant?.source === 'package';
+      if (isPackageCourse) {
+        if (isActivationActivated && isPaymentVerified) {
           accessStatus = COURSE_ACCESS_STATUS.ACCESS_GRANTED;
-          accessVia = 'grant';
-        } else if (isPaymentVerified || (grant && isGrantLive(grant))) {
+          accessVia = 'activation';
+        } else if (isPaymentVerified) {
           accessStatus = COURSE_ACCESS_STATUS.ACTIVATION_PENDING;
           accessVia = null;
         } else {
           accessStatus = COURSE_ACCESS_STATUS.PAYMENT_PENDING;
           accessVia = null;
         }
-      } else if (enrollment?.status === PAYMENT_STATUS.PENDING || activation.paymentStatus === PAYMENT_STATUS.PENDING) {
+      } else if (enrollment?.status === PAYMENT_STATUS.PENDING) {
         accessStatus = COURSE_ACCESS_STATUS.PAYMENT_PENDING;
         accessVia = null;
       } else {

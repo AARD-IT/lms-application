@@ -10,8 +10,8 @@ import { getActivationStatus, getOrCreateDeviceId, toErrorMessage } from '../api
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const points = [
-  'One-time 4-digit PIN delivered via LMS Notifications',
-  'Instantly unlocks all courses included in your verified package',
+  '4-digit Category Activation PIN provided for your authorized package',
+  'Instantly unlocks all courses included in your verified category',
   'Once activated, log in normally with email & password without re-entering PIN',
 ];
 
@@ -277,8 +277,8 @@ export default function StudentActivation() {
 
   return (
     <AuthLayout
-      title="Activate Course Package"
-      subtitle="Enter your registered email and the 4-digit PIN received in your LMS notifications."
+      title="Activate Course Category"
+      subtitle="Enter your registered email and your 4-digit Category Activation PIN."
       points={points}
       footer={
         <div className="text-center text-sm text-surface-600">
@@ -361,7 +361,7 @@ export default function StudentActivation() {
             ))}
           </div>
           <p className="mt-2 text-xs text-surface-500">
-            Check your registered email address for the 4-digit code sent upon payment approval.
+            Enter the 4-digit Category Activation PIN assigned to your verified package.
           </p>
         </div>
 

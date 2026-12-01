@@ -244,7 +244,6 @@ async function completeProfile(req, res, next) {
       headline,
       bio,
       learningObjectives,
-      workingProfession,
       currentDesignation,
       employmentStatus,
       hasCareerGap,
@@ -252,6 +251,7 @@ async function completeProfile(req, res, next) {
       careerGapReason,
       currentCompany,
       joiningDate,
+      programJoiningDate,
       currentCtc,
       previousCompany,
       previousDesignation,
@@ -297,6 +297,13 @@ async function completeProfile(req, res, next) {
     if (!education || !String(education).trim()) {
       return res.status(400).json({ error: 'Educational background is required' });
     }
+    if (!programJoiningDate || !String(programJoiningDate).trim()) {
+      return res.status(400).json({ error: 'Program Joining Date is required' });
+    }
+    const parsedProgramJoiningDate = new Date(programJoiningDate);
+    if (isNaN(parsedProgramJoiningDate.getTime())) {
+      return res.status(400).json({ error: 'Please enter a valid Program Joining Date' });
+    }
 
     // Google Drive Link Validations
     if (resumeUrl && String(resumeUrl).trim()) {
@@ -327,7 +334,6 @@ async function completeProfile(req, res, next) {
     req.user.country = country && String(country).trim() ? String(country).trim().slice(0, 80) : req.user.country || 'India';
     req.user.education = String(education).trim().slice(0, 120);
 
-    if (workingProfession !== undefined) req.user.workingProfession = String(workingProfession).trim().slice(0, 120);
     if (currentDesignation !== undefined) req.user.currentDesignation = String(currentDesignation).trim().slice(0, 120);
     if (employmentStatus !== undefined) req.user.employmentStatus = String(employmentStatus).trim().slice(0, 40) || 'Fresher';
     if (hasCareerGap !== undefined) req.user.hasCareerGap = Boolean(hasCareerGap);
@@ -336,6 +342,7 @@ async function completeProfile(req, res, next) {
 
     if (currentCompany !== undefined) req.user.currentCompany = String(currentCompany).trim().slice(0, 120);
     if (joiningDate !== undefined) req.user.joiningDate = joiningDate ? new Date(joiningDate) : null;
+    req.user.programJoiningDate = parsedProgramJoiningDate;
     if (currentCtc !== undefined) req.user.currentCtc = String(currentCtc).trim().slice(0, 60);
 
     if (previousCompany !== undefined) req.user.previousCompany = String(previousCompany).trim().slice(0, 120);
@@ -408,7 +415,6 @@ async function updateMe(req, res, next) {
       headline: 120,
       bio: 1000,
       learningObjectives: 1000,
-      workingProfession: 120,
       currentDesignation: 120,
       employmentStatus: 40,
       careerGapDuration: 80,
@@ -436,6 +442,17 @@ async function updateMe(req, res, next) {
     }
     if (body.joiningDate !== undefined) {
       req.user.joiningDate = body.joiningDate ? new Date(body.joiningDate) : null;
+    }
+    if (body.programJoiningDate !== undefined) {
+      if (body.programJoiningDate && String(body.programJoiningDate).trim()) {
+        const parsed = new Date(body.programJoiningDate);
+        if (isNaN(parsed.getTime())) {
+          return res.status(400).json({ error: 'Please enter a valid Program Joining Date' });
+        }
+        req.user.programJoiningDate = parsed;
+      } else {
+        req.user.programJoiningDate = null;
+      }
     }
     if (body.resumeUrl !== undefined) {
       const url = String(body.resumeUrl).trim();

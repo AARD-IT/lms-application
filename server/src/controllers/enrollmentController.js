@@ -2,25 +2,120 @@ const Course = require('../models/Course');
 const CourseAccess = require('../models/CourseAccess');
 const Enrollment = require('../models/Enrollment');
 const settingsService = require('../services/settingsService');
+const packageService = require('../services/packageService');
+const couponService = require('../services/couponService');
 const { notifyUser, notifyAdmins } = require('../services/notificationService');
-const { grantCourseAccess, isGrantLive, rupees } = require('../services/enrolmentService');
+const { grantCourseAccess, isGrantLive, markPaymentSuccessful, rupees } = require('../services/enrolmentService');
 
 const METHODS = new Set(['free', 'upi', 'card', 'netbanking', 'bank-transfer']);
 
-/**
- * Enrolment / checkout for the manual payment path.
- *
- * A free course is granted on the spot (unless Settings turns free
- * self-enrolment off). A paid course records a `pending` transaction and
- * notifies the admin team; marking it paid from Admin → Payments is what
- * enrols the learner. Online card/UPI payment goes through Razorpay instead —
- * see paymentController.createRazorpayOrder.
- */
-
-/** POST /api/enrollments  body: { courseId, method? } */
+/** POST /api/enrollments  body: { courseId?, packageIdentifier?, method?, couponCode? } */
 async function enrol(req, res, next) {
   try {
-    const { courseId, method } = req.body || {};
+    const { courseId, packageIdentifier, method, couponCode } = req.body || {};
+    const studentId = req.user._id;
+
+    // --- Full LMS / Package Enrollment Path ---
+    if (!courseId && packageIdentifier) {
+      const pkg = await packageService.getPackageByIdOrIdentifier(packageIdentifier);
+      if (!pkg) return res.status(404).json({ error: 'Package not found' });
+
+      if (pkg.isFullAccess && req.user.fullAccess) {
+        return res.status(200).json({
+          status: 'completed',
+          alreadyEnrolled: true,
+          message: 'You already have Full LMS Access.',
+        });
+      }
+
+      const originalAmount = Math.max(0, Number(pkg.price) || 0);
+      let finalAmount = originalAmount;
+      let discountAmount = 0;
+      let appliedCoupon = '';
+
+      if (couponCode && String(couponCode).trim()) {
+        try {
+          const disc = await couponService.validateAndCalculateDiscount({
+            code: couponCode,
+            baseAmount: originalAmount,
+            targetType: pkg.identifier === 'full-lms' ? 'full_lms' : 'package',
+          });
+          finalAmount = disc.finalAmount;
+          discountAmount = disc.discountAmount;
+          appliedCoupon = disc.code;
+        } catch (couponErr) {
+          return res.status(400).json({ error: couponErr.message, code: couponErr.code || 'INVALID_COUPON' });
+        }
+      }
+
+      const isFree = finalAmount <= 0;
+      const resolvedMethod = isFree ? 'free' : METHODS.has(method) ? method : 'upi';
+
+      let enrollment = await Enrollment.findOne({ studentId, courseId: null, packageIdentifier: pkg.identifier });
+      if (!enrollment) {
+        enrollment = new Enrollment({
+          studentId,
+          courseId: null,
+          packageId: pkg._id,
+          packageIdentifier: pkg.identifier,
+          packageName: pkg.name,
+          transactionId: Enrollment.generateTransactionId(),
+          history: [],
+        });
+      } else {
+        enrollment.attempts = (enrollment.attempts || 1) + 1;
+        if (!enrollment.transactionId) enrollment.transactionId = Enrollment.generateTransactionId();
+      }
+
+      Object.assign(enrollment, {
+        packageId: pkg._id,
+        packageIdentifier: pkg.identifier,
+        packageName: pkg.name,
+        originalAmount,
+        discountAmount,
+        couponCode: appliedCoupon,
+        amount: finalAmount,
+        currency: 'INR',
+        method: resolvedMethod,
+        gateway: 'manual',
+        status: isFree ? 'completed' : 'pending',
+        failureReason: '',
+        ...(isFree ? { confirmedAt: new Date() } : {}),
+      });
+      enrollment.history.push({
+        status: enrollment.status,
+        note: isFree
+          ? `Free package enrolment${appliedCoupon ? ` (coupon ${appliedCoupon})` : ''}`
+          : `Package checkout by ${resolvedMethod}${appliedCoupon ? ` (coupon ${appliedCoupon})` : ''}`,
+      });
+      await enrollment.save();
+
+      if (isFree) {
+        const { granted } = await markPaymentSuccessful(enrollment, { note: 'Free / 100% discounted package enrolment' });
+        return res.status(201).json({ ...enrollment.toJSON(), granted });
+      }
+
+      await notifyUser(studentId, {
+        type: 'payment',
+        title: 'Payment pending',
+        message: `We have your enrolment for "${pkg.name}" (${rupees(finalAmount)}). Access opens as soon as your payment is confirmed.`,
+        link: '/my-courses',
+      });
+
+      await notifyAdmins(
+        {
+          type: 'payment',
+          title: 'Package payment pending',
+          message: `${req.user.name} enrolled in "${pkg.name}" (${rupees(finalAmount)} by ${resolvedMethod}).`,
+          link: '/admin/payments',
+        },
+        { setting: 'admin.paymentPending' }
+      );
+
+      return res.status(201).json({ ...enrollment.toJSON(), granted: false });
+    }
+
+    // --- Individual Course Enrollment Path ---
     if (!courseId) return res.status(400).json({ error: 'courseId is required' });
 
     const course = await Course.findById(courseId);
@@ -28,8 +123,6 @@ async function enrol(req, res, next) {
     if (course.published === false) {
       return res.status(400).json({ error: 'This course is not open for enrolment yet' });
     }
-
-    const studentId = req.user._id;
 
     // Already has access (Full Access, or a live grant) — nothing to pay for, nothing to queue.
     // Full Access does not bypass an explicit suspension.
@@ -45,14 +138,38 @@ async function enrol(req, res, next) {
     const { learning } = await settingsService.get();
 
     // Price is read from the course, never from the request body.
-    const amount = Number(course.price) || 0;
+    const originalAmount = Number(course.price) || 0;
+    let amount = originalAmount;
+    let discountAmount = 0;
+    let appliedCoupon = '';
+
+    if (originalAmount > 0 && couponCode && String(couponCode).trim()) {
+      try {
+        const disc = await couponService.validateAndCalculateDiscount({
+          code: couponCode,
+          baseAmount: originalAmount,
+          targetType: 'course',
+          courseId: course._id,
+        });
+        amount = disc.finalAmount;
+        discountAmount = disc.discountAmount;
+        appliedCoupon = disc.code;
+      } catch (couponErr) {
+        return res.status(400).json({ error: couponErr.message, code: couponErr.code || 'INVALID_COUPON' });
+      }
+    }
+
     const isFree = amount <= 0;
-    const grantNow = isFree && learning.freeCourseSelfEnrol;
+    const grantNow = isFree && (originalAmount <= 0 ? learning.freeCourseSelfEnrol : true);
     const resolvedMethod = isFree ? 'free' : METHODS.has(method) ? method : 'upi';
 
     let enrollment = await Enrollment.findOne({ studentId, courseId });
     const status = grantNow ? 'completed' : 'pending';
-    const note = isFree ? (grantNow ? 'Free enrolment' : 'Free enrolment awaiting approval') : `Checkout by ${resolvedMethod}`;
+    const note = isFree
+      ? grantNow
+        ? `Free enrolment${appliedCoupon ? ` (coupon ${appliedCoupon})` : ''}`
+        : 'Free enrolment awaiting approval'
+      : `Checkout by ${resolvedMethod}${appliedCoupon ? ` (coupon ${appliedCoupon})` : ''}`;
 
     if (!enrollment) {
       enrollment = new Enrollment({
@@ -67,6 +184,9 @@ async function enrol(req, res, next) {
       if (!enrollment.transactionId) enrollment.transactionId = Enrollment.generateTransactionId();
     }
     Object.assign(enrollment, {
+      originalAmount,
+      discountAmount,
+      couponCode: appliedCoupon,
       amount,
       currency: 'INR',
       method: resolvedMethod,
@@ -79,6 +199,9 @@ async function enrol(req, res, next) {
     await enrollment.save();
 
     if (grantNow) {
+      if (appliedCoupon) {
+        await couponService.incrementCouponUsage(appliedCoupon).catch(() => {});
+      }
       await grantCourseAccess(studentId, course, {
         source: 'free',
         learnerNotice: {

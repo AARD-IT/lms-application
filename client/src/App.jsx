@@ -160,6 +160,7 @@ export default function App() {
               {/* Checkout lives under /courses so it reads as a step in the
                   catalogue flow, but it needs a signed-in student. */}
               <Route path="/courses/:courseId/enrol" element={<Checkout />} />
+              <Route path="/enrol/full-lms" element={<Checkout />} />
               <Route path="/wishlist" element={<Wishlist />} />
               <Route path="/profile" element={<Profile />} />
               <Route path="/settings" element={<SettingsPage />} />

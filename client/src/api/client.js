@@ -319,8 +319,8 @@ export const getAdminStudentCertifications = (params) =>
   api.get('/admin/student-certifications', { params }).then((r) => r.data);
 
 // --- online payment (Razorpay) ------------------------------------------------------
-export const createRazorpayOrder = (courseId) =>
-  api.post('/payments/razorpay/order', { courseId }).then((r) => r.data);
+export const createRazorpayOrder = (courseId, options = {}) =>
+  api.post('/payments/razorpay/order', { ...(courseId ? { courseId } : {}), ...options }).then((r) => r.data);
 export const verifyRazorpayPayment = (payload) =>
   api.post('/payments/razorpay/verify', payload).then((r) => r.data);
 export const reportRazorpayFailure = (payload) =>
@@ -402,9 +402,10 @@ export const verifyCertificate = (serial) =>
   api.get(`/certificates/verify/${serial}`).then((r) => r.data);
 
 // --- enrolment / checkout ---------------------------------------------------
-export const enrol = (courseId, method) =>
-  api.post('/enrollments', { courseId, method }).then((r) => r.data);
+export const enrol = (courseId, method, options = {}) =>
+  api.post('/enrollments', { ...(courseId ? { courseId } : {}), method, ...options }).then((r) => r.data);
 export const getMyEnrollments = () => api.get('/enrollments/mine').then((r) => r.data);
+export const validateCoupon = (payload) => api.post('/coupons/validate', payload).then((r) => r.data);
 
 // --- upcoming events --------------------------------------------------------
 export const getEvents = (scope = 'upcoming') =>
@@ -538,10 +539,8 @@ export const getPackage = (id) => api.get(`/packages/${id}`).then((r) => r.data)
 export const getAdminPackages = () => api.get('/admin/activation/packages').then((r) => r.data);
 export const updatePackageCourses = (id, payload) =>
   api.put(`/admin/activation/packages/${id}/courses`, payload).then((r) => r.data);
-export const generatePackagePin = (payload) =>
-  api.post('/admin/activation/generate-package-pin', payload).then((r) => r.data);
-export const regeneratePackagePin = (payload) =>
-  api.post('/admin/activation/regenerate-package-pin', payload).then((r) => r.data);
+export const authorizeActivationCategory = (payload) =>
+  api.post('/admin/activation/authorize-category', payload).then((r) => r.data);
 
 // --- device activation & PIN system (student) ---
 export const activateDevice = (payload) =>
@@ -590,6 +589,8 @@ export const getActivationStatus = async () => {
 };
 
 // --- device activation & PIN management (admin) ---
+export const getAdminCategories = () =>
+  api.get('/admin/activation/categories').then((r) => r.data);
 export const getStudentActivation = (studentId) =>
   api.get(`/admin/activation/student/${studentId}`).then((r) => r.data);
 export const listActivations = (params) =>
@@ -598,8 +599,6 @@ export const verifyActivationPayment = (payload) =>
   api.post('/admin/activation/verify-payment', payload).then((r) => r.data);
 export const authorizeActivationCourses = (payload) =>
   api.post('/admin/activation/authorize-courses', payload).then((r) => r.data);
-export const generateActivationPin = (payload) =>
-  api.post('/admin/activation/generate-pin', payload).then((r) => r.data);
 export const resetActivation = (payload) =>
   api.post('/admin/activation/reset', payload).then((r) => r.data);
 export const revokeActivation = (payload) =>

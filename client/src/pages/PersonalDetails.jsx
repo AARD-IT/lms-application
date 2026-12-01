@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
@@ -98,7 +98,6 @@ export default function PersonalDetails() {
     headline: student?.headline || '',
     bio: student?.bio || '',
     learningObjectives: student?.learningObjectives || student?.bio || '',
-    workingProfession: student?.workingProfession || '',
     currentDesignation: student?.currentDesignation || '',
     employmentStatus: student?.employmentStatus || 'Fresher',
     hasCareerGap: Boolean(student?.hasCareerGap),
@@ -106,6 +105,7 @@ export default function PersonalDetails() {
     careerGapReason: student?.careerGapReason || '',
     currentCompany: student?.currentCompany || '',
     joiningDate: student?.joiningDate ? new Date(student.joiningDate).toISOString().split('T')[0] : '',
+    programJoiningDate: student?.programJoiningDate ? new Date(student.programJoiningDate).toISOString().split('T')[0] : '',
     currentCtc: student?.currentCtc || '',
     previousCompany: student?.previousCompany || '',
     previousDesignation: student?.previousDesignation || '',
@@ -133,7 +133,6 @@ export default function PersonalDetails() {
         headline: student.headline || prev.headline,
         bio: student.bio || prev.bio,
         learningObjectives: student.learningObjectives || student.bio || prev.learningObjectives,
-        workingProfession: student.workingProfession || prev.workingProfession,
         currentDesignation: student.currentDesignation || prev.currentDesignation,
         employmentStatus: student.employmentStatus || prev.employmentStatus || 'Fresher',
         hasCareerGap: student.hasCareerGap !== undefined ? Boolean(student.hasCareerGap) : prev.hasCareerGap,
@@ -141,6 +140,7 @@ export default function PersonalDetails() {
         careerGapReason: student.careerGapReason || prev.careerGapReason,
         currentCompany: student.currentCompany || prev.currentCompany,
         joiningDate: student.joiningDate ? new Date(student.joiningDate).toISOString().split('T')[0] : prev.joiningDate,
+        programJoiningDate: student.programJoiningDate ? new Date(student.programJoiningDate).toISOString().split('T')[0] : prev.programJoiningDate,
         currentCtc: student.currentCtc || prev.currentCtc,
         previousCompany: student.previousCompany || prev.previousCompany,
         previousDesignation: student.previousDesignation || prev.previousDesignation,
@@ -197,6 +197,11 @@ export default function PersonalDetails() {
 
     if (!form.city.trim()) errs.city = 'City / Location is required';
     if (!form.country.trim()) errs.country = 'Country is required';
+    if (!form.programJoiningDate || !String(form.programJoiningDate).trim()) {
+      errs.programJoiningDate = 'Program Joining Date is required';
+    } else if (isNaN(new Date(form.programJoiningDate).getTime())) {
+      errs.programJoiningDate = 'Please select a valid Program Joining Date';
+    }
     if (!form.education.trim()) errs.education = 'Educational background is required';
 
     if (form.hasCareerGap && !form.careerGapDuration.trim()) {
@@ -227,8 +232,7 @@ export default function PersonalDetails() {
     e.preventDefault();
     setSubmitError('');
     if (!validate()) {
-      const firstError = Object.values(errors)[0];
-      if (firstError) setSubmitError('Please correct the highlighted errors before submitting.');
+      setSubmitError('Please correct the highlighted errors before submitting.');
       return;
     }
 
@@ -238,14 +242,17 @@ export default function PersonalDetails() {
         ...form,
         age: Number(form.age),
       });
-      setSubmitted(true);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      navigate('/courses', { replace: true });
     } catch (err) {
       setSubmitError(toErrorMessage(err, 'Failed to save onboarding details. Please try again.'));
     } finally {
       setSubmitting(false);
     }
   };
+
+  if (student && student.role !== 'admin' && student.profileCompleted) {
+    return <Navigate to="/courses" replace />;
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 py-10 px-4 sm:px-6 lg:px-8">
@@ -411,6 +418,12 @@ export default function PersonalDetails() {
                 <div>
                   <span className="text-slate-500 block">Education:</span>
                   <span className="font-semibold text-slate-900">{form.education || student?.education}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Program Joining Date:</span>
+                  <span className="font-semibold text-slate-900">
+                    {form.programJoiningDate || (student?.programJoiningDate ? new Date(student.programJoiningDate).toISOString().split('T')[0] : null) || 'Not provided'}
+                  </span>
                 </div>
                 <div>
                   <span className="text-slate-500 block">Employment Status:</span>
@@ -672,7 +685,7 @@ export default function PersonalDetails() {
                   </div>
 
                   {/* Country */}
-                  <div className="md:col-span-2">
+                  <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
                       Country <span className="text-red-500">*</span>
                     </label>
@@ -693,6 +706,31 @@ export default function PersonalDetails() {
                       </select>
                     </div>
                     {errors.country && <p className="text-xs text-red-600 mt-1">{errors.country}</p>}
+                  </div>
+
+                  {/* Program Joining Date */}
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                      Program Joining Date <span className="text-red-500">*</span>
+                    </label>
+                    <div className="relative">
+                      <Calendar className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                      <input
+                        type="date"
+                        value={form.programJoiningDate}
+                        onChange={setField('programJoiningDate')}
+                        className={`w-full pl-10 pr-3.5 py-2.5 rounded-xl border text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary-500/20 transition-colors ${
+                          errors.programJoiningDate ? 'border-red-300 bg-red-50/30' : 'border-slate-200 bg-white'
+                        }`}
+                      />
+                    </div>
+                    {errors.programJoiningDate ? (
+                      <p className="text-xs text-red-600 mt-1">{errors.programJoiningDate}</p>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Date you officially joined or are scheduled to join this program.
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -751,20 +789,6 @@ export default function PersonalDetails() {
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {/* Working Profession */}
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                      Working Profession <span className="text-slate-400 font-normal">(Optional)</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={form.workingProfession}
-                      onChange={setField('workingProfession')}
-                      placeholder="e.g. Software Engineer / Accountant / Student"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
-                    />
-                  </div>
-
                   {/* Current Designation */}
                   <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
@@ -774,13 +798,13 @@ export default function PersonalDetails() {
                       type="text"
                       value={form.currentDesignation}
                       onChange={setField('currentDesignation')}
-                      placeholder="e.g. Associate Analyst / Trainee"
+                      placeholder="e.g. Associate Analyst / Trainee / Student"
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
                     />
                   </div>
 
                   {/* Employment Status */}
-                  <div className="md:col-span-2">
+                  <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
                       Current Employment Status <span className="text-red-500">*</span>
                     </label>

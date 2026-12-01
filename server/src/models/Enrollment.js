@@ -34,7 +34,10 @@ const historySchema = new mongoose.Schema(
 const enrollmentSchema = new mongoose.Schema(
   {
     studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
-    courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', required: true, index: true },
+    courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', default: null, index: true },
+    packageId: { type: mongoose.Schema.Types.ObjectId, ref: 'Package', default: null, index: true },
+    packageIdentifier: { type: String, default: '', trim: true },
+    packageName: { type: String, default: '', trim: true },
 
     status: { type: String, enum: STATUSES, default: 'pending', index: true },
 
@@ -42,6 +45,9 @@ const enrollmentSchema = new mongoose.Schema(
     transactionId: { type: String, unique: true, sparse: true },
 
     // Captured at checkout so a later price change cannot rewrite history.
+    originalAmount: { type: Number, default: 0 },
+    discountAmount: { type: Number, default: 0 },
+    couponCode: { type: String, default: '', uppercase: true, trim: true },
     amount: { type: Number, default: 0 },
     currency: { type: String, default: 'INR' },
     method: { type: String, default: '' }, // 'free' | 'upi' | 'card' | 'netbanking' | 'bank-transfer' | 'razorpay'

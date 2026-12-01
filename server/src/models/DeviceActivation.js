@@ -71,6 +71,12 @@ const deviceActivationSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    pinCategory: {
+      type: String,
+      enum: ['A', 'B', 'C', ''],
+      default: '',
+      index: true,
+    },
     onboardingDetailsSubmittedAt: { type: Date },
 
     // Course authorization

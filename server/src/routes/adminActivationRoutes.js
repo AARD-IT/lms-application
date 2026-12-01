@@ -7,6 +7,9 @@ const { requireAuth, requireAdmin, requireSuperAdmin } = require('../middleware/
 const staff = [requireAuth, requireAdmin];
 const superAdmin = [requireAuth, requireSuperAdmin];
 
+// Centralized fixed 3-category PIN configuration (Admin only)
+router.get('/categories', ...staff, activationController.getFixedCategories);
+
 // List all activations
 router.get('/list', ...staff, activationController.listActivations);
 
@@ -15,6 +18,9 @@ router.get('/student/:studentId', ...staff, activationController.getStudentActiv
 
 // Verify student payment
 router.post('/verify-payment', ...staff, activationController.verifyPayment);
+
+// Verify payment & authorize fixed Category A, B, or C
+router.post('/authorize-category', ...staff, activationController.authorizeCategory);
 
 // Authorize courses for student
 router.post('/authorize-courses', ...staff, activationController.authorizeCourses);

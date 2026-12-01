@@ -941,7 +941,6 @@ async function updateLearnerProfile(req, res, next) {
       city: 80,
       country: 80,
       education: 120,
-      workingProfession: 120,
       currentDesignation: 120,
       employmentStatus: 40,
       careerGapDuration: 80,
@@ -971,6 +970,17 @@ async function updateLearnerProfile(req, res, next) {
     if (body.hasCareerGap !== undefined) learner.hasCareerGap = Boolean(body.hasCareerGap);
     if (body.joiningDate !== undefined) {
       learner.joiningDate = body.joiningDate ? new Date(body.joiningDate) : null;
+    }
+    if (body.programJoiningDate !== undefined) {
+      if (body.programJoiningDate && String(body.programJoiningDate).trim()) {
+        const parsed = new Date(body.programJoiningDate);
+        if (isNaN(parsed.getTime())) {
+          return res.status(400).json({ error: 'Please enter a valid Program Joining Date' });
+        }
+        learner.programJoiningDate = parsed;
+      } else {
+        learner.programJoiningDate = null;
+      }
     }
 
     if (body.resumeUrl !== undefined) {

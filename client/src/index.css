@@ -73,7 +73,7 @@
            transition hover:bg-ink-50 hover:text-ink-900;
   }
   .sidebar-link-active {
-    @apply bg-primary-50 font-semibold text-primary-700 hover:bg-primary-50 hover:text-primary-700;
+    @apply bg-primary-50/90 font-semibold text-primary-700 ring-1 ring-primary-200/70 hover:bg-primary-50 hover:text-primary-700;
   }
   .sidebar-link-active::before {
     content: '';

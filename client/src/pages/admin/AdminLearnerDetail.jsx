@@ -172,7 +172,6 @@ export default function AdminLearnerDetail() {
         city: l.city || '',
         country: l.country || 'India',
         education: l.education || '',
-        workingProfession: l.workingProfession || '',
         currentDesignation: l.currentDesignation || '',
         employmentStatus: l.employmentStatus || 'Fresher',
         hasCareerGap: Boolean(l.hasCareerGap),
@@ -180,6 +179,7 @@ export default function AdminLearnerDetail() {
         careerGapReason: l.careerGapReason || '',
         currentCompany: l.currentCompany || '',
         joiningDate: l.joiningDate ? new Date(l.joiningDate).toISOString().split('T')[0] : '',
+        programJoiningDate: l.programJoiningDate ? new Date(l.programJoiningDate).toISOString().split('T')[0] : '',
         currentCtc: l.currentCtc || '',
         previousCompany: l.previousCompany || '',
         previousDesignation: l.previousDesignation || '',
@@ -953,6 +953,11 @@ export default function AdminLearnerDetail() {
                 <Detail icon={Globe} label="Country">
                   {learner.country || 'India'}
                 </Detail>
+                <Detail icon={Calendar} label="Program Joining Date">
+                  {learner.programJoiningDate
+                    ? formatDate(learner.programJoiningDate)
+                    : 'Not provided'}
+                </Detail>
                 <Detail icon={Calendar} label="Account Created">
                   {formatDate(learner.createdAt, true)}
                 </Detail>
@@ -978,9 +983,6 @@ export default function AdminLearnerDetail() {
             {/* 3. Professional Status & Career Background */}
             <Panel icon={Briefcase} title="3. Professional Status & Background">
               <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Detail icon={Briefcase} label="Working Profession">
-                  {learner.workingProfession || 'Not specified'}
-                </Detail>
                 <Detail icon={User} label="Current Designation">
                   {learner.currentDesignation || 'Not specified'}
                 </Detail>
@@ -1217,7 +1219,7 @@ export default function AdminLearnerDetail() {
                           className="text-xs"
                         >
                           <KeyRound className="h-3.5 w-3.5 mr-1" />
-                          Verify &amp; Issue PIN
+                          Verify &amp; Authorize Category
                         </Button>
                       </>
                     ) : (
@@ -1232,7 +1234,7 @@ export default function AdminLearnerDetail() {
               <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/70 p-3.5 text-xs text-sky-950 flex items-start gap-2.5">
                 <ShieldCheck className="h-4 w-4 shrink-0 text-sky-600 mt-0.5" />
                 <p>
-                  <strong>Admin Payment Notice:</strong> Submitting a receipt link does not automatically activate device PINs or grant course authorization. After verifying the bank/UPI transaction proof, open the <strong>Device Activation &amp; PIN</strong> tab to select the package and generate the learner&apos;s single-use activation PIN.
+                  <strong>Admin Payment Notice:</strong> Submitting a receipt link does not automatically grant course authorization. After verifying the bank/UPI transaction proof, open the <strong>Device Activation &amp; PIN</strong> tab to select Category A, B, or C and authorize course access.
                 </p>
               </div>
             </Panel>
@@ -2295,6 +2297,20 @@ export default function AdminLearnerDetail() {
                   className="field-input"
                 />
               </div>
+              <div>
+                <label className="field-label">Program Joining Date</label>
+                <input
+                  type="date"
+                  value={editProfileModal.form.programJoiningDate || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, programJoiningDate: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                />
+              </div>
             </div>
           </div>
 
@@ -2322,20 +2338,6 @@ export default function AdminLearnerDetail() {
           <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-3.5 space-y-3">
             <h4 className="text-xs font-bold text-ink-900 uppercase tracking-wider">3. Employment & Career</h4>
             <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="field-label">Working Profession</label>
-                <input
-                  type="text"
-                  value={editProfileModal.form.workingProfession || ''}
-                  onChange={(e) =>
-                    setEditProfileModal((prev) => ({
-                      ...prev,
-                      form: { ...prev.form, workingProfession: e.target.value },
-                    }))
-                  }
-                  className="field-input"
-                />
-              </div>
               <div>
                 <label className="field-label">Current Designation</label>
                 <input

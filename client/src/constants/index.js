@@ -83,3 +83,29 @@ export const COURSE_ACCESS_PRESENTATION = Object.freeze({
     isAccessible: false,
   },
 });
+
+export const PACKAGE_CATEGORIES = Object.freeze({
+  A: Object.freeze({
+    category: 'A',
+    packageIdentifier: 'core-skills',
+    tier: 1,
+    name: 'Core Skills Package – Tier 1',
+    accessSummary: 'Python for Data Analytics, SQL, Power BI',
+  }),
+  B: Object.freeze({
+    category: 'B',
+    packageIdentifier: 'advanced-skills',
+    tier: 2,
+    name: 'Advanced Skills Package – Tier 2',
+    accessSummary: 'Python for Data Analytics, SQL, Power BI, Statistics, Workshop',
+  }),
+  C: Object.freeze({
+    category: 'C',
+    packageIdentifier: 'full-lms',
+    tier: 3,
+    name: 'Full LMS Package – Tier 3',
+    accessSummary: 'Python, SQL, Power BI, Statistics, Workshop, Data Science, Generative AI',
+  }),
+});
+
+export const PACKAGE_CATEGORY_LIST = Object.freeze(Object.values(PACKAGE_CATEGORIES));

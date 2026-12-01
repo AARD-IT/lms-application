@@ -173,10 +173,6 @@ const FIELD_SYNONYMS = {
   highestqualification: 'Highest Qualification',
   degree: 'Highest Qualification',
 
-  workingprofession: 'Working Profession',
-  profession: 'Working Profession',
-  occupation: 'Working Profession',
-
   currentdesignation: 'Current Designation',
   designation: 'Current Designation',
   role: 'Current Designation',
@@ -199,6 +195,12 @@ const FIELD_SYNONYMS = {
   joiningdate: 'Joining Date',
   dateofjoining: 'Joining Date',
   doj: 'Joining Date',
+
+  programjoiningdate: 'Program Joining Date',
+  programdate: 'Program Joining Date',
+  programstartdate: 'Program Joining Date',
+  batchjoiningdate: 'Program Joining Date',
+  lmsjoiningdate: 'Program Joining Date',
 
   currentctc: 'Current CTC (LPA)',
   currentctclpa: 'Current CTC (LPA)',
@@ -389,6 +391,25 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
         requestBody: { values: [headers] },
       });
       console.log(`[sheets-sync] Initialized header row in sheet "${targetSheet}".`);
+    } else {
+      // Ensure 'Program Joining Date' column exists in headers
+      const hasProgramJoiningDate = headers.some(
+        (h) => normalizeKey(h) === 'programjoiningdate' || FIELD_SYNONYMS[normalizeKey(h)] === 'Program Joining Date'
+      );
+      if (!hasProgramJoiningDate) {
+        headers.push('Program Joining Date');
+        try {
+          await sheets.spreadsheets.values.update({
+            spreadsheetId,
+            range: `'${targetSheet}'!1:1`,
+            valueInputOption: 'USER_ENTERED',
+            requestBody: { values: [headers] },
+          });
+          console.log(`[sheets-sync] Appended 'Program Joining Date' header to "${targetSheet}".`);
+        } catch (hdrErr) {
+          console.warn(`[sheets-sync] Could not append header to "${targetSheet}":`, hdrErr.message);
+        }
+      }
     }
 
     // Build column-to-data mapping
@@ -655,6 +676,25 @@ async function migrateHistoricalLearners(options = {}) {
         requestBody: { values: [headers] },
       });
       console.log(`[sheets-sync] Initialized header row in sheet "${targetSheet}".`);
+    } else {
+      // Ensure 'Program Joining Date' column exists in headers
+      const hasProgramJoiningDate = headers.some(
+        (h) => normalizeKey(h) === 'programjoiningdate' || FIELD_SYNONYMS[normalizeKey(h)] === 'Program Joining Date'
+      );
+      if (!hasProgramJoiningDate) {
+        headers.push('Program Joining Date');
+        try {
+          await sheets.spreadsheets.values.update({
+            spreadsheetId,
+            range: `'${targetSheet}'!1:1`,
+            valueInputOption: 'USER_ENTERED',
+            requestBody: { values: [headers] },
+          });
+          console.log(`[sheets-sync] Appended 'Program Joining Date' header to "${targetSheet}".`);
+        } catch (hdrErr) {
+          console.warn(`[sheets-sync] Could not append header to "${targetSheet}":`, hdrErr.message);
+        }
+      }
     }
 
     // Build column-to-data mapping
