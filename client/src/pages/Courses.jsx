@@ -5,10 +5,12 @@ import {
   ArrowRight,
   Award,
   BookOpen,
+  Briefcase,
   CheckCircle2,
   ClipboardCheck,
   FileText,
   GraduationCap,
+  Headphones,
   KeyRound,
   Layers,
   Search,
@@ -16,7 +18,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   Tag,
-  UserCheck,
   X,
 } from 'lucide-react';
 import Button from '../components/common/Button.jsx';
@@ -42,9 +43,10 @@ const TABS = [
 const FULL_LMS_BENEFITS = [
   { label: 'All Courses', icon: BookOpen },
   { label: 'Study Materials', icon: FileText },
-  { label: 'Assessments', icon: ClipboardCheck },
+  { label: 'Practical Assessments', icon: ClipboardCheck },
   { label: 'Certificates', icon: Award },
-  { label: 'One LMS Account', icon: UserCheck },
+  { label: 'Placement Guidance', icon: Briefcase },
+  { label: 'Live Mentor Assist', icon: Headphones },
 ];
 
 /** Clean vector illustration of laptop, books, and graduation cap. */
@@ -98,6 +100,13 @@ export default function Courses() {
   const [appliedCoupon, setAppliedCoupon] = useState(null);
   const [couponLoading, setCouponLoading] = useState(false);
   const [couponError, setCouponError] = useState('');
+
+  // Per-package Coupon state in Programme Packages tab
+  const [pkgCouponOpen, setPkgCouponOpen] = useState({});
+  const [pkgCouponInput, setPkgCouponInput] = useState({});
+  const [pkgAppliedCoupon, setPkgAppliedCoupon] = useState({});
+  const [pkgCouponLoading, setPkgCouponLoading] = useState({});
+  const [pkgCouponError, setPkgCouponError] = useState({});
 
   // Option 2: 4-Digit PIN Activation state
   const [pinDigits, setPinDigits] = useState(['', '', '', '']);
@@ -190,14 +199,50 @@ export default function Courses() {
   }, [courses, query, level, categoryFilter]);
 
   const filteredPackages = useMemo(() => {
+    const sorted = [...packages].sort((a, b) => (Number(a.tier) || 0) - (Number(b.tier) || 0));
     const needle = query.trim().toLowerCase();
-    if (!needle) return packages;
-    return packages.filter((pkg) =>
+    if (!needle) return sorted;
+    return sorted.filter((pkg) =>
       [pkg.name, pkg.description, ...(pkg.courses || []).map((c) => c.title)]
         .filter(Boolean)
         .some((field) => field.toLowerCase().includes(needle))
     );
   }, [packages, query]);
+
+  const handleApplyPkgCoupon = async (pkg, e) => {
+    e.preventDefault();
+    const id = pkg.identifier;
+    const rawCode = (pkgCouponInput[id] || '').trim();
+    if (!rawCode) {
+      setPkgCouponError((prev) => ({ ...prev, [id]: 'Please enter a coupon code.' }));
+      return;
+    }
+    setPkgCouponLoading((prev) => ({ ...prev, [id]: true }));
+    setPkgCouponError((prev) => ({ ...prev, [id]: '' }));
+    try {
+      const res = await validateCoupon({
+        code: rawCode,
+        packageIdentifier: id,
+        targetType: id === 'full-lms' ? 'full_lms' : 'package',
+      });
+      setPkgAppliedCoupon((prev) => ({ ...prev, [id]: res }));
+      setPkgCouponOpen((prev) => ({ ...prev, [id]: false }));
+    } catch (err) {
+      setPkgAppliedCoupon((prev) => ({ ...prev, [id]: null }));
+      setPkgCouponError((prev) => ({
+        ...prev,
+        [id]: toErrorMessage(err, 'Invalid or expired coupon code.'),
+      }));
+    } finally {
+      setPkgCouponLoading((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const handleRemovePkgCoupon = (identifier) => {
+    setPkgAppliedCoupon((prev) => ({ ...prev, [identifier]: null }));
+    setPkgCouponInput((prev) => ({ ...prev, [identifier]: '' }));
+    setPkgCouponError((prev) => ({ ...prev, [identifier]: '' }));
+  };
 
   const hasFilters = Boolean(query || level || categoryFilter);
 
@@ -500,23 +545,36 @@ export default function Courses() {
                 </div>
 
                 {appliedCoupon ? (
-                  <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs">
-                    <span className="font-semibold text-emerald-800">
-                      <span className="font-mono">{appliedCoupon.code}</span> (−
-                      {formatPrice(appliedCoupon.discountAmount)})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAppliedCoupon(null);
-                        setCouponInput('');
-                        setCouponError('');
-                      }}
-                      className="text-emerald-700 hover:text-emerald-950"
-                      aria-label="Remove coupon"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/80 p-2.5 text-xs space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-emerald-900">
+                        <span className="font-mono">{appliedCoupon.code}</span> applied
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAppliedCoupon(null);
+                          setCouponInput('');
+                          setCouponError('');
+                        }}
+                        className="text-emerald-700 hover:text-emerald-950"
+                        aria-label="Remove coupon"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-emerald-800">
+                      <span>Original Price</span>
+                      <span className="line-through tabular-nums">{formatPrice(appliedCoupon.originalAmount)}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-emerald-800">
+                      <span>Coupon Discount</span>
+                      <span className="tabular-nums">−{formatPrice(appliedCoupon.discountAmount)}</span>
+                    </div>
+                    <div className="flex items-center justify-between border-t border-emerald-200/80 pt-1 text-[11px] font-bold text-emerald-900">
+                      <span>You Saved {formatPrice(appliedCoupon.discountAmount)}!</span>
+                      <span className="tabular-nums text-sm">{formatPrice(appliedCoupon.finalAmount)}</span>
+                    </div>
                   </div>
                 ) : (
                   <form onSubmit={handleApplyFullLmsCoupon} className="flex gap-1.5">
@@ -773,6 +831,21 @@ export default function Courses() {
               {filteredPackages.map((pkg) => {
                 const isFull = pkg.isFullAccess || pkg.identifier === 'full-lms';
                 const pkgCourses = pkg.courses || [];
+                const pkgApplied = pkgAppliedCoupon[pkg.identifier] || null;
+                const pkgOpen = Boolean(pkgCouponOpen[pkg.identifier]);
+                const pkgInputVal = pkgCouponInput[pkg.identifier] || '';
+                const pkgBusy = Boolean(pkgCouponLoading[pkg.identifier]);
+                const pkgErr = pkgCouponError[pkg.identifier] || '';
+                const pkgBasePrice = Number(pkg.price) || 0;
+                const pkgFinalPrice = pkgApplied ? Number(pkgApplied.finalAmount) : pkgBasePrice;
+
+                const pkgCheckoutPath = `/enrol/package/${pkg.identifier}${
+                  pkgApplied?.code ? `?coupon=${encodeURIComponent(pkgApplied.code)}` : ''
+                }`;
+                const pkgCheckoutHref = isAuthenticated
+                  ? pkgCheckoutPath
+                  : `/register?next=${encodeURIComponent(pkgCheckoutPath)}`;
+
                 const allCoursesUnlocked =
                   pkgCourses.length > 0 &&
                   pkgCourses.every((pc) => {
@@ -810,9 +883,16 @@ export default function Courses() {
                           {pkgCourses.length} {pkgCourses.length === 1 ? 'Course' : 'Courses'}
                         </span>
                       </div>
-                      <span className="text-lg font-extrabold tabular-nums text-[#101827]">
-                        {formatPrice(pkg.price)}
-                      </span>
+                      <div className="text-right">
+                        <span className="block text-lg font-extrabold tabular-nums text-[#101827]">
+                          {formatPrice(pkgFinalPrice)}
+                        </span>
+                        {pkgApplied && (
+                          <span className="block text-xs tabular-nums text-[#64748B] line-through">
+                            {formatPrice(pkgBasePrice)}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     <h3 className="mt-3 text-lg font-bold text-[#101827]">{pkg.name}</h3>
@@ -832,6 +912,71 @@ export default function Courses() {
                       </ul>
                     </div>
 
+                    {/* Package Coupon Display & Apply Input */}
+                    {!isUnlocked && (
+                      <div className="mt-4 space-y-2">
+                        {pkgApplied ? (
+                          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs space-y-1">
+                            <div className="flex items-center justify-between">
+                              <span className="font-semibold text-emerald-900">
+                                <span className="font-mono">{pkgApplied.code}</span> applied
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleRemovePkgCoupon(pkg.identifier)}
+                                className="text-emerald-700 hover:text-emerald-950"
+                                aria-label="Remove coupon"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                            <div className="flex justify-between text-[11px] text-emerald-800">
+                              <span>Original Price:</span>
+                              <span className="line-through tabular-nums">{formatPrice(pkgApplied.originalAmount)}</span>
+                            </div>
+                            <div className="flex justify-between text-[11px] text-emerald-800">
+                              <span>Coupon Discount:</span>
+                              <span className="tabular-nums">−{formatPrice(pkgApplied.discountAmount)}</span>
+                            </div>
+                            <div className="flex justify-between border-t border-emerald-200 pt-1 text-[11px] font-bold text-emerald-900">
+                              <span>You Saved {formatPrice(pkgApplied.discountAmount)}!</span>
+                              <span className="tabular-nums text-xs">
+                                Payable: {formatPrice(pkgApplied.finalAmount)}
+                              </span>
+                            </div>
+                          </div>
+                        ) : pkgOpen ? (
+                          <form onSubmit={(e) => handleApplyPkgCoupon(pkg, e)} className="space-y-1.5">
+                            <div className="flex gap-1.5">
+                              <input
+                                type="text"
+                                value={pkgInputVal}
+                                onChange={(e) => {
+                                  const v = e.target.value.toUpperCase();
+                                  setPkgCouponInput((prev) => ({ ...prev, [pkg.identifier]: v }));
+                                  if (pkgErr) setPkgCouponError((prev) => ({ ...prev, [pkg.identifier]: '' }));
+                                }}
+                                placeholder="Enter coupon code"
+                                className="min-w-0 flex-1 rounded-lg border border-ink-200 bg-surface-muted px-2.5 py-1.5 text-xs uppercase text-ink-900 placeholder:normal-case focus:border-[#4361EE] focus:bg-white focus:outline-none"
+                              />
+                              <Button type="submit" size="sm" variant="primary" loading={pkgBusy} disabled={pkgBusy}>
+                                Apply
+                              </Button>
+                              <button
+                                type="button"
+                                onClick={() => setPkgCouponOpen((prev) => ({ ...prev, [pkg.identifier]: false }))}
+                                className="rounded-lg border border-ink-200 px-2 text-ink-500 hover:text-ink-800"
+                                aria-label="Close coupon input"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                            {pkgErr && <p className="text-[11px] font-medium text-red-600">{pkgErr}</p>}
+                          </form>
+                        ) : null}
+                      </div>
+                    )}
+
                     <div className="mt-auto space-y-2 pt-5">
                       {isUnlocked ? (
                         <div className="flex flex-col gap-2">
@@ -849,28 +994,35 @@ export default function Courses() {
                         </div>
                       ) : (
                         <>
+                          <div className="flex gap-2">
+                            {!pkgOpen && !pkgApplied && (
+                              <button
+                                type="button"
+                                onClick={() => setPkgCouponOpen((prev) => ({ ...prev, [pkg.identifier]: true }))}
+                                className="inline-flex items-center justify-center gap-1 rounded-lg border border-ink-200 bg-white px-3 py-2 text-xs font-semibold text-ink-700 transition hover:border-[#4361EE] hover:text-[#4361EE]"
+                              >
+                                <Tag className="h-3.5 w-3.5" />
+                                <span>Coupon</span>
+                              </button>
+                            )}
+                            <Link
+                              to={pkgCheckoutHref}
+                              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#4361EE] px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-[#3651D4]"
+                            >
+                              <GraduationCap className="h-3.5 w-3.5" />
+                              <span>{isFull ? 'Enroll in Full LMS' : 'Enroll Now'}</span>
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </Link>
+                          </div>
+
                           <button
                             type="button"
                             onClick={() => openPkgPinModal(pkg)}
-                            className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-4 py-2.5 text-xs font-semibold transition ${
-                              isFull
-                                ? 'bg-[#1E293B] text-white hover:bg-[#101827]'
-                                : 'bg-[#4361EE] text-white hover:bg-[#3651D4]'
-                            }`}
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-4 py-2 text-xs font-semibold text-[#1E293B] transition hover:border-[#4361EE] hover:bg-[#4361EE]/5 hover:text-[#4361EE]"
                           >
                             <KeyRound className="h-3.5 w-3.5" />
-                            <span>Activate Package</span>
+                            <span>Activate Package with PIN</span>
                           </button>
-                          {isFull && (
-                            <Link
-                              to={fullLmsEnrolHref}
-                              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#4361EE]/30 bg-[#4361EE]/5 px-4 py-2 text-xs font-semibold text-[#4361EE] transition hover:bg-[#4361EE]/10"
-                            >
-                              <GraduationCap className="h-3.5 w-3.5" />
-                              <span>Enroll in Full LMS</span>
-                              <ArrowRight className="h-3.5 w-3.5" />
-                            </Link>
-                          )}
                         </>
                       )}
                     </div>

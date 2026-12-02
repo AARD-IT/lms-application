@@ -48,6 +48,8 @@ const enrollmentSchema = new mongoose.Schema(
     originalAmount: { type: Number, default: 0 },
     discountAmount: { type: Number, default: 0 },
     couponCode: { type: String, default: '', uppercase: true, trim: true },
+    couponId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon', default: null },
+    couponRedeemed: { type: Boolean, default: false },
     amount: { type: Number, default: 0 },
     currency: { type: String, default: 'INR' },
     method: { type: String, default: '' }, // 'free' | 'upi' | 'card' | 'netbanking' | 'bank-transfer' | 'razorpay'
@@ -68,14 +70,40 @@ const enrollmentSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// A student has at most one live enrolment per course; re-enrolling after a
-// cancellation or failure reuses the same row (and its history).
-enrollmentSchema.index({ studentId: 1, courseId: 1 }, { unique: true });
+// A student has at most one live enrolment per individual course, and at most one
+// enrolment row per package tier (e.g. core-skills, advanced-skills, full-lms).
+enrollmentSchema.index(
+  { studentId: 1, courseId: 1 },
+  { unique: true, partialFilterExpression: { courseId: { $type: 'objectId' } } }
+);
+enrollmentSchema.index(
+  { studentId: 1, packageIdentifier: 1 },
+  { unique: true, partialFilterExpression: { packageIdentifier: { $gt: '' } } }
+);
 enrollmentSchema.index({ createdAt: -1 });
 
 enrollmentSchema.statics.generateTransactionId = function generateTransactionId() {
   const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   return `TXN-${day}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+};
+
+/**
+ * Safely migrates legacy non-partial `studentId_1_courseId_1` unique index so
+ * package enrollments (which share courseId: null) can coexist per package tier.
+ */
+enrollmentSchema.statics.ensureIndexesCompatible = async function ensureIndexesCompatible() {
+  try {
+    const indexes = await this.collection.indexes();
+    const legacyIdx = indexes.find(
+      (idx) => idx.name === 'studentId_1_courseId_1' && !idx.partialFilterExpression
+    );
+    if (legacyIdx) {
+      await this.collection.dropIndex('studentId_1_courseId_1');
+    }
+    await this.syncIndexes();
+  } catch (err) {
+    console.warn('[db] Enrollment index migration warning:', err.message);
+  }
 };
 
 enrollmentSchema.set('toJSON', {

@@ -25,6 +25,7 @@ import {
 import {
   createRazorpayOrder,
   enrol,
+  getActivationStatus,
   getCourse,
   getPackage,
   reportRazorpayFailure,
@@ -75,9 +76,11 @@ const METHODS = [
 ];
 
 export default function Checkout() {
-  const { courseId } = useParams();
+  const { courseId, packageIdentifier: routePkgId } = useParams();
   const [searchParams] = useSearchParams();
-  const isFullLms = !courseId;
+  const isPackage = !courseId;
+  const activePackageId = isPackage ? routePkgId || 'full-lms' : '';
+  const isFullLms = activePackageId === 'full-lms';
   const initialCoupon = searchParams.get('coupon') || '';
 
   const { student } = useAuth();
@@ -88,6 +91,7 @@ export default function Checkout() {
   const [course, setCourse] = useState(null);
   const [fullLmsPkg, setFullLmsPkg] = useState(null);
   const [pkgCourses, setPkgCourses] = useState([]);
+  const [activationData, setActivationData] = useState(null);
   const [status, setStatus] = useState('loading');
   const [error, setError] = useState('');
   const [method, setMethod] = useState(online ? 'razorpay' : 'upi');
@@ -104,8 +108,16 @@ export default function Checkout() {
     setStatus('loading');
     setError('');
 
-    const loader = isFullLms
-      ? getPackage('full-lms').then((data) => {
+    if (isPackage) {
+      getActivationStatus()
+        .then((act) => {
+          if (!cancelled) setActivationData(act);
+        })
+        .catch(() => {});
+    }
+
+    const loader = isPackage
+      ? getPackage(activePackageId).then((data) => {
           if (cancelled) return;
           setFullLmsPkg(data.package);
           setPkgCourses(data.courses || []);
@@ -126,7 +138,7 @@ export default function Checkout() {
     return () => {
       cancelled = true;
     };
-  }, [courseId, isFullLms]);
+  }, [courseId, isPackage, activePackageId]);
 
   // Auto-validate prefilled coupon from URL (?coupon=...)
   useEffect(() => {
@@ -135,7 +147,9 @@ export default function Checkout() {
     setCouponBusy(true);
     validateCoupon({
       code: initialCoupon,
-      ...(courseId ? { courseId, targetType: 'course' } : { packageIdentifier: 'full-lms', targetType: 'full_lms' }),
+      ...(courseId
+        ? { courseId, targetType: 'course' }
+        : { packageIdentifier: activePackageId, targetType: isFullLms ? 'full_lms' : 'package' }),
     })
       .then((res) => {
         if (!cancelled) {
@@ -154,9 +168,9 @@ export default function Checkout() {
     return () => {
       cancelled = true;
     };
-  }, [status, initialCoupon, courseId, appliedCoupon]);
+  }, [status, initialCoupon, courseId, activePackageId, isFullLms, appliedCoupon]);
 
-  const itemTitle = isFullLms ? fullLmsPkg?.name || 'Full LMS Package' : course?.title;
+  const itemTitle = isPackage ? fullLmsPkg?.name || 'Programme Package' : course?.title;
   usePageMeta(itemTitle ? `Enrol in ${itemTitle}` : 'Enrol', 'Review your package and confirm.');
 
   useEffect(() => {
@@ -164,14 +178,14 @@ export default function Checkout() {
   }, [online]);
 
   const features = useMemo(() => {
-    if (isFullLms) {
+    if (isPackage) {
       return fullLmsPkg?.features?.length
         ? fullLmsPkg.features
         : [
-            'Access to all published courses',
+            'Access to included programme courses',
             'Downloadable study materials & datasets',
-            'Assessments, practical tasks & certificates',
-            'One unified LMS account',
+            'Practical assessments & certificates',
+            'Placement guidance & live mentor assist',
           ];
     }
     if (!course) return [];
@@ -182,7 +196,7 @@ export default function Checkout() {
       'Downloadable study material',
       ...(course.certificateIncluded !== false ? ['Certificate of completion'] : []),
     ];
-  }, [course, fullLmsPkg, isFullLms]);
+  }, [course, fullLmsPkg, isPackage]);
 
   const handleApplyCoupon = async (e) => {
     e?.preventDefault();
@@ -197,7 +211,7 @@ export default function Checkout() {
         code: couponInput.trim(),
         ...(courseId
           ? { courseId, targetType: 'course' }
-          : { packageIdentifier: 'full-lms', targetType: 'full_lms' }),
+          : { packageIdentifier: activePackageId, targetType: isFullLms ? 'full_lms' : 'package' }),
       });
       setAppliedCoupon(res);
     } catch (err) {
@@ -211,17 +225,20 @@ export default function Checkout() {
   if (status === 'loading') return <LoadingState label="Loading package…" />;
   if (status === 'error') return <ErrorState message={error} />;
 
-  const basePrice = isFullLms ? Number(fullLmsPkg?.price) || 0 : Number(course?.price) || 0;
+  const basePrice = isPackage ? Number(fullLmsPkg?.price) || 0 : Number(course?.price) || 0;
   const price = appliedCoupon ? Number(appliedCoupon.finalAmount) : basePrice;
   const isFree = price <= 0;
-  const originalPrice = isFullLms ? basePrice : Number(course?.originalPrice) || basePrice;
+  const originalPrice = isPackage ? basePrice : Number(course?.originalPrice) || basePrice;
   const totalSavings = appliedCoupon
     ? Number(appliedCoupon.discountAmount) || 0
     : originalPrice > basePrice
     ? originalPrice - basePrice
     : 0;
 
-  const alreadyEnrolled = isFullLms ? Boolean(student?.fullAccess) : course?.hasAccess === true;
+  const alreadyEnrolled = isPackage
+    ? Boolean(student?.fullAccess) ||
+      (Boolean(activationData?.isActivated) && activationData?.packageIdentifier === activePackageId)
+    : course?.hasAccess === true;
   const awaitingPayment =
     !isFullLms &&
     !alreadyEnrolled &&
@@ -237,9 +254,9 @@ export default function Checkout() {
   const payOnline = async () => {
     await loadRazorpay();
     const order = await createRazorpayOrder(
-      isFullLms ? null : course._id,
+      isPackage ? null : course._id,
       {
-        ...(isFullLms ? { packageIdentifier: 'full-lms' } : {}),
+        ...(isPackage ? { packageIdentifier: activePackageId } : {}),
         ...(appliedCoupon ? { couponCode: appliedCoupon.code } : {}),
       }
     );
@@ -264,7 +281,7 @@ export default function Checkout() {
             });
             setResult({ granted: verified.granted, paid: true, transactionId: verified.transactionId });
             if (verified.granted) {
-              setTimeout(() => navigate(isFullLms ? '/my-courses' : `/my-courses/${course._id}`), 1800);
+              setTimeout(() => navigate(isPackage ? '/my-courses' : `/my-courses/${course._id}`), 1800);
             }
           } catch (err) {
             setError(toErrorMessage(err));
@@ -306,17 +323,17 @@ export default function Checkout() {
 
     try {
       const response = await enrol(
-        isFullLms ? null : course._id,
+        isPackage ? null : course._id,
         isFree ? 'free' : method,
         {
-          ...(isFullLms ? { packageIdentifier: 'full-lms' } : {}),
+          ...(isPackage ? { packageIdentifier: activePackageId } : {}),
           ...(appliedCoupon ? { couponCode: appliedCoupon.code } : {}),
         }
       );
       setResult(response);
 
       if (response.granted) {
-        setTimeout(() => navigate(isFullLms ? '/my-courses' : `/my-courses/${course._id}`), 1200);
+        setTimeout(() => navigate(isPackage ? '/my-courses' : `/my-courses/${course._id}`), 1200);
       }
     } catch (err) {
       setError(toErrorMessage(err));
@@ -370,7 +387,7 @@ export default function Checkout() {
           )}
 
           <div className="mt-7 flex flex-col gap-2.5 sm:flex-row sm:justify-center">
-            <Button to={granted && !isFullLms ? `/my-courses/${course._id}` : '/my-courses'}>
+            <Button to={granted && !isPackage ? `/my-courses/${course._id}` : '/my-courses'}>
               {granted ? 'Start learning' : 'Go to My Courses'}
               <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </Button>
@@ -398,6 +415,8 @@ export default function Checkout() {
             {alreadyEnrolled
               ? isFullLms
                 ? 'You already have Full LMS Access'
+                : isPackage
+                ? `You already have ${itemTitle}`
                 : 'You already have this course'
               : 'Payment is being confirmed'}
           </h2>
@@ -407,7 +426,7 @@ export default function Checkout() {
               : `We have your enrolment for "${itemTitle}". We'll notify you when it unlocks.`}
           </p>
           <div className="mt-7">
-            <Button to={alreadyEnrolled && !isFullLms ? `/my-courses/${course._id}` : '/my-courses'}>
+            <Button to={alreadyEnrolled && !isPackage ? `/my-courses/${course._id}` : '/my-courses'}>
               Go to My Courses
               <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </Button>
@@ -420,11 +439,11 @@ export default function Checkout() {
   return (
     <div className="space-y-6">
       <Link
-        to={isFullLms ? '/courses' : `/courses/${course._id}`}
+        to={isPackage ? '/courses?tab=packages' : `/courses/${course._id}`}
         className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-ink-600 hover:text-ink-900"
       >
         <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-        {isFullLms ? 'Back to Browse Courses' : 'Back to course details'}
+        {isPackage ? 'Back to Browse Courses' : 'Back to course details'}
       </Link>
 
       {error && <ErrorState message={error} />}
@@ -442,13 +461,15 @@ export default function Checkout() {
       <div className="grid gap-6 lg:grid-cols-[1fr_24rem] lg:items-start">
         <div className="min-w-0 space-y-6">
           <section className="card overflow-hidden">
-            {isFullLms ? (
+            {isPackage ? (
               <div className="p-6 space-y-4">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone="primary">Full LMS Program</Badge>
-                  <Badge tone="success">Category C</Badge>
+                  <Badge tone="primary">Tier {fullLmsPkg?.tier || (isFullLms ? 3 : 1)} Package</Badge>
+                  <Badge tone="success">
+                    Category {fullLmsPkg?.tier === 1 ? 'A' : fullLmsPkg?.tier === 2 ? 'B' : 'C'}
+                  </Badge>
                 </div>
-                <h2 className="text-xl font-bold text-ink-900">{fullLmsPkg?.name || 'Full LMS Package'}</h2>
+                <h2 className="text-xl font-bold text-ink-900">{fullLmsPkg?.name || 'Programme Package'}</h2>
                 <p className="text-sm leading-relaxed text-ink-600">{fullLmsPkg?.description}</p>
                 {pkgCourses.length > 0 && (
                   <div className="pt-2">
@@ -624,24 +645,35 @@ export default function Checkout() {
 
             <dl className="space-y-2.5 text-sm">
               <div className="flex items-baseline justify-between gap-3">
-                <dt className="text-ink-600">{isFullLms ? 'Program price' : 'Course price'}</dt>
-                <dd className="font-semibold tabular-nums text-ink-900">{formatPrice(basePrice)}</dd>
+                <dt className="text-ink-600">Original Price</dt>
+                <dd
+                  className={`font-semibold tabular-nums ${
+                    totalSavings > 0 ? 'text-ink-400 line-through' : 'text-ink-900'
+                  }`}
+                >
+                  {formatPrice(basePrice)}
+                </dd>
               </div>
 
               {totalSavings > 0 && (
-                <div className="flex items-baseline justify-between gap-3">
-                  <dt className="text-emerald-700">
-                    {appliedCoupon ? `Coupon (${appliedCoupon.code})` : 'Discount'}
-                  </dt>
-                  <dd className="font-semibold tabular-nums text-emerald-700">
-                    −{formatPrice(totalSavings)}
-                  </dd>
-                </div>
+                <>
+                  <div className="flex items-baseline justify-between gap-3">
+                    <dt className="text-emerald-700">
+                      Coupon Discount {appliedCoupon ? `(${appliedCoupon.code})` : ''}
+                    </dt>
+                    <dd className="font-semibold tabular-nums text-emerald-700">
+                      −{formatPrice(totalSavings)}
+                    </dd>
+                  </div>
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-center text-xs font-bold text-emerald-800">
+                    You Saved {formatPrice(totalSavings)}!
+                  </div>
+                </>
               )}
 
               <div className="flex items-baseline justify-between gap-3 border-t border-ink-100 pt-3">
-                <dt className="font-semibold text-ink-900">Total</dt>
-                <dd className="text-xl font-bold tabular-nums text-ink-900">{formatPrice(price)}</dd>
+                <dt className="font-semibold text-ink-900">Final Payable Amount</dt>
+                <dd className="text-xl font-extrabold tabular-nums text-primary-700">{formatPrice(price)}</dd>
               </div>
             </dl>
 

@@ -22,7 +22,6 @@ import {
   Mail,
   MapPin,
   Phone,
-  Receipt,
   ShieldCheck,
   Sparkles,
   User,
@@ -110,8 +109,6 @@ export default function PersonalDetails() {
     previousCompany: student?.previousCompany || '',
     previousDesignation: student?.previousDesignation || '',
     resumeUrl: student?.resumeUrl || '',
-    paymentReceiptUrl: student?.paymentReceiptUrl || '',
-    paymentReceiptNotes: student?.paymentReceiptNotes || '',
   });
 
   const [errors, setErrors] = useState({});
@@ -145,8 +142,6 @@ export default function PersonalDetails() {
         previousCompany: student.previousCompany || prev.previousCompany,
         previousDesignation: student.previousDesignation || prev.previousDesignation,
         resumeUrl: student.resumeUrl || prev.resumeUrl,
-        paymentReceiptUrl: student.paymentReceiptUrl || prev.paymentReceiptUrl,
-        paymentReceiptNotes: student.paymentReceiptNotes || prev.paymentReceiptNotes,
       }));
       if (student.profileCompleted) {
         setSubmitted(true);
@@ -215,12 +210,6 @@ export default function PersonalDetails() {
     if (form.resumeUrl && form.resumeUrl.trim()) {
       if (!isGoogleDriveUrl(form.resumeUrl.trim())) {
         errs.resumeUrl = 'Please provide a valid Google Drive link (e.g. https://drive.google.com/file/d/...)';
-      }
-    }
-
-    if (form.paymentReceiptUrl && form.paymentReceiptUrl.trim()) {
-      if (!isGoogleDriveUrl(form.paymentReceiptUrl.trim())) {
-        errs.paymentReceiptUrl = 'Please provide a valid Google Drive link (e.g. https://drive.google.com/file/d/...)';
       }
     }
 
@@ -368,7 +357,7 @@ export default function PersonalDetails() {
                     ? 'Your device is authenticated and your course package is unlocked. You can start learning immediately.'
                     : activationData?.status === 'pin_generated'
                     ? 'Your payment has been verified and your 4-digit activation PIN was delivered to your LMS Notifications.'
-                    : 'Your onboarding information has been recorded in the database. Our Admin team will review your payment receipt, assign your package, and generate your activation PIN.'}
+                    : 'Your onboarding information has been recorded. You can now explore packages, enroll directly, or activate your account with your 4-digit category PIN.'}
                 </p>
               </div>
             </div>
@@ -470,18 +459,6 @@ export default function PersonalDetails() {
                   >
                     <FileText className="h-3.5 w-3.5 text-primary-600" />
                     <span>View Submitted Resume</span>
-                    <ExternalLink className="h-3 w-3 text-slate-400" />
-                  </a>
-                )}
-                {form.paymentReceiptUrl && isGoogleDriveUrl(form.paymentReceiptUrl) && (
-                  <a
-                    href={form.paymentReceiptUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-emerald-700 hover:bg-slate-50 shadow-2xs"
-                  >
-                    <Receipt className="h-3.5 w-3.5 text-emerald-600" />
-                    <span>View Payment Receipt</span>
                     <ExternalLink className="h-3 w-3 text-slate-400" />
                   </a>
                 )}
@@ -1025,7 +1002,7 @@ export default function PersonalDetails() {
                     <span>Section 5: Verification Documents (Google Drive)</span>
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Upload your files to Google Drive, enable "Viewer access for anyone with the link", and paste the shareable URLs below.
+                    Upload your resume to Google Drive, enable "Viewer access for anyone with the link", and paste the shareable URL below.
                   </p>
                 </div>
 
@@ -1065,58 +1042,6 @@ export default function PersonalDetails() {
                       />
                     </div>
                     {errors.resumeUrl && <p className="text-xs text-red-600 mt-1">{errors.resumeUrl}</p>}
-                  </div>
-
-                  {/* Payment Receipt Link */}
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-2">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                      <label className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                        Payment Receipt / Invoice Google Drive Link <span className="text-slate-400 font-normal">(Optional)</span>
-                      </label>
-                      {form.paymentReceiptUrl && isGoogleDriveUrl(form.paymentReceiptUrl) && (
-                        <a
-                          href={form.paymentReceiptUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 hover:text-emerald-700"
-                        >
-                          <Receipt className="h-3.5 w-3.5" />
-                          <span>View Receipt Link</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-slate-500">
-                      Upload your payment receipt or invoice to Google Drive, enable Viewer access for anyone with the link where appropriate, and paste the shareable link below.
-                    </p>
-                    <div className="relative">
-                      <Receipt className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                      <input
-                        type="url"
-                        value={form.paymentReceiptUrl}
-                        onChange={setField('paymentReceiptUrl')}
-                        placeholder="https://drive.google.com/file/d/..."
-                        className={`w-full pl-10 pr-3.5 py-2.5 rounded-xl border text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-primary-500/20 ${
-                          errors.paymentReceiptUrl ? 'border-red-300 bg-red-50/30' : 'border-slate-200 bg-white'
-                        }`}
-                      />
-                    </div>
-                    {errors.paymentReceiptUrl && (
-                      <p className="text-xs text-red-600 mt-1">{errors.paymentReceiptUrl}</p>
-                    )}
-
-                    <div className="pt-2">
-                      <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
-                        Payment Reference / Receipt Notes <span className="text-slate-400 font-normal">(Optional)</span>
-                      </label>
-                      <input
-                        type="text"
-                        value={form.paymentReceiptNotes}
-                        onChange={setField('paymentReceiptNotes')}
-                        placeholder="e.g. Paid ₹4,999 via UPI to Admin Axis Bank on 28th Nov"
-                        className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
-                      />
-                    </div>
                   </div>
                 </div>
               </div>

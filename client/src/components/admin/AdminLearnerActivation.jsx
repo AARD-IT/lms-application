@@ -573,7 +573,7 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
             <Input
               label="Payment Amount (₹)"
               type="number"
-              placeholder="e.g. 4999"
+              placeholder="e.g. 15000"
               value={categoryModal.amount}
               onChange={(e) => setCategoryModal({ ...categoryModal, amount: e.target.value })}
               required

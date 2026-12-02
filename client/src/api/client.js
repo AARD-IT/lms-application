@@ -407,6 +407,14 @@ export const enrol = (courseId, method, options = {}) =>
 export const getMyEnrollments = () => api.get('/enrollments/mine').then((r) => r.data);
 export const validateCoupon = (payload) => api.post('/coupons/validate', payload).then((r) => r.data);
 
+// --- admin: coupons ---------------------------------------------------------
+export const getAdminCoupons = (params) => api.get('/admin/coupons', { params }).then((r) => r.data);
+export const getAdminCoupon = (id) => api.get(`/admin/coupons/${id}`).then((r) => r.data);
+export const createAdminCoupon = (payload) => api.post('/admin/coupons', payload).then((r) => r.data);
+export const updateAdminCoupon = (id, payload) => api.put(`/admin/coupons/${id}`, payload).then((r) => r.data);
+export const toggleAdminCoupon = (id, payload) => api.patch(`/admin/coupons/${id}`, payload).then((r) => r.data);
+export const deleteAdminCoupon = (id) => api.delete(`/admin/coupons/${id}`).then((r) => r.data);
+
 // --- upcoming events --------------------------------------------------------
 export const getEvents = (scope = 'upcoming') =>
   api.get('/events', { params: { scope } }).then((r) => r.data);

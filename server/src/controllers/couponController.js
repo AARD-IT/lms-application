@@ -5,6 +5,36 @@ const packageService = require('../services/packageService');
 const couponService = require('../services/couponService');
 const activity = require('../services/activityService');
 
+function parseOptionalDate(val, label) {
+  if (val === undefined || val === null || val === '') return null;
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) {
+    const err = new Error(`Invalid ${label}`);
+    err.status = 400;
+    throw err;
+  }
+  return d;
+}
+
+function parseEligibleEmails(input) {
+  if (!input) return [];
+  const rawList = Array.isArray(input) ? input : String(input).split(/[\s,;]+/);
+  return Array.from(
+    new Set(
+      rawList
+        .map((e) => String(e || '').trim().toLowerCase())
+        .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e))
+    )
+  );
+}
+
+function decorateCoupon(doc) {
+  const json = typeof doc.toJSON === 'function' ? doc.toJSON() : { ...doc };
+  json.computedStatus = couponService.computeCouponStatus(doc);
+  json.redemptionCount = Array.isArray(json.redemptions) ? json.redemptions.length : json.usedCount || 0;
+  return json;
+}
+
 /**
  * POST /api/coupons/validate
  * Public / learner endpoint that validates a coupon code against DB
@@ -19,6 +49,7 @@ async function validateCoupon(req, res, next) {
 
     let baseAmount = 0;
     let resolvedTargetType = targetType;
+    let resolvedPkgIdentifier = packageIdentifier;
 
     if (courseId) {
       if (!mongoose.isValidObjectId(courseId)) {
@@ -30,6 +61,7 @@ async function validateCoupon(req, res, next) {
       }
       baseAmount = Number(course.price) || 0;
       resolvedTargetType = 'course';
+      resolvedPkgIdentifier = null;
     } else {
       const pkg = await packageService.getPackageByIdOrIdentifier(packageIdentifier || 'full-lms');
       if (!pkg) {
@@ -37,13 +69,16 @@ async function validateCoupon(req, res, next) {
       }
       baseAmount = Number(pkg.price) || 0;
       resolvedTargetType = pkg.identifier === 'full-lms' ? 'full_lms' : 'package';
+      resolvedPkgIdentifier = pkg.identifier;
     }
 
     const result = await couponService.validateAndCalculateDiscount({
       code,
       baseAmount,
       targetType: resolvedTargetType,
+      packageIdentifier: resolvedPkgIdentifier,
       courseId,
+      user: req.user || null,
     });
 
     res.json({
@@ -52,6 +87,7 @@ async function validateCoupon(req, res, next) {
       description: result.description,
       discountType: result.discountType,
       discountValue: result.discountValue,
+      maxDiscountAmount: result.maxDiscountAmount,
       originalAmount: result.originalAmount,
       discountAmount: result.discountAmount,
       finalAmount: result.finalAmount,
@@ -64,61 +100,184 @@ async function validateCoupon(req, res, next) {
   }
 }
 
-/** GET /api/admin/coupons */
-async function listCoupons(_req, res, next) {
+/** GET /api/admin/coupons?search=&status=&applicableTo= */
+async function listCoupons(req, res, next) {
   try {
-    const coupons = await Coupon.find({}).sort({ createdAt: -1 });
-    res.json(coupons);
+    const { search = '', status = '', applicableTo = '' } = req.query || {};
+    const query = {};
+    if (search.trim()) {
+      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      query.$or = [{ code: regex }, { description: regex }];
+    }
+    if (applicableTo && ['all', 'full_lms', 'package', 'course'].includes(applicableTo)) {
+      query.applicableTo = applicableTo;
+    }
+
+    const coupons = await Coupon.find(query)
+      .populate('courseIds', 'title slug')
+      .populate('createdBy', 'name email')
+      .sort({ createdAt: -1 });
+
+    let items = coupons.map(decorateCoupon);
+    if (status && ['active', 'inactive', 'upcoming', 'expired', 'exhausted'].includes(status)) {
+      items = items.filter((c) => c.computedStatus === status);
+    }
+
+    res.json(items);
   } catch (err) {
     next(err);
   }
 }
 
+/** GET /api/admin/coupons/:id */
+async function getCoupon(req, res, next) {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid coupon ID' });
+    }
+    const coupon = await Coupon.findById(req.params.id)
+      .populate('courseIds', 'title slug price')
+      .populate('createdBy', 'name email')
+      .populate('updatedBy', 'name email')
+      .populate('redemptions.studentId', 'name email')
+      .populate('redemptions.courseId', 'title');
+    if (!coupon) return res.status(404).json({ error: 'Coupon not found' });
+
+    const decorated = decorateCoupon(coupon);
+    // Return newest redemptions first
+    decorated.redemptions = [...(decorated.redemptions || [])].sort(
+      (a, b) => new Date(b.redeemedAt) - new Date(a.redeemedAt)
+    );
+    res.json(decorated);
+  } catch (err) {
+    next(err);
+  }
+}
+
+function buildCouponPayload(body, isUpdate = false) {
+  const {
+    code,
+    description = '',
+    discountType = 'percent',
+    discountValue,
+    maxDiscountAmount = null,
+    minPurchaseAmount = 0,
+    applicableTo = 'all',
+    packageIdentifiers = [],
+    courseIds = [],
+    eligibleEmails = [],
+    startsAt = null,
+    expiresAt = null,
+    maxUses = null,
+    perUserLimit = null,
+    active = true,
+  } = body || {};
+
+  const payload = {};
+
+  if (!isUpdate || code !== undefined) {
+    const cleanCode = String(code || '').trim().toUpperCase().replace(/\s+/g, '');
+    if (!cleanCode) {
+      const err = new Error('Coupon code is required');
+      err.status = 400;
+      throw err;
+    }
+    payload.code = cleanCode;
+  }
+
+  payload.description = String(description || '').trim();
+  const normalizedType = discountType === 'flat' ? 'flat' : 'percent';
+  payload.discountType = normalizedType;
+
+  const valueNum = Number(discountValue);
+  if (!Number.isFinite(valueNum) || valueNum <= 0) {
+    const err = new Error('Discount value must be greater than 0');
+    err.status = 400;
+    throw err;
+  }
+  if (normalizedType === 'percent' && valueNum > 100) {
+    const err = new Error('Percentage discount cannot exceed 100%');
+    err.status = 400;
+    throw err;
+  }
+  payload.discountValue = valueNum;
+
+  const maxDiscNum = maxDiscountAmount !== null && maxDiscountAmount !== '' ? Number(maxDiscountAmount) : null;
+  if (maxDiscNum !== null && (!Number.isFinite(maxDiscNum) || maxDiscNum < 0)) {
+    const err = new Error('Maximum discount amount must be 0 or greater');
+    err.status = 400;
+    throw err;
+  }
+  payload.maxDiscountAmount = normalizedType === 'percent' && maxDiscNum > 0 ? maxDiscNum : null;
+
+  const minPurchNum = Number(minPurchaseAmount) || 0;
+  if (minPurchNum < 0) {
+    const err = new Error('Minimum purchase amount cannot be negative');
+    err.status = 400;
+    throw err;
+  }
+  payload.minPurchaseAmount = minPurchNum;
+
+  const allowedScopes = ['all', 'full_lms', 'package', 'course'];
+  payload.applicableTo = allowedScopes.includes(applicableTo) ? applicableTo : 'all';
+
+  payload.packageIdentifiers =
+    payload.applicableTo === 'package' && Array.isArray(packageIdentifiers)
+      ? Array.from(new Set(packageIdentifiers.map((p) => String(p).trim().toLowerCase()).filter(Boolean)))
+      : payload.applicableTo === 'full_lms'
+      ? ['full-lms']
+      : [];
+
+  payload.courseIds =
+    payload.applicableTo === 'course' && Array.isArray(courseIds)
+      ? courseIds.filter((id) => mongoose.isValidObjectId(id))
+      : [];
+
+  payload.eligibleEmails = parseEligibleEmails(eligibleEmails);
+
+  const parsedStart = parseOptionalDate(startsAt, 'start date/time');
+  const parsedEnd = parseOptionalDate(expiresAt, 'end date/time');
+  if (parsedStart && parsedEnd && parsedEnd <= parsedStart) {
+    const err = new Error('End date/time must be after start date/time');
+    err.status = 400;
+    throw err;
+  }
+  payload.startsAt = parsedStart;
+  payload.expiresAt = parsedEnd;
+
+  const maxUsesNum = maxUses !== null && maxUses !== '' ? Number(maxUses) : null;
+  if (maxUsesNum !== null && (!Number.isInteger(maxUsesNum) || maxUsesNum < 1)) {
+    const err = new Error('Total usage limit must be a positive whole number');
+    err.status = 400;
+    throw err;
+  }
+  payload.maxUses = maxUsesNum;
+
+  const perUserNum = perUserLimit !== null && perUserLimit !== '' ? Number(perUserLimit) : null;
+  if (perUserNum !== null && (!Number.isInteger(perUserNum) || perUserNum < 1)) {
+    const err = new Error('Per-user usage limit must be a positive whole number');
+    err.status = 400;
+    throw err;
+  }
+  payload.perUserLimit = perUserNum;
+  payload.active = Boolean(active);
+
+  return payload;
+}
+
 /** POST /api/admin/coupons */
 async function createCoupon(req, res, next) {
   try {
-    const {
-      code,
-      description = '',
-      discountType = 'percent',
-      discountValue,
-      maxDiscountAmount = null,
-      minPurchaseAmount = 0,
-      applicableTo = 'all',
-      courseIds = [],
-      expiresAt = null,
-      maxUses = null,
-      active = true,
-    } = req.body || {};
+    const payload = buildCouponPayload(req.body, false);
 
-    const cleanCode = String(code || '').trim().toUpperCase();
-    if (!cleanCode) return res.status(400).json({ error: 'Coupon code is required' });
-
-    const valueNum = Number(discountValue);
-    if (!Number.isFinite(valueNum) || valueNum <= 0) {
-      return res.status(400).json({ error: 'Discount value must be greater than 0' });
-    }
-    if (discountType === 'percent' && valueNum > 100) {
-      return res.status(400).json({ error: 'Percentage discount cannot exceed 100%' });
-    }
-
-    const existing = await Coupon.findOne({ code: cleanCode });
+    const existing = await Coupon.findOne({ code: payload.code });
     if (existing) {
-      return res.status(409).json({ error: `Coupon "${cleanCode}" already exists` });
+      return res.status(409).json({ error: `Coupon "${payload.code}" already exists` });
     }
 
     const coupon = await Coupon.create({
-      code: cleanCode,
-      description: String(description).trim(),
-      discountType: discountType === 'flat' ? 'flat' : 'percent',
-      discountValue: valueNum,
-      maxDiscountAmount: maxDiscountAmount ? Number(maxDiscountAmount) : null,
-      minPurchaseAmount: Number(minPurchaseAmount) || 0,
-      applicableTo,
-      courseIds: Array.isArray(courseIds) ? courseIds : [],
-      expiresAt: expiresAt ? new Date(expiresAt) : null,
-      maxUses: maxUses ? Number(maxUses) : null,
-      active: Boolean(active),
+      ...payload,
       createdBy: req.user._id,
     });
 
@@ -130,8 +289,72 @@ async function createCoupon(req, res, next) {
       entityId: coupon._id,
     });
 
-    res.status(201).json(coupon);
+    res.status(201).json(decorateCoupon(coupon));
   } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
+    next(err);
+  }
+}
+
+/** PUT /api/admin/coupons/:id */
+async function updateCoupon(req, res, next) {
+  try {
+    const coupon = await Coupon.findById(req.params.id);
+    if (!coupon) return res.status(404).json({ error: 'Coupon not found' });
+
+    const hasRedemptions = coupon.usedCount > 0 || (coupon.redemptions && coupon.redemptions.length > 0);
+    const payload = buildCouponPayload(req.body, true);
+
+    // Protect audit integrity: do not rename a coupon code that already appears in completed payments
+    if (hasRedemptions && payload.code && payload.code !== coupon.code) {
+      return res.status(400).json({
+        error: 'Cannot rename a coupon code that has already been redeemed in payment records.',
+      });
+    }
+
+    if (payload.code && payload.code !== coupon.code) {
+      const conflict = await Coupon.findOne({ code: payload.code, _id: { $ne: coupon._id } });
+      if (conflict) {
+        return res.status(409).json({ error: `Coupon "${payload.code}" already exists` });
+      }
+      coupon.code = payload.code;
+    }
+
+    if (payload.maxUses !== null && payload.maxUses < coupon.usedCount) {
+      return res.status(400).json({
+        error: `Total usage limit cannot be lower than current usage count (${coupon.usedCount}).`,
+      });
+    }
+
+    coupon.description = payload.description;
+    coupon.discountType = payload.discountType;
+    coupon.discountValue = payload.discountValue;
+    coupon.maxDiscountAmount = payload.maxDiscountAmount;
+    coupon.minPurchaseAmount = payload.minPurchaseAmount;
+    coupon.applicableTo = payload.applicableTo;
+    coupon.packageIdentifiers = payload.packageIdentifiers;
+    coupon.courseIds = payload.courseIds;
+    coupon.eligibleEmails = payload.eligibleEmails;
+    coupon.startsAt = payload.startsAt;
+    coupon.expiresAt = payload.expiresAt;
+    coupon.maxUses = payload.maxUses;
+    coupon.perUserLimit = payload.perUserLimit;
+    coupon.active = payload.active;
+    coupon.updatedBy = req.user._id;
+
+    await coupon.save();
+
+    await activity.log(req, {
+      category: 'payment',
+      action: 'coupon.updated',
+      summary: `Updated coupon ${coupon.code}`,
+      entityType: 'coupon',
+      entityId: coupon._id,
+    });
+
+    res.json(decorateCoupon(coupon));
+  } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
     next(err);
   }
 }
@@ -142,8 +365,18 @@ async function toggleCoupon(req, res, next) {
     const coupon = await Coupon.findById(req.params.id);
     if (!coupon) return res.status(404).json({ error: 'Coupon not found' });
     coupon.active = req.body?.active !== undefined ? Boolean(req.body.active) : !coupon.active;
+    coupon.updatedBy = req.user._id;
     await coupon.save();
-    res.json(coupon);
+
+    await activity.log(req, {
+      category: 'payment',
+      action: coupon.active ? 'coupon.activated' : 'coupon.deactivated',
+      summary: `${coupon.active ? 'Activated' : 'Deactivated'} coupon ${coupon.code}`,
+      entityType: 'coupon',
+      entityId: coupon._id,
+    });
+
+    res.json(decorateCoupon(coupon));
   } catch (err) {
     next(err);
   }
@@ -152,8 +385,21 @@ async function toggleCoupon(req, res, next) {
 /** DELETE /api/admin/coupons/:id */
 async function deleteCoupon(req, res, next) {
   try {
-    const deleted = await Coupon.findByIdAndDelete(req.params.id);
-    if (!deleted) return res.status(404).json({ error: 'Coupon not found' });
+    const coupon = await Coupon.findById(req.params.id);
+    if (!coupon) return res.status(404).json({ error: 'Coupon not found' });
+    if (coupon.usedCount > 0 || (coupon.redemptions && coupon.redemptions.length > 0)) {
+      return res.status(400).json({
+        error: 'Cannot delete a coupon that has already been redeemed. Deactivate it instead to preserve transaction audit records.',
+      });
+    }
+    await Coupon.findByIdAndDelete(coupon._id);
+    await activity.log(req, {
+      category: 'payment',
+      action: 'coupon.deleted',
+      summary: `Deleted unused coupon ${coupon.code}`,
+      entityType: 'coupon',
+      entityId: coupon._id,
+    });
     res.json({ success: true });
   } catch (err) {
     next(err);
@@ -163,7 +409,9 @@ async function deleteCoupon(req, res, next) {
 module.exports = {
   validateCoupon,
   listCoupons,
+  getCoupon,
   createCoupon,
+  updateCoupon,
   toggleCoupon,
   deleteCoupon,
 };

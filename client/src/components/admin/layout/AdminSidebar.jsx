@@ -17,6 +17,7 @@ import {
   Settings,
   ShieldCheck,
   Star,
+  Tag,
   Ticket,
   UserCog,
   Users,
@@ -43,6 +44,7 @@ const GROUPS = [
     links: [
       { to: '/admin/learners', label: 'Learners', icon: Users },
       { to: '/admin/payments', label: 'Payments', icon: CreditCard },
+      { to: '/admin/coupons', label: 'Coupons', icon: Tag },
       { to: '/admin/enquiries', label: 'Enquiries', icon: PhoneCall },
     ],
   },

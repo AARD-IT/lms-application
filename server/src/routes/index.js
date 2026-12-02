@@ -77,7 +77,9 @@ router.get('/packages/:id', packageController.getPackage);
 // --- coupons ---
 router.post('/coupons/validate', optionalAuth, couponController.validateCoupon);
 router.get('/admin/coupons', ...staff, couponController.listCoupons);
+router.get('/admin/coupons/:id', ...staff, couponController.getCoupon);
 router.post('/admin/coupons', ...superAdmin, couponController.createCoupon);
+router.put('/admin/coupons/:id', ...superAdmin, couponController.updateCoupon);
 router.patch('/admin/coupons/:id', ...superAdmin, couponController.toggleCoupon);
 router.delete('/admin/coupons/:id', ...superAdmin, couponController.deleteCoupon);
 

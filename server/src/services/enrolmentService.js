@@ -517,8 +517,14 @@ async function markPaymentSuccessful(enrollment, { reference = '', by, note = ''
     enrollment.history.push({ status: 'completed', note: note || (by ? 'Marked paid by admin' : 'Payment verified'), by });
     await enrollment.save();
 
-    if (enrollment.couponCode) {
-      await couponService.incrementCouponUsage(enrollment.couponCode).catch(() => {});
+    if (enrollment.couponCode && !enrollment.couponRedeemed) {
+      await couponService
+        .redeemCouponForEnrollment({
+          couponCode: enrollment.couponCode,
+          enrollment,
+          user: student,
+        })
+        .catch(() => {});
     }
 
     // If this payment was confirmed now, ensure createdAt is synced if it was created significantly earlier
@@ -545,11 +551,12 @@ async function markPaymentSuccessful(enrollment, { reference = '', by, note = ''
         source: enrollment.gateway === 'razorpay' ? 'razorpay' : 'payment',
       });
       if (granted) {
+        const isFull = enrollment.packageIdentifier === 'full-lms';
         await notifyUser(
           student._id,
           {
             type: 'access_granted',
-            title: 'Full LMS Access Unlocked',
+            title: isFull ? 'Full LMS Access Unlocked' : `${enrollment.packageName || 'Package'} Unlocked`,
             message: `Your payment of ${rupees(enrollment.amount)} is confirmed and "${enrollment.packageName || 'Full LMS Package'}" is now unlocked!`,
             link: '/my-courses',
           },

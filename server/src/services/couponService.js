@@ -1,4 +1,5 @@
 const Coupon = require('../models/Coupon');
+const Enrollment = require('../models/Enrollment');
 
 function badRequest(message, code = 'INVALID_COUPON') {
   const err = new Error(message);
@@ -7,11 +8,29 @@ function badRequest(message, code = 'INVALID_COUPON') {
   return err;
 }
 
+function computeCouponStatus(coupon, now = new Date()) {
+  if (!coupon) return 'inactive';
+  if (!coupon.active) return 'inactive';
+  if (coupon.expiresAt && new Date(coupon.expiresAt) <= now) return 'expired';
+  if (coupon.startsAt && new Date(coupon.startsAt) > now) return 'upcoming';
+  if (coupon.maxUses != null && Number(coupon.usedCount || 0) >= Number(coupon.maxUses)) {
+    return 'exhausted';
+  }
+  return 'active';
+}
+
 /**
  * Validates a coupon code against MongoDB and computes the discounted price.
- * Never trusts prices supplied by the client.
+ * Never trusts prices or discounts supplied by the client.
  */
-async function validateAndCalculateDiscount({ code, baseAmount, targetType = 'all', courseId = null }) {
+async function validateAndCalculateDiscount({
+  code,
+  baseAmount,
+  targetType = 'all',
+  packageIdentifier = null,
+  courseId = null,
+  user = null,
+}) {
   const normalizedCode = String(code || '').trim().toUpperCase();
   if (!normalizedCode) {
     throw badRequest('Please enter a coupon code.');
@@ -22,36 +41,94 @@ async function validateAndCalculateDiscount({ code, baseAmount, targetType = 'al
     throw badRequest('Invalid coupon code. Please check and try again.');
   }
 
+  const now = new Date();
   if (!coupon.active) {
-    throw badRequest('This coupon code is no longer active.');
+    throw badRequest('This coupon code is currently inactive.', 'COUPON_INACTIVE');
   }
 
-  if (coupon.expiresAt && new Date(coupon.expiresAt) <= new Date()) {
+  if (coupon.startsAt && new Date(coupon.startsAt) > now) {
+    const formattedStart = new Date(coupon.startsAt).toLocaleString('en-IN', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+    throw badRequest(`This coupon is not active yet. Valid from ${formattedStart}.`, 'COUPON_NOT_STARTED');
+  }
+
+  if (coupon.expiresAt && new Date(coupon.expiresAt) <= now) {
     throw badRequest('This coupon code has expired.', 'COUPON_EXPIRED');
   }
 
-  if (coupon.maxUses != null && coupon.usedCount >= coupon.maxUses) {
+  if (coupon.maxUses != null && Number(coupon.usedCount || 0) >= Number(coupon.maxUses)) {
     throw badRequest('This coupon has reached its maximum usage limit.', 'COUPON_EXHAUSTED');
+  }
+
+  // User eligibility restrictions (email whitelist or explicit user IDs)
+  const restrictedEmails = (coupon.eligibleEmails || []).map((e) => String(e).toLowerCase().trim()).filter(Boolean);
+  const restrictedUserIds = (coupon.eligibleUserIds || []).map((id) => String(id));
+  if (restrictedEmails.length > 0 || restrictedUserIds.length > 0) {
+    if (!user) {
+      throw badRequest('Please sign in to verify your eligibility for this coupon.', 'COUPON_AUTH_REQUIRED');
+    }
+    const userEmail = String(user.email || '').toLowerCase().trim();
+    const userIdStr = String(user._id || user.id || '');
+    const emailAllowed = restrictedEmails.includes(userEmail);
+    const idAllowed = restrictedUserIds.includes(userIdStr);
+    if (!emailAllowed && !idAllowed) {
+      throw badRequest('This coupon is restricted and not eligible for your account.', 'COUPON_USER_INELIGIBLE');
+    }
+  }
+
+  // Per-user usage limit enforcement
+  if (coupon.perUserLimit != null && Number(coupon.perUserLimit) > 0 && user?._id) {
+    const redemptionCount = (coupon.redemptions || []).filter(
+      (r) => String(r.studentId) === String(user._id)
+    ).length;
+    const completedEnrollmentCount = await Enrollment.countDocuments({
+      studentId: user._id,
+      couponCode: coupon.code,
+      status: 'completed',
+    });
+    const usedByStudent = Math.max(redemptionCount, completedEnrollmentCount);
+    if (usedByStudent >= Number(coupon.perUserLimit)) {
+      throw badRequest(
+        'You have already reached the usage limit for this coupon.',
+        'COUPON_USER_LIMIT'
+      );
+    }
   }
 
   const price = Math.max(0, Number(baseAmount) || 0);
   if (coupon.minPurchaseAmount > 0 && price < coupon.minPurchaseAmount) {
     throw badRequest(
-      `This coupon requires a minimum purchase of ₹${Number(coupon.minPurchaseAmount).toLocaleString('en-IN')}.`
+      `This coupon requires a minimum purchase of ₹${Number(coupon.minPurchaseAmount).toLocaleString('en-IN')}.`,
+      'COUPON_MIN_PURCHASE'
     );
   }
 
-  if (coupon.applicableTo === 'full_lms' && targetType !== 'full_lms') {
-    throw badRequest('This coupon applies only to Full LMS enrollment.');
-  }
-  if (coupon.applicableTo === 'package' && !['package', 'full_lms'].includes(targetType)) {
-    throw badRequest('This coupon applies only to program packages.');
-  }
-  if (coupon.applicableTo === 'course') {
+  const normalizedPkg = packageIdentifier ? String(packageIdentifier).trim().toLowerCase() : null;
+
+  if (coupon.applicableTo === 'full_lms') {
+    if (targetType !== 'full_lms' && normalizedPkg !== 'full-lms') {
+      throw badRequest('This coupon applies only to the Full LMS Package.');
+    }
+  } else if (coupon.applicableTo === 'package') {
+    if (!['package', 'full_lms'].includes(targetType)) {
+      throw badRequest('This coupon applies only to programme packages.');
+    }
+    if (coupon.packageIdentifiers?.length > 0) {
+      const allowedPkgs = coupon.packageIdentifiers.map((p) => String(p).toLowerCase());
+      if (!normalizedPkg || !allowedPkgs.includes(normalizedPkg)) {
+        throw badRequest('This coupon is not valid for the selected programme package.');
+      }
+    }
+  } else if (coupon.applicableTo === 'course') {
     if (targetType !== 'course') {
       throw badRequest('This coupon applies only to individual course enrollment.');
     }
-    if (coupon.courseIds?.length > 0 && (!courseId || !coupon.courseIds.some((id) => String(id) === String(courseId)))) {
+    if (
+      coupon.courseIds?.length > 0 &&
+      (!courseId || !coupon.courseIds.some((id) => String(id) === String(courseId)))
+    ) {
       throw badRequest('This coupon is not applicable to the selected course.');
     }
   }
@@ -62,8 +139,9 @@ async function validateAndCalculateDiscount({ code, baseAmount, targetType = 'al
     if (coupon.maxDiscountAmount != null && coupon.maxDiscountAmount > 0) {
       discountAmount = Math.min(discountAmount, coupon.maxDiscountAmount);
     }
+    discountAmount = Math.min(discountAmount, price);
   } else {
-    discountAmount = Math.min(price, Math.max(0, coupon.discountValue));
+    discountAmount = Math.min(price, Math.max(0, Math.round(coupon.discountValue)));
   }
 
   const finalAmount = Math.max(0, price - discountAmount);
@@ -75,10 +153,86 @@ async function validateAndCalculateDiscount({ code, baseAmount, targetType = 'al
     description: coupon.description,
     discountType: coupon.discountType,
     discountValue: coupon.discountValue,
+    maxDiscountAmount: coupon.maxDiscountAmount,
     originalAmount: price,
     discountAmount,
     finalAmount,
   };
+}
+
+/**
+ * Atomically records coupon redemption when a payment / enrollment completes.
+ * Idempotent per enrollmentId so duplicate webhooks or verification callbacks never double-count.
+ */
+async function redeemCouponForEnrollment({ couponCode, enrollment, user = null }) {
+  const normalizedCode = String(couponCode || enrollment?.couponCode || '').trim().toUpperCase();
+  if (!normalizedCode || !enrollment?._id || enrollment.couponRedeemed) {
+    return null;
+  }
+
+  const coupon = await Coupon.findOne({ code: normalizedCode });
+  if (!coupon) return null;
+
+  const studentId = user?._id || enrollment.studentId?._id || enrollment.studentId;
+  const studentName = user?.name || enrollment.studentId?.name || '';
+  const studentEmail = user?.email || enrollment.studentId?.email || '';
+
+  const filter = {
+    _id: coupon._id,
+    'redemptions.enrollmentId': { $ne: enrollment._id },
+  };
+
+  if (coupon.maxUses != null) {
+    filter.usedCount = { $lt: coupon.maxUses };
+  }
+
+  if (coupon.perUserLimit != null && Number(coupon.perUserLimit) > 0 && studentId) {
+    filter.$expr = {
+      $lt: [
+        {
+          $size: {
+            $filter: {
+              input: { $ifNull: ['$redemptions', []] },
+              as: 'r',
+              cond: { $eq: ['$$r.studentId', studentId] },
+            },
+          },
+        },
+        Number(coupon.perUserLimit),
+      ],
+    };
+  }
+
+  const redemptionEntry = {
+    enrollmentId: enrollment._id,
+    studentId,
+    studentName,
+    studentEmail,
+    transactionId: enrollment.transactionId || '',
+    packageIdentifier: enrollment.packageIdentifier || '',
+    courseId: enrollment.courseId?._id || enrollment.courseId || null,
+    originalAmount: Number(enrollment.originalAmount || enrollment.amount || 0),
+    discountAmount: Number(enrollment.discountAmount || 0),
+    finalAmount: Number(enrollment.amount || 0),
+    redeemedAt: new Date(),
+  };
+
+  const updated = await Coupon.findOneAndUpdate(
+    filter,
+    {
+      $inc: { usedCount: 1 },
+      $push: { redemptions: redemptionEntry },
+    },
+    { new: true }
+  );
+
+  if (updated) {
+    enrollment.couponId = updated._id;
+    enrollment.couponRedeemed = true;
+    await enrollment.save();
+  }
+
+  return updated;
 }
 
 async function incrementCouponUsage(codeOrId) {
@@ -90,6 +244,8 @@ async function incrementCouponUsage(codeOrId) {
 }
 
 module.exports = {
+  computeCouponStatus,
   validateAndCalculateDiscount,
+  redeemCouponForEnrollment,
   incrementCouponUsage,
 };

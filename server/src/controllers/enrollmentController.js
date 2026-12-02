@@ -39,6 +39,8 @@ async function enrol(req, res, next) {
             code: couponCode,
             baseAmount: originalAmount,
             targetType: pkg.identifier === 'full-lms' ? 'full_lms' : 'package',
+            packageIdentifier: pkg.identifier,
+            user: req.user,
           });
           finalAmount = disc.finalAmount;
           discountAmount = disc.discountAmount;
@@ -52,6 +54,13 @@ async function enrol(req, res, next) {
       const resolvedMethod = isFree ? 'free' : METHODS.has(method) ? method : 'upi';
 
       let enrollment = await Enrollment.findOne({ studentId, courseId: null, packageIdentifier: pkg.identifier });
+      if (enrollment?.status === 'completed') {
+        return res.status(200).json({
+          status: 'completed',
+          alreadyEnrolled: true,
+          message: `You already own "${pkg.name}".`,
+        });
+      }
       if (!enrollment) {
         enrollment = new Enrollment({
           studentId,
@@ -74,6 +83,8 @@ async function enrol(req, res, next) {
         originalAmount,
         discountAmount,
         couponCode: appliedCoupon,
+        couponId: null,
+        couponRedeemed: false,
         amount: finalAmount,
         currency: 'INR',
         method: resolvedMethod,
@@ -150,6 +161,7 @@ async function enrol(req, res, next) {
           baseAmount: originalAmount,
           targetType: 'course',
           courseId: course._id,
+          user: req.user,
         });
         amount = disc.finalAmount;
         discountAmount = disc.discountAmount;
@@ -187,6 +199,8 @@ async function enrol(req, res, next) {
       originalAmount,
       discountAmount,
       couponCode: appliedCoupon,
+      couponId: null,
+      couponRedeemed: false,
       amount,
       currency: 'INR',
       method: resolvedMethod,

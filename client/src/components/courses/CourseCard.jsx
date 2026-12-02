@@ -207,8 +207,8 @@ export default function CourseCard({
           <div className="mt-3 flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800">
             <span className="flex items-center gap-1">
               <Tag className="h-3 w-3 text-emerald-600" />
-              <strong className="font-mono">{appliedCoupon.code}</strong> applied (−
-              {formatPrice(appliedCoupon.discountAmount)})
+              <strong className="font-mono">{appliedCoupon.code}</strong> · You Saved{' '}
+              <strong>{formatPrice(appliedCoupon.discountAmount)}!</strong>
             </span>
             <button
               type="button"

@@ -21,7 +21,7 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
       'Foundational skills in Python for Data Analytics, SQL Database Management, and Power BI Data Visualization.',
     matchKeywords: ['sql', 'python', 'power bi', 'power-bi'],
     isFullAccess: false,
-    price: 4999,
+    price: 15000,
     features: [
       'Python for Data Analytics',
       'SQL – Database Management & Querying',
@@ -49,7 +49,7 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
       'workshop',
     ],
     isFullAccess: false,
-    price: 7999,
+    price: 25000,
     features: [
       'Python for Data Analytics',
       'SQL – Database Management & Querying',
@@ -70,7 +70,7 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
       'Complete LMS access including Python, SQL, Power BI, Statistics, Workshop, Data Science, and Generative AI with full platform access.',
     matchKeywords: [],
     isFullAccess: true,
-    price: 11999,
+    price: 40000,
     features: [
       'Python for Data Analytics',
       'SQL – Database Management & Querying',

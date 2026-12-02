@@ -143,19 +143,27 @@ async function listPayments(req, res, next) {
   try {
     const rows = await findTransactions(req.query);
 
-    // A successful payment whose learner has no live access is the "payment
-    // not reflected" case the admin can retry.
+    const studentIds = rows.map((r) => r.studentId?._id).filter(Boolean);
     const grants = await CourseAccess.find({
-      studentId: { $in: rows.map((r) => r.studentId?._id).filter(Boolean) },
-    }).select('studentId courseId active expiresAt');
-    const live = new Set(grants.filter(isGrantLive).map((g) => `${g.studentId}:${g.courseId}`));
+      studentId: { $in: studentIds },
+    }).select('studentId courseId active suspended expiresAt source');
+    const liveGrants = grants.filter(isGrantLive);
+    const live = new Set(liveGrants.map((g) => `${g.studentId}:${g.courseId}`));
+    const liveStudents = new Set(liveGrants.map((g) => String(g.studentId)));
 
     res.json({
       summary: summarise(rows),
-      payments: rows.map((row) => ({
-        ...row.toJSON(),
-        accessActive: live.has(`${row.studentId?._id}:${row.courseId?._id}`),
-      })),
+      payments: rows.map((row) => {
+        const sId = String(row.studentId?._id || '');
+        const cId = row.courseId?._id ? String(row.courseId._id) : '';
+        const accessActive = cId
+          ? live.has(`${sId}:${cId}`)
+          : Boolean(row.packageIdentifier) && liveStudents.has(sId);
+        return {
+          ...row.toJSON(),
+          accessActive,
+        };
+      }),
     });
   } catch (err) {
     next(err);
@@ -514,6 +522,8 @@ async function createRazorpayOrder(req, res, next) {
             code: couponCode,
             baseAmount: originalAmount,
             targetType: pkg.identifier === 'full-lms' ? 'full_lms' : 'package',
+            packageIdentifier: pkg.identifier,
+            user: req.user,
           });
           amount = disc.finalAmount;
           discountAmount = disc.discountAmount;
@@ -557,6 +567,8 @@ async function createRazorpayOrder(req, res, next) {
         originalAmount,
         discountAmount,
         couponCode: appliedCoupon,
+        couponId: null,
+        couponRedeemed: false,
         amount,
         currency: payments.currency || 'INR',
         method: 'razorpay',
@@ -614,6 +626,7 @@ async function createRazorpayOrder(req, res, next) {
           baseAmount: originalAmount,
           targetType: 'course',
           courseId: course._id,
+          user: req.user,
         });
         amount = disc.finalAmount;
         discountAmount = disc.discountAmount;
@@ -655,6 +668,8 @@ async function createRazorpayOrder(req, res, next) {
       originalAmount,
       discountAmount,
       couponCode: appliedCoupon,
+      couponId: null,
+      couponRedeemed: false,
       amount,
       currency: payments.currency || 'INR',
       method: 'razorpay',

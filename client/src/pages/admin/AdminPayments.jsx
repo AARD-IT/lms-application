@@ -381,6 +381,19 @@ export default function AdminPayments() {
                                 <dd className="truncate text-ink-800">{payment.studentId?.email || '—'}</dd>
                                 <dt className="text-ink-500">Confirmed</dt>
                                 <dd className="text-ink-800">{formatDate(payment.confirmedAt, true)}</dd>
+                                {(payment.couponCode || payment.discountAmount > 0) && (
+                                  <>
+                                    <dt className="text-ink-500">Pricing &amp; Coupon</dt>
+                                    <dd className="text-ink-800">
+                                      Orig {formatMoney(payment.originalAmount || payment.amount)} − Disc {formatMoney(payment.discountAmount || 0)}
+                                      {payment.couponCode ? (
+                                        <span className="ml-1.5 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-700">
+                                          {payment.couponCode}
+                                        </span>
+                                      ) : null}
+                                    </dd>
+                                  </>
+                                )}
                                 {payment.gatewayOrderId && (
                                   <>
                                     <dt className="text-ink-500">Order ID</dt>

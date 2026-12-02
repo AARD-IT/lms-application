@@ -5,6 +5,7 @@ const express = require('express');
 const cors = require('cors');
 
 const { connectDB } = require('./config/db');
+const Enrollment = require('./models/Enrollment');
 const packageService = require('./services/packageService');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const driveService = require('./services/googleDriveService');
@@ -110,6 +111,7 @@ initSocket(httpServer, isOriginAllowed);
 async function start() {
   try {
     await connectDB();
+    await Enrollment.ensureIndexesCompatible();
     await packageService.ensureDefaultPackages();
   } catch (err) {
     console.error('[db] connection failed:', err.message);
