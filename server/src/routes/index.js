@@ -23,6 +23,7 @@ const enquiryController = require('../controllers/enquiryController');
 const ticketController = require('../controllers/ticketController');
 const activationController = require('../controllers/activationController');
 const packageController = require('../controllers/packageController');
+const couponController = require('../controllers/couponController');
 const adminActivationRoutes = require('./adminActivationRoutes');
 const { requireAuth, optionalAuth, requireAdmin, requireSuperAdmin } = require('../middleware/authMiddleware');
 const {
@@ -62,7 +63,7 @@ router
   .post(requireAuth, authController.completeProfile);
 
 // --- device activation & PIN verification ---
-router.post('/auth/activate', activationController.activateDevice);
+router.post('/auth/activate', optionalAuth, activationController.activateDevice);
 router.get(
   ['/auth/activation-status', '/activation-status', '/activation/status'],
   requireAuth,
@@ -72,6 +73,15 @@ router.get(
 // --- 3-tier course packages ---
 router.get('/packages', packageController.listPackages);
 router.get('/packages/:id', packageController.getPackage);
+
+// --- coupons ---
+router.post('/coupons/validate', optionalAuth, couponController.validateCoupon);
+router.get('/admin/coupons', ...staff, couponController.listCoupons);
+router.get('/admin/coupons/:id', ...staff, couponController.getCoupon);
+router.post('/admin/coupons', ...superAdmin, couponController.createCoupon);
+router.put('/admin/coupons/:id', ...superAdmin, couponController.updateCoupon);
+router.patch('/admin/coupons/:id', ...superAdmin, couponController.toggleCoupon);
+router.delete('/admin/coupons/:id', ...superAdmin, couponController.deleteCoupon);
 
 // --- legacy activation route rejection ---
 router.all(['/activation', '/activation/*', '/admin/activations', '/admin/activations/*'], (_req, res) => {

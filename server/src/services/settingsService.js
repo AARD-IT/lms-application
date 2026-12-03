@@ -305,20 +305,16 @@ async function get() {
 async function update(patch, userId) {
   const current = await get();
 
-  // Handle default PIN update before sanitizePatch
+  // Reject any attempt to set or replace PIN values dynamically through Admin Settings
   if (patch.activation) {
-    if (patch.activation.defaultPin !== undefined && patch.activation.defaultPin !== '') {
-      const rawPin = String(patch.activation.defaultPin).trim();
-      if (!/^\d{4}$/.test(rawPin)) {
-        throw badRequest('Default activation PIN must be exactly 4 digits (0000 - 9999).');
-      }
-      const salt = crypto.randomBytes(16).toString('hex');
-      patch.activation.defaultPinHash = hashPin(rawPin, salt);
-      patch.activation.defaultPinSalt = salt;
-      delete patch.activation.defaultPin;
-    } else if (patch.activation.defaultPin === '') {
-      delete patch.activation.defaultPin;
+    if (patch.activation.defaultPin !== undefined && String(patch.activation.defaultPin).trim() !== '') {
+      throw badRequest(
+        'Fixed PINs (Class A Tier 2: 8625, Class B Tier 1: 7314, Full LMS Tier 3: 4957) are permanent and cannot be modified.'
+      );
     }
+    delete patch.activation.defaultPin;
+    delete patch.activation.defaultPinHash;
+    delete patch.activation.defaultPinSalt;
   }
 
   const clean = sanitizePatch(DEFAULTS, patch);

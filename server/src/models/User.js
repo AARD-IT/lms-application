@@ -30,7 +30,6 @@ const userSchema = new mongoose.Schema(
     learningObjectives: { type: String, default: '', trim: true },
 
     // --- professional & employment details ---------------------------------
-    workingProfession: { type: String, default: '', trim: true },
     currentDesignation: { type: String, default: '', trim: true },
     employmentStatus: {
       type: String,
@@ -54,6 +53,7 @@ const userSchema = new mongoose.Schema(
     careerGapReason: { type: String, default: '', trim: true },
     currentCompany: { type: String, default: '', trim: true },
     joiningDate: { type: Date, default: null },
+    programJoiningDate: { type: Date, default: null },
     currentCtc: { type: String, default: '', trim: true },
     previousCompany: { type: String, default: '', trim: true },
     previousDesignation: { type: String, default: '', trim: true },

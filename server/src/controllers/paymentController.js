@@ -6,6 +6,8 @@ const User = require('../models/User');
 const activity = require('../services/activityService');
 const razorpay = require('../services/razorpayService');
 const settingsService = require('../services/settingsService');
+const packageService = require('../services/packageService');
+const couponService = require('../services/couponService');
 const { notifyUser } = require('../services/notificationService');
 const {
   grantCourseAccess,
@@ -141,19 +143,27 @@ async function listPayments(req, res, next) {
   try {
     const rows = await findTransactions(req.query);
 
-    // A successful payment whose learner has no live access is the "payment
-    // not reflected" case the admin can retry.
+    const studentIds = rows.map((r) => r.studentId?._id).filter(Boolean);
     const grants = await CourseAccess.find({
-      studentId: { $in: rows.map((r) => r.studentId?._id).filter(Boolean) },
-    }).select('studentId courseId active expiresAt');
-    const live = new Set(grants.filter(isGrantLive).map((g) => `${g.studentId}:${g.courseId}`));
+      studentId: { $in: studentIds },
+    }).select('studentId courseId active suspended expiresAt source');
+    const liveGrants = grants.filter(isGrantLive);
+    const live = new Set(liveGrants.map((g) => `${g.studentId}:${g.courseId}`));
+    const liveStudents = new Set(liveGrants.map((g) => String(g.studentId)));
 
     res.json({
       summary: summarise(rows),
-      payments: rows.map((row) => ({
-        ...row.toJSON(),
-        accessActive: live.has(`${row.studentId?._id}:${row.courseId?._id}`),
-      })),
+      payments: rows.map((row) => {
+        const sId = String(row.studentId?._id || '');
+        const cId = row.courseId?._id ? String(row.courseId._id) : '';
+        const accessActive = cId
+          ? live.has(`${sId}:${cId}`)
+          : Boolean(row.packageIdentifier) && liveStudents.has(sId);
+        return {
+          ...row.toJSON(),
+          accessActive,
+        };
+      }),
     });
   } catch (err) {
     next(err);
@@ -248,7 +258,7 @@ async function downloadReport(req, res, next) {
         new Date(row.confirmedAt || row.createdAt).toLocaleDateString('en-GB'),
         row.transactionId || `TXN-${String(row._id).slice(-8).toUpperCase()}`,
         `${row.studentId?.name || 'Deleted account'}\n${row.studentId?.email || ''}`,
-        row.courseId?.title || 'Deleted course',
+        row.courseId?.title || row.packageName || 'Full LMS Package',
         pdfMoney(row.amount),
         METHOD_LABEL[row.method] || row.method || '—',
         row.reference || '—',
@@ -384,6 +394,12 @@ async function retryPayment(req, res, next) {
   try {
     const enrollment = await loadTransaction(req.params.id);
     if (!enrollment) return res.status(404).json({ error: 'Transaction not found' });
+    if (enrollment.packageIdentifier && !enrollment.courseId) {
+      if (enrollment.status === 'completed') {
+        await markPaymentSuccessful(enrollment, { by: req.user._id, note: 'Retried package activation' });
+        return res.json({ success: true, message: 'Package access verified.' });
+      }
+    }
     const course = await Course.findById(enrollment.courseId?._id);
     if (!course) return res.status(404).json({ error: 'The course for this payment no longer exists' });
 
@@ -475,7 +491,7 @@ async function updatePayment(req, res, next) {
 /* ------------------------------------------------------------ Razorpay */
 
 /**
- * POST /api/payments/razorpay/order  body: { courseId }
+ * POST /api/payments/razorpay/order  body: { courseId?, packageIdentifier?, couponCode? }
  * Creates (or reuses) the learner's transaction and a Razorpay order for it.
  */
 async function createRazorpayOrder(req, res, next) {
@@ -483,13 +499,147 @@ async function createRazorpayOrder(req, res, next) {
     const { payments, branding } = await settingsService.get();
     if (!razorpay.isReady(payments)) return res.status(400).json({ error: 'Online payment is not available right now' });
 
-    const course = await Course.findById(req.body?.courseId);
+    const { courseId, packageIdentifier, couponCode } = req.body || {};
+    const studentId = req.user._id;
+
+    // --- Package / Full LMS Razorpay Order ---
+    if (!courseId && packageIdentifier) {
+      const pkg = await packageService.getPackageByIdOrIdentifier(packageIdentifier);
+      if (!pkg) return res.status(404).json({ error: 'Package not found' });
+
+      if (pkg.isFullAccess && req.user.fullAccess) {
+        return res.status(400).json({ error: 'You already have Full LMS access' });
+      }
+
+      const originalAmount = Number(pkg.price) || 0;
+      let amount = originalAmount;
+      let discountAmount = 0;
+      let appliedCoupon = '';
+
+      if (couponCode && String(couponCode).trim()) {
+        try {
+          const disc = await couponService.validateAndCalculateDiscount({
+            code: couponCode,
+            baseAmount: originalAmount,
+            targetType: pkg.identifier === 'full-lms' ? 'full_lms' : 'package',
+            packageIdentifier: pkg.identifier,
+            user: req.user,
+          });
+          amount = disc.finalAmount;
+          discountAmount = disc.discountAmount;
+          appliedCoupon = disc.code;
+        } catch (couponErr) {
+          return res.status(400).json({ error: couponErr.message, code: couponErr.code || 'INVALID_COUPON' });
+        }
+      }
+
+      if (amount <= 0) {
+        return res.status(400).json({ error: 'Total is ₹0 after discount — use free checkout to activate immediately.' });
+      }
+
+      let enrollment = await Enrollment.findOne({ studentId, courseId: null, packageIdentifier: pkg.identifier });
+      if (enrollment?.status === 'completed') {
+        return res.status(400).json({ error: 'This package is already paid for. Contact support if it is not unlocked.' });
+      }
+
+      if (!enrollment) {
+        enrollment = new Enrollment({
+          studentId,
+          courseId: null,
+          packageId: pkg._id,
+          packageIdentifier: pkg.identifier,
+          packageName: pkg.name,
+          transactionId: Enrollment.generateTransactionId(),
+          history: [{ status: 'pending', note: 'Online package checkout started' }],
+        });
+      } else {
+        enrollment.attempts = (enrollment.attempts || 1) + 1;
+        enrollment.transactionId = Enrollment.generateTransactionId();
+        enrollment.history.push({ status: 'pending', note: `Online package checkout started (attempt ${enrollment.attempts})` });
+      }
+
+      const checkoutDate = new Date();
+      Object.assign(enrollment, {
+        packageId: pkg._id,
+        packageIdentifier: pkg.identifier,
+        packageName: pkg.name,
+        status: 'pending',
+        originalAmount,
+        discountAmount,
+        couponCode: appliedCoupon,
+        couponId: null,
+        couponRedeemed: false,
+        amount,
+        currency: payments.currency || 'INR',
+        method: 'razorpay',
+        gateway: 'razorpay',
+        failureReason: '',
+        createdAt: checkoutDate,
+      });
+
+      const order = await razorpay.createOrder(payments, {
+        amount,
+        currency: enrollment.currency,
+        receipt: enrollment.transactionId,
+        notes: {
+          transactionId: enrollment.transactionId,
+          packageIdentifier: pkg.identifier,
+          studentId: String(studentId),
+          ...(appliedCoupon ? { couponCode: appliedCoupon } : {}),
+        },
+      });
+      enrollment.gatewayOrderId = order.id;
+      await enrollment.save();
+
+      await Enrollment.collection.updateOne(
+        { _id: enrollment._id },
+        { $set: { createdAt: checkoutDate } }
+      );
+
+      return res.json({
+        keyId: payments.razorpayKeyId,
+        orderId: order.id,
+        amount: order.amount,
+        currency: order.currency,
+        transactionId: enrollment.transactionId,
+        name: branding.platformName,
+        description: pkg.name,
+        prefill: { name: req.user.name, email: req.user.email, contact: req.user.phone || '' },
+      });
+    }
+
+    // --- Single Course Razorpay Order ---
+    const course = await Course.findById(courseId);
     if (!course || course.published === false) return res.status(404).json({ error: 'Course not found' });
 
-    const amount = Number(course.price) || 0;
-    if (amount <= 0) return res.status(400).json({ error: 'This course is free — no payment needed' });
+    const originalAmount = Number(course.price) || 0;
+    if (originalAmount <= 0) return res.status(400).json({ error: 'This course is free — no payment needed' });
 
-    const studentId = req.user._id;
+    let amount = originalAmount;
+    let discountAmount = 0;
+    let appliedCoupon = '';
+
+    if (couponCode && String(couponCode).trim()) {
+      try {
+        const disc = await couponService.validateAndCalculateDiscount({
+          code: couponCode,
+          baseAmount: originalAmount,
+          targetType: 'course',
+          courseId: course._id,
+          user: req.user,
+        });
+        amount = disc.finalAmount;
+        discountAmount = disc.discountAmount;
+        appliedCoupon = disc.code;
+      } catch (couponErr) {
+        return res.status(400).json({ error: couponErr.message, code: couponErr.code || 'INVALID_COUPON' });
+      }
+    }
+
+    if (amount <= 0) {
+      return res.status(400).json({ error: 'Total is ₹0 after discount — use free checkout to enrol immediately.' });
+    }
+
     const grant = await CourseAccess.findOne({ studentId, courseId: course._id });
     if ((req.user.fullAccess && !grant?.suspended) || isGrantLive(grant)) {
       return res.status(400).json({ error: 'You already have access to this course' });
@@ -515,6 +665,11 @@ async function createRazorpayOrder(req, res, next) {
     const checkoutDate = new Date();
     Object.assign(enrollment, {
       status: 'pending',
+      originalAmount,
+      discountAmount,
+      couponCode: appliedCoupon,
+      couponId: null,
+      couponRedeemed: false,
       amount,
       currency: payments.currency || 'INR',
       method: 'razorpay',
@@ -527,7 +682,12 @@ async function createRazorpayOrder(req, res, next) {
       amount,
       currency: enrollment.currency,
       receipt: enrollment.transactionId,
-      notes: { transactionId: enrollment.transactionId, courseId: String(course._id), studentId: String(studentId) },
+      notes: {
+        transactionId: enrollment.transactionId,
+        courseId: String(course._id),
+        studentId: String(studentId),
+        ...(appliedCoupon ? { couponCode: appliedCoupon } : {}),
+      },
     });
     enrollment.gatewayOrderId = order.id;
     await enrollment.save();

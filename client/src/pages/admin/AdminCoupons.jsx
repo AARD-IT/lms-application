@@ -1,0 +1,904 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Calendar,
+  CheckCircle2,
+  Eye,
+  Pencil,
+  Plus,
+  Power,
+  Search,
+  Tag,
+  Trash2,
+  Users,
+} from 'lucide-react';
+import {
+  createAdminCoupon,
+  deleteAdminCoupon,
+  getAdminCoupon,
+  getAdminCoupons,
+  getCourses,
+  getPackages,
+  toggleAdminCoupon,
+  toErrorMessage,
+  updateAdminCoupon,
+} from '../../api/client';
+import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
+import Button from '../../components/common/Button.jsx';
+import Modal from '../../components/common/Modal.jsx';
+import { useAuth } from '../../context/AuthContext.jsx';
+import {
+  EmptyRow,
+  FilterBar,
+  FilterField,
+  LoadingRow,
+  PageHeader,
+  Panel,
+  Pill,
+  ReadOnlyNotice,
+  StatTile,
+  formatDate,
+  formatMoney,
+  useFlash,
+} from '../../components/admin/ui.jsx';
+
+const STATUS_META = {
+  active: { label: 'Active', tone: 'green' },
+  upcoming: { label: 'Upcoming', tone: 'blue' },
+  expired: { label: 'Expired', tone: 'red' },
+  exhausted: { label: 'Limit Reached', tone: 'amber' },
+  inactive: { label: 'Inactive', tone: 'neutral' },
+};
+
+const SCOPE_LABELS = {
+  all: 'All Courses & Packages',
+  full_lms: 'Full LMS Package Only',
+  package: 'Programme Packages',
+  course: 'Individual Courses',
+};
+
+function toDateTimeLocal(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fromDateTimeLocal(value) {
+  if (!value) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+const EMPTY_FORM = {
+  code: '',
+  description: '',
+  discountType: 'percent',
+  discountValue: '',
+  maxDiscountAmount: '',
+  minPurchaseAmount: '',
+  applicableTo: 'all',
+  packageIdentifiers: [],
+  courseIds: [],
+  eligibleEmailsText: '',
+  startsAt: '',
+  expiresAt: '',
+  maxUses: '',
+  perUserLimit: '',
+  active: true,
+};
+
+export default function AdminCoupons() {
+  const { isSuperAdmin } = useAuth();
+  const flash = useFlash();
+  const showError = flash.error;
+
+  const [coupons, setCoupons] = useState([]);
+  const [packages, setPackages] = useState([]);
+  const [courses, setCourses] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [scopeFilter, setScopeFilter] = useState('');
+
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingCoupon, setEditingCoupon] = useState(null);
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const [detailModal, setDetailModal] = useState({ open: false, loading: false, coupon: null });
+  const [busyId, setBusyId] = useState(null);
+
+  usePageMeta('Coupon Management', 'Create, edit, monitor and manage discount coupons across packages and courses.');
+
+  const loadCoupons = useCallback(() => {
+    setLoading(true);
+    return getAdminCoupons({
+      ...(search.trim() ? { search: search.trim() } : {}),
+      ...(statusFilter ? { status: statusFilter } : {}),
+      ...(scopeFilter ? { applicableTo: scopeFilter } : {}),
+    })
+      .then((data) => setCoupons(Array.isArray(data) ? data : []))
+      .catch((err) => showError(toErrorMessage(err)))
+      .finally(() => setLoading(false));
+  }, [search, statusFilter, scopeFilter, showError]);
+
+  useEffect(() => {
+    const t = setTimeout(loadCoupons, 200);
+    return () => clearTimeout(t);
+  }, [loadCoupons]);
+
+  useEffect(() => {
+    Promise.all([getPackages().catch(() => []), getCourses().catch(() => [])]).then(([pkgs, crs]) => {
+      setPackages(Array.isArray(pkgs) ? pkgs : []);
+      setCourses(Array.isArray(crs) ? crs : []);
+    });
+  }, []);
+
+  const stats = useMemo(() => {
+    let active = 0;
+    let upcoming = 0;
+    let expired = 0;
+    let redemptions = 0;
+    for (const c of coupons) {
+      if (c.computedStatus === 'active') active += 1;
+      else if (c.computedStatus === 'upcoming') upcoming += 1;
+      else if (c.computedStatus === 'expired' || c.computedStatus === 'exhausted') expired += 1;
+      redemptions += Number(c.usedCount || 0);
+    }
+    return { total: coupons.length, active, upcoming, expired, redemptions };
+  }, [coupons]);
+
+  const openCreateModal = () => {
+    setEditingCoupon(null);
+    setForm(EMPTY_FORM);
+    setFormError('');
+    setEditorOpen(true);
+  };
+
+  const openEditModal = (coupon) => {
+    setEditingCoupon(coupon);
+    setForm({
+      code: coupon.code || '',
+      description: coupon.description || '',
+      discountType: coupon.discountType || 'percent',
+      discountValue: coupon.discountValue ?? '',
+      maxDiscountAmount: coupon.maxDiscountAmount ?? '',
+      minPurchaseAmount: coupon.minPurchaseAmount ?? '',
+      applicableTo: coupon.applicableTo || 'all',
+      packageIdentifiers: Array.isArray(coupon.packageIdentifiers) ? coupon.packageIdentifiers : [],
+      courseIds: Array.isArray(coupon.courseIds)
+        ? coupon.courseIds.map((c) => (typeof c === 'object' ? c._id : c))
+        : [],
+      eligibleEmailsText: Array.isArray(coupon.eligibleEmails) ? coupon.eligibleEmails.join(', ') : '',
+      startsAt: toDateTimeLocal(coupon.startsAt),
+      expiresAt: toDateTimeLocal(coupon.expiresAt),
+      maxUses: coupon.maxUses ?? '',
+      perUserLimit: coupon.perUserLimit ?? '',
+      active: coupon.active !== false,
+    });
+    setFormError('');
+    setEditorOpen(true);
+  };
+
+  const handleSaveCoupon = async (e) => {
+    e.preventDefault();
+    setFormError('');
+
+    const cleanCode = form.code.trim().toUpperCase().replace(/\s+/g, '');
+    if (!cleanCode) {
+      setFormError('Coupon code is required.');
+      return;
+    }
+    const val = Number(form.discountValue);
+    if (!Number.isFinite(val) || val <= 0) {
+      setFormError('Discount value must be greater than 0.');
+      return;
+    }
+    if (form.discountType === 'percent' && val > 100) {
+      setFormError('Percentage discount cannot exceed 100%.');
+      return;
+    }
+    if (form.startsAt && form.expiresAt && new Date(form.expiresAt) <= new Date(form.startsAt)) {
+      setFormError('End date/time must be after start date/time.');
+      return;
+    }
+
+    const payload = {
+      code: cleanCode,
+      description: form.description.trim(),
+      discountType: form.discountType,
+      discountValue: val,
+      maxDiscountAmount:
+        form.discountType === 'percent' && form.maxDiscountAmount !== '' ? Number(form.maxDiscountAmount) : null,
+      minPurchaseAmount: form.minPurchaseAmount !== '' ? Number(form.minPurchaseAmount) : 0,
+      applicableTo: form.applicableTo,
+      packageIdentifiers: form.applicableTo === 'package' ? form.packageIdentifiers : [],
+      courseIds: form.applicableTo === 'course' ? form.courseIds : [],
+      eligibleEmails: form.eligibleEmailsText
+        .split(/[\s,;]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+      startsAt: fromDateTimeLocal(form.startsAt),
+      expiresAt: fromDateTimeLocal(form.expiresAt),
+      maxUses: form.maxUses !== '' ? Number(form.maxUses) : null,
+      perUserLimit: form.perUserLimit !== '' ? Number(form.perUserLimit) : null,
+      active: Boolean(form.active),
+    };
+
+    setSaving(true);
+    try {
+      if (editingCoupon) {
+        await updateAdminCoupon(editingCoupon._id, payload);
+        flash.success(`Coupon ${cleanCode} updated.`);
+      } else {
+        await createAdminCoupon(payload);
+        flash.success(`Coupon ${cleanCode} created.`);
+      }
+      setEditorOpen(false);
+      await loadCoupons();
+    } catch (err) {
+      setFormError(toErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggle = async (coupon) => {
+    setBusyId(coupon._id);
+    try {
+      await toggleAdminCoupon(coupon._id, { active: !coupon.active });
+      flash.success(`Coupon ${coupon.code} ${!coupon.active ? 'activated' : 'deactivated'}.`);
+      await loadCoupons();
+    } catch (err) {
+      flash.error(toErrorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (coupon) => {
+    if (!window.confirm(`Delete unused coupon "${coupon.code}"? This cannot be undone.`)) return;
+    setBusyId(coupon._id);
+    try {
+      await deleteAdminCoupon(coupon._id);
+      flash.success(`Coupon ${coupon.code} deleted.`);
+      await loadCoupons();
+    } catch (err) {
+      flash.error(toErrorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openDetails = async (coupon) => {
+    setDetailModal({ open: true, loading: true, coupon });
+    try {
+      const full = await getAdminCoupon(coupon._id);
+      setDetailModal({ open: true, loading: false, coupon: full });
+    } catch (err) {
+      flash.error(toErrorMessage(err));
+      setDetailModal({ open: false, loading: false, coupon: null });
+    }
+  };
+
+  const togglePackageInForm = (identifier) => {
+    setForm((prev) => {
+      const exists = prev.packageIdentifiers.includes(identifier);
+      return {
+        ...prev,
+        packageIdentifiers: exists
+          ? prev.packageIdentifiers.filter((id) => id !== identifier)
+          : [...prev.packageIdentifiers, identifier],
+      };
+    });
+  };
+
+  const toggleCourseInForm = (courseId) => {
+    setForm((prev) => {
+      const exists = prev.courseIds.includes(courseId);
+      return {
+        ...prev,
+        courseIds: exists ? prev.courseIds.filter((id) => id !== courseId) : [...prev.courseIds, courseId],
+      };
+    });
+  };
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        icon={Tag}
+        title="Coupon management"
+        description="Create, configure, activate/deactivate and monitor promotional coupons linked directly to package and course checkouts."
+        actions={
+          isSuperAdmin && (
+            <Button size="sm" onClick={openCreateModal}>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              Create coupon
+            </Button>
+          )
+        }
+      />
+
+      {!isSuperAdmin && <ReadOnlyNotice />}
+      {flash.node}
+
+      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <StatTile label="Total coupons" value={stats.total} hint="Across all scopes" />
+        <StatTile label="Currently active" value={stats.active} hint="Valid & usable right now" />
+        <StatTile label="Upcoming" value={stats.upcoming} hint="Scheduled start date" />
+        <StatTile
+          label="Total redemptions"
+          value={stats.redemptions}
+          hint={`${stats.expired} expired / limit reached`}
+          tone={stats.expired > 0 ? 'amber' : undefined}
+        />
+      </section>
+
+      <Panel title="Coupons & promotions" bodyClassName="">
+        <FilterBar>
+          <FilterField label="Search" className="lg:min-w-[18rem] lg:flex-1">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-primary-400" />
+              <input
+                type="search"
+                className="admin-field w-full pl-9"
+                placeholder="Search by code or description"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+          </FilterField>
+
+          <FilterField label="Status" className="lg:w-44">
+            <select className="admin-field" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+              <option value="">All statuses</option>
+              <option value="active">Active</option>
+              <option value="upcoming">Upcoming</option>
+              <option value="expired">Expired</option>
+              <option value="exhausted">Limit Reached</option>
+              <option value="inactive">Inactive</option>
+            </select>
+          </FilterField>
+
+          <FilterField label="Applies To" className="lg:w-48">
+            <select className="admin-field" value={scopeFilter} onChange={(e) => setScopeFilter(e.target.value)}>
+              <option value="">All scopes</option>
+              <option value="all">All Courses &amp; Packages</option>
+              <option value="full_lms">Full LMS Package</option>
+              <option value="package">Programme Packages</option>
+              <option value="course">Individual Courses</option>
+            </select>
+          </FilterField>
+        </FilterBar>
+
+        {loading && !coupons.length ? (
+          <LoadingRow label="Loading coupons…" />
+        ) : coupons.length === 0 ? (
+          <EmptyRow
+            icon={Tag}
+            title="No coupons found"
+            description="Create a discount coupon to offer promotional savings on packages or courses."
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="admin-table min-w-[60rem]">
+              <thead>
+                <tr>
+                  <th>Coupon Code</th>
+                  <th>Discount</th>
+                  <th>Applicability</th>
+                  <th>Validity Window</th>
+                  <th>Usage</th>
+                  <th>Status</th>
+                  <th className="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {coupons.map((c) => {
+                  const meta = STATUS_META[c.computedStatus] || STATUS_META.inactive;
+                  const busy = busyId === c._id;
+                  const hasRedemptions = Number(c.usedCount || 0) > 0;
+                  return (
+                    <tr key={c._id}>
+                      <td>
+                        <div className="font-mono text-sm font-bold text-primary-700">{c.code}</div>
+                        {c.description && (
+                          <p className="mt-0.5 max-w-[14rem] truncate text-xs text-ink-500" title={c.description}>
+                            {c.description}
+                          </p>
+                        )}
+                      </td>
+
+                      <td>
+                        <div className="text-sm font-semibold text-ink-900">
+                          {c.discountType === 'percent' ? `${c.discountValue}% OFF` : `${formatMoney(c.discountValue)} OFF`}
+                        </div>
+                        <div className="mt-0.5 space-y-0.5 text-[11px] text-ink-500">
+                          {c.discountType === 'percent' && c.maxDiscountAmount > 0 && (
+                            <span className="block">Max cap: {formatMoney(c.maxDiscountAmount)}</span>
+                          )}
+                          {c.minPurchaseAmount > 0 && (
+                            <span className="block">Min order: {formatMoney(c.minPurchaseAmount)}</span>
+                          )}
+                        </div>
+                      </td>
+
+                      <td>
+                        <div className="text-xs font-medium text-ink-800">{SCOPE_LABELS[c.applicableTo] || c.applicableTo}</div>
+                        {c.applicableTo === 'package' && c.packageIdentifiers?.length > 0 && (
+                          <p className="mt-0.5 text-[11px] text-ink-500">{c.packageIdentifiers.join(', ')}</p>
+                        )}
+                        {c.applicableTo === 'course' && c.courseIds?.length > 0 && (
+                          <p className="mt-0.5 text-[11px] text-ink-500">{c.courseIds.length} course(s) selected</p>
+                        )}
+                        {c.eligibleEmails?.length > 0 && (
+                          <span className="mt-1 inline-flex items-center gap-1 rounded bg-ink-100 px-1.5 py-0.5 text-[10.5px] font-medium text-ink-700">
+                            <Users className="h-3 w-3" />
+                            {c.eligibleEmails.length} restricted user(s)
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="text-xs text-ink-600">
+                        <div className="flex items-center gap-1">
+                          <Calendar className="h-3 w-3 text-ink-400" />
+                          <span>Start: {c.startsAt ? formatDate(c.startsAt, true) : 'Immediate'}</span>
+                        </div>
+                        <div className="mt-0.5 text-[11.5px] text-ink-500">
+                          End: {c.expiresAt ? formatDate(c.expiresAt, true) : 'No expiry'}
+                        </div>
+                      </td>
+
+                      <td>
+                        <div className="text-sm font-semibold tabular-nums text-ink-900">
+                          {c.usedCount || 0} {c.maxUses ? `/ ${c.maxUses}` : '/ ∞'}
+                        </div>
+                        {c.perUserLimit && (
+                          <p className="text-[11px] text-ink-500">Max {c.perUserLimit} / learner</p>
+                        )}
+                      </td>
+
+                      <td>
+                        <Pill tone={meta.tone}>{meta.label}</Pill>
+                      </td>
+
+                      <td>
+                        <div className="flex justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openDetails(c)}
+                            title="View details & redemption history"
+                            className="rounded-lg p-2 text-ink-600 transition hover:bg-primary-50 hover:text-primary-700"
+                          >
+                            <Eye className="h-4 w-4" />
+                          </button>
+
+                          {isSuperAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(c)}
+                                title="Edit coupon"
+                                className="rounded-lg p-2 text-ink-600 transition hover:bg-primary-50 hover:text-primary-700"
+                              >
+                                <Pencil className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => handleToggle(c)}
+                                title={c.active ? 'Deactivate coupon' : 'Activate coupon'}
+                                className={`rounded-lg p-2 transition disabled:opacity-40 ${
+                                  c.active
+                                    ? 'text-emerald-600 hover:bg-emerald-50'
+                                    : 'text-ink-400 hover:bg-ink-100 hover:text-ink-700'
+                                }`}
+                              >
+                                <Power className="h-4 w-4" />
+                              </button>
+                              {!hasRedemptions && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleDelete(c)}
+                                  title="Delete unused coupon"
+                                  className="rounded-lg p-2 text-red-500 transition hover:bg-red-50 disabled:opacity-40"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+
+      {/* CREATE / EDIT COUPON MODAL */}
+      <Modal
+        open={editorOpen}
+        onClose={() => {
+          if (!saving) setEditorOpen(false);
+        }}
+        title={editingCoupon ? `Edit Coupon (${editingCoupon.code})` : 'Create Discount Coupon'}
+        description="Configure discount rules, validity window, usage limits and eligibility. Changes never affect already completed payments."
+        panelClassName="max-w-2xl p-6"
+      >
+        <form onSubmit={handleSaveCoupon} className="space-y-4">
+          {formError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
+              {formError}
+            </div>
+          )}
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="field-label">Coupon Code *</label>
+              <input
+                type="text"
+                required
+                disabled={Boolean(editingCoupon?.usedCount > 0)}
+                value={form.code}
+                onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase().replace(/\s+/g, '') })}
+                placeholder="e.g. AA2026SAVE"
+                className="admin-field w-full font-mono uppercase disabled:bg-ink-100 disabled:text-ink-500"
+              />
+              {editingCoupon?.usedCount > 0 && (
+                <p className="mt-1 text-[11px] text-amber-700">Locked because this code appears in completed payments.</p>
+              )}
+            </div>
+
+            <div>
+              <label className="field-label">Internal Note / Description</label>
+              <input
+                type="text"
+                value={form.description}
+                onChange={(e) => setForm({ ...form, description: e.target.value })}
+                placeholder="e.g. Early bird discount for Tier 2 batch"
+                className="admin-field w-full"
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div>
+              <label className="field-label">Discount Type *</label>
+              <select
+                className="admin-field w-full"
+                value={form.discountType}
+                onChange={(e) => setForm({ ...form, discountType: e.target.value })}
+              >
+                <option value="percent">Percentage (%)</option>
+                <option value="flat">Fixed Amount (₹)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="field-label">
+                {form.discountType === 'percent' ? 'Discount % *' : 'Discount Amount (₹) *'}
+              </label>
+              <input
+                type="number"
+                required
+                min={1}
+                max={form.discountType === 'percent' ? 100 : undefined}
+                value={form.discountValue}
+                onChange={(e) => setForm({ ...form, discountValue: e.target.value })}
+                placeholder={form.discountType === 'percent' ? 'e.g. 20' : 'e.g. 5000'}
+                className="admin-field w-full"
+              />
+            </div>
+
+            <div>
+              <label className="field-label">
+                {form.discountType === 'percent' ? 'Max Discount Cap (₹)' : 'Min Purchase (₹)'}
+              </label>
+              {form.discountType === 'percent' ? (
+                <input
+                  type="number"
+                  min={0}
+                  value={form.maxDiscountAmount}
+                  onChange={(e) => setForm({ ...form, maxDiscountAmount: e.target.value })}
+                  placeholder="Optional cap e.g. 5000"
+                  className="admin-field w-full"
+                />
+              ) : (
+                <input
+                  type="number"
+                  min={0}
+                  value={form.minPurchaseAmount}
+                  onChange={(e) => setForm({ ...form, minPurchaseAmount: e.target.value })}
+                  placeholder="0 for no minimum"
+                  className="admin-field w-full"
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            {form.discountType === 'percent' && (
+              <div>
+                <label className="field-label">Min Purchase Amount (₹)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={form.minPurchaseAmount}
+                  onChange={(e) => setForm({ ...form, minPurchaseAmount: e.target.value })}
+                  placeholder="0"
+                  className="admin-field w-full"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="field-label">Total Usage Limit</label>
+              <input
+                type="number"
+                min={1}
+                value={form.maxUses}
+                onChange={(e) => setForm({ ...form, maxUses: e.target.value })}
+                placeholder="Unlimited"
+                className="admin-field w-full"
+              />
+            </div>
+
+            <div>
+              <label className="field-label">Per-User Limit</label>
+              <input
+                type="number"
+                min={1}
+                value={form.perUserLimit}
+                onChange={(e) => setForm({ ...form, perUserLimit: e.target.value })}
+                placeholder="Unlimited (e.g. 1)"
+                className="admin-field w-full"
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="field-label">Start Date &amp; Time</label>
+              <input
+                type="datetime-local"
+                value={form.startsAt}
+                onChange={(e) => setForm({ ...form, startsAt: e.target.value })}
+                className="admin-field w-full"
+              />
+            </div>
+
+            <div>
+              <label className="field-label">End Date &amp; Time</label>
+              <input
+                type="datetime-local"
+                value={form.expiresAt}
+                onChange={(e) => setForm({ ...form, expiresAt: e.target.value })}
+                className="admin-field w-full"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="field-label">Applicable Scope</label>
+            <select
+              className="admin-field w-full"
+              value={form.applicableTo}
+              onChange={(e) => setForm({ ...form, applicableTo: e.target.value })}
+            >
+              <option value="all">All Courses &amp; Programme Packages</option>
+              <option value="full_lms">Full LMS Package Only (Tier 3)</option>
+              <option value="package">Specific Programme Packages</option>
+              <option value="course">Individual Courses</option>
+            </select>
+          </div>
+
+          {form.applicableTo === 'package' && (
+            <div className="rounded-xl border border-ink-200 bg-ink-50/50 p-3.5 space-y-2">
+              <p className="text-xs font-semibold text-ink-800">
+                Select Eligible Packages (leave unchecked to allow any Tier package)
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {packages.map((pkg) => {
+                  const checked = form.packageIdentifiers.includes(pkg.identifier);
+                  return (
+                    <label
+                      key={pkg.identifier}
+                      className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                        checked
+                          ? 'border-primary-500 bg-primary-50 text-primary-800'
+                          : 'border-ink-200 bg-white text-ink-700'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => togglePackageInForm(pkg.identifier)}
+                        className="h-3.5 w-3.5 rounded text-primary-600"
+                      />
+                      <span>
+                        {pkg.name} ({formatMoney(pkg.price)})
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {form.applicableTo === 'course' && (
+            <div className="rounded-xl border border-ink-200 bg-ink-50/50 p-3.5 space-y-2">
+              <p className="text-xs font-semibold text-ink-800">
+                Select Eligible Courses (leave unchecked to allow any individual course)
+              </p>
+              <div className="grid max-h-40 gap-2 overflow-y-auto sm:grid-cols-2">
+                {courses.map((course) => {
+                  const checked = form.courseIds.includes(course._id);
+                  return (
+                    <label
+                      key={course._id}
+                      className={`flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                        checked
+                          ? 'border-primary-500 bg-primary-50 text-primary-800'
+                          : 'border-ink-200 bg-white text-ink-700'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleCourseInForm(course._id)}
+                        className="h-3.5 w-3.5 rounded text-primary-600"
+                      />
+                      <span className="truncate">{course.title}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label className="field-label">Restricted Eligible Learner Emails (Optional)</label>
+            <textarea
+              rows={2}
+              value={form.eligibleEmailsText}
+              onChange={(e) => setForm({ ...form, eligibleEmailsText: e.target.value })}
+              placeholder="Leave blank for everyone, or enter comma-separated emails e.g. alice@example.com, bob@example.com"
+              className="admin-field w-full text-xs"
+            />
+          </div>
+
+          <label className="inline-flex cursor-pointer items-center gap-2 text-sm font-medium text-ink-800">
+            <input
+              type="checkbox"
+              checked={form.active}
+              onChange={(e) => setForm({ ...form, active: e.target.checked })}
+              className="h-4 w-4 rounded border-ink-300 text-primary-600"
+            />
+            Coupon Active
+          </label>
+
+          <div className="flex justify-end gap-2 border-t border-ink-100 pt-4">
+            <Button type="button" variant="secondary" disabled={saving} onClick={() => setEditorOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" loading={saving} disabled={saving}>
+              <CheckCircle2 className="h-4 w-4" />
+              {editingCoupon ? 'Save changes' : 'Create coupon'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* COUPON DETAILS & REDEMPTION HISTORY MODAL */}
+      <Modal
+        open={detailModal.open}
+        onClose={() => setDetailModal({ open: false, loading: false, coupon: null })}
+        title={detailModal.coupon ? `Coupon ${detailModal.coupon.code}` : 'Coupon Details'}
+        description={detailModal.coupon?.description || 'Configuration and redemption history.'}
+        panelClassName="max-w-3xl p-6"
+      >
+        {detailModal.loading ? (
+          <LoadingRow label="Loading coupon details…" />
+        ) : detailModal.coupon ? (
+          <div className="space-y-5">
+            <div className="grid gap-3 rounded-xl border border-ink-100 bg-ink-50/60 p-4 text-xs sm:grid-cols-3">
+              <div>
+                <span className="text-ink-500 block">Status</span>
+                <span className="font-semibold text-ink-900 capitalize">
+                  {detailModal.coupon.computedStatus || 'active'}
+                </span>
+              </div>
+              <div>
+                <span className="text-ink-500 block">Discount</span>
+                <span className="font-semibold text-ink-900">
+                  {detailModal.coupon.discountType === 'percent'
+                    ? `${detailModal.coupon.discountValue}%${detailModal.coupon.maxDiscountAmount ? ` (max ${formatMoney(detailModal.coupon.maxDiscountAmount)})` : ''}`
+                    : formatMoney(detailModal.coupon.discountValue)}
+                </span>
+              </div>
+              <div>
+                <span className="text-ink-500 block">Usage Count</span>
+                <span className="font-semibold text-ink-900">
+                  {detailModal.coupon.usedCount || 0} {detailModal.coupon.maxUses ? `/ ${detailModal.coupon.maxUses}` : '(unlimited)'}
+                </span>
+              </div>
+              <div>
+                <span className="text-ink-500 block">Start Time</span>
+                <span className="text-ink-800">
+                  {detailModal.coupon.startsAt ? formatDate(detailModal.coupon.startsAt, true) : 'Immediate'}
+                </span>
+              </div>
+              <div>
+                <span className="text-ink-500 block">End Time</span>
+                <span className="text-ink-800">
+                  {detailModal.coupon.expiresAt ? formatDate(detailModal.coupon.expiresAt, true) : 'No expiry'}
+                </span>
+              </div>
+              <div>
+                <span className="text-ink-500 block">Per-User Limit</span>
+                <span className="text-ink-800">{detailModal.coupon.perUserLimit || 'Unlimited'}</span>
+              </div>
+            </div>
+
+            <div>
+              <h4 className="mb-2 text-xs font-bold uppercase tracking-wider text-ink-600">
+                Redemption History ({detailModal.coupon.redemptions?.length || 0})
+              </h4>
+              {!detailModal.coupon.redemptions?.length ? (
+                <p className="rounded-xl border border-dashed border-ink-200 p-6 text-center text-xs text-ink-500">
+                  No verified redemptions recorded for this coupon yet.
+                </p>
+              ) : (
+                <div className="max-h-64 overflow-y-auto rounded-xl border border-ink-200">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-ink-50 text-ink-600">
+                      <tr>
+                        <th className="px-3 py-2">Date</th>
+                        <th className="px-3 py-2">Transaction</th>
+                        <th className="px-3 py-2">Learner</th>
+                        <th className="px-3 py-2 text-right">Discount</th>
+                        <th className="px-3 py-2 text-right">Final Paid</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-ink-100">
+                      {detailModal.coupon.redemptions.map((r, i) => (
+                        <tr key={r.transactionId || i}>
+                          <td className="px-3 py-2 whitespace-nowrap text-ink-600">
+                            {formatDate(r.redeemedAt, true)}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-primary-700">{r.transactionId || '—'}</td>
+                          <td className="px-3 py-2">
+                            <span className="font-medium text-ink-900">
+                              {r.studentName || r.studentId?.name || 'Learner'}
+                            </span>
+                            <span className="block text-[11px] text-ink-500">
+                              {r.studentEmail || r.studentId?.email || ''}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-right text-emerald-700 font-semibold">
+                            −{formatMoney(r.discountAmount)}
+                          </td>
+                          <td className="px-3 py-2 text-right font-semibold text-ink-900">
+                            {formatMoney(r.finalAmount)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </Modal>
+    </div>
+  );
+}

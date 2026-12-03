@@ -324,7 +324,7 @@ export default function AdminPayments() {
                             <span className="text-ink-400">Deleted account</span>
                           )}
                         </td>
-                        <td className="max-w-[11rem] truncate text-[13px]" title={payment.courseId?.title}>{payment.courseId?.title || 'Deleted course'}</td>
+                        <td className="max-w-[11rem] truncate text-[13px]" title={payment.courseId?.title || payment.packageName}>{payment.courseId?.title || payment.packageName || 'Deleted course'}</td>
                         <td className="text-right font-semibold tabular-nums text-ink-900">{payment.amount > 0 ? formatMoney(payment.amount) : 'Free'}</td>
                         <td>
                           <div className="flex flex-col items-start gap-1">
@@ -381,6 +381,19 @@ export default function AdminPayments() {
                                 <dd className="truncate text-ink-800">{payment.studentId?.email || '—'}</dd>
                                 <dt className="text-ink-500">Confirmed</dt>
                                 <dd className="text-ink-800">{formatDate(payment.confirmedAt, true)}</dd>
+                                {(payment.couponCode || payment.discountAmount > 0) && (
+                                  <>
+                                    <dt className="text-ink-500">Pricing &amp; Coupon</dt>
+                                    <dd className="text-ink-800">
+                                      Orig {formatMoney(payment.originalAmount || payment.amount)} − Disc {formatMoney(payment.discountAmount || 0)}
+                                      {payment.couponCode ? (
+                                        <span className="ml-1.5 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-700">
+                                          {payment.couponCode}
+                                        </span>
+                                      ) : null}
+                                    </dd>
+                                  </>
+                                )}
                                 {payment.gatewayOrderId && (
                                   <>
                                     <dt className="text-ink-500">Order ID</dt>

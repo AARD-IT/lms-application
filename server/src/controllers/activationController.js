@@ -12,7 +12,15 @@ const { grantCourseAccess } = require('../services/enrolmentService');
 const packageService = require('../services/packageService');
 const activity = require('../services/activityService');
 const settingsService = require('../services/settingsService');
-const { ACTIVATION_STATUS, PAYMENT_STATUS } = require('../constants');
+const { verifyStudentClassEligibility } = require('../services/learnerSheetsSyncService');
+const {
+  ACTIVATION_STATUS,
+  PAYMENT_STATUS,
+  FIXED_PIN_CATEGORIES,
+  FIXED_PIN_LIST,
+  resolveCategoryByPin,
+  resolveCategoryByInput,
+} = require('../constants');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback-dev-secret-key-change-in-prod';
 const JWT_EXPIRES_IN = '7d';
@@ -445,18 +453,31 @@ async function authorizeCourses(req, res, next) {
 }
 
 /**
- * POST /api/admin/activation/generate-package-pin
- * Generates an individual 4-digit activation PIN for a specific student and course package.
+ * GET /api/admin/activation/categories
+ * Staff-only endpoint returning centralized 3-category PIN configuration.
+ * Never exposed to student-facing routes.
  */
-async function generatePackagePin(req, res, next) {
+async function getFixedCategories(_req, res) {
+  return res.json(FIXED_PIN_LIST);
+}
+
+/**
+ * POST /api/admin/activation/authorize-category
+ * Admin reviews payment, marks it verified, selects Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3),
+ * and authorizes the dynamically mapped courses for the learner.
+ * Fixed PINs (Class A / Tier 2: 8625, Class B / Tier 1: 7314, Full LMS / Tier 3: 4957) are never generated, regenerated, or modified.
+ */
+async function authorizeCategory(req, res, next) {
   try {
     const {
       studentId,
+      category,
       packageId,
       packageIdentifier,
       paymentAmount,
       paymentReference,
       paymentNotes,
+      verified = true,
     } = req.body || {};
 
     if (!studentId || !mongoose.isValidObjectId(studentId)) {
@@ -469,38 +490,47 @@ async function generatePackagePin(req, res, next) {
     }
 
     if (student.role === 'admin') {
-      return res.status(400).json({ error: 'Cannot generate activation PIN for an admin account', code: 'INVALID_ACCOUNT_ROLE' });
+      return res.status(400).json({ error: 'Cannot authorize a course category for an admin account', code: 'INVALID_ACCOUNT_ROLE' });
     }
 
     if (student.status === 'suspended') {
       return res.status(403).json({ error: 'Student account is suspended. Reactivate account first.', code: 'STUDENT_SUSPENDED' });
     }
 
-    // Resolve course package
+    // Resolve fixed category (A, B, or C)
+    let catConfig = resolveCategoryByInput(category || packageIdentifier);
     let pkg = null;
-    if (packageId) {
+
+    if (!catConfig && packageId) {
       pkg = await packageService.getPackageByIdOrIdentifier(packageId);
-    } else if (packageIdentifier) {
-      pkg = await packageService.getPackageByIdOrIdentifier(packageIdentifier);
+      if (pkg) {
+        catConfig = resolveCategoryByInput(pkg.identifier);
+      }
+    }
+
+    if (!catConfig) {
+      return res.status(400).json({
+        error: 'Valid category (Category A, Category B, or Category C) is required',
+        code: 'INVALID_CATEGORY',
+      });
     }
 
     if (!pkg) {
-      return res.status(404).json({ error: 'Selected course package not found', code: 'PACKAGE_NOT_FOUND' });
+      pkg = await packageService.getPackageByIdOrIdentifier(catConfig.packageIdentifier);
     }
 
-    // Resolve courses included in this package dynamically
-    const packageCourses = await packageService.resolveCoursesForPackage(pkg);
-    if (!packageCourses || packageCourses.length === 0) {
-      return res.status(400).json({ error: 'No courses are configured for this package', code: 'NO_COURSES_IN_PACKAGE' });
+    if (!pkg) {
+      return res.status(404).json({ error: 'Configured package for selected category not found', code: 'PACKAGE_NOT_FOUND' });
     }
 
-    const courseIds = packageCourses.map((c) => c._id);
-    const courseTitles = packageCourses.map((c) => c.title);
+    // Dynamically resolve courses from DB for the selected category
+    const categoryCourses = await packageService.resolveCoursesForCategory(catConfig.category);
+    if (!categoryCourses || categoryCourses.length === 0) {
+      return res.status(400).json({ error: 'No published courses resolved for this category', code: 'NO_COURSES_IN_CATEGORY' });
+    }
 
-    // Generate secure 4-digit PIN (0000-9999) and random cryptographic salt
-    const pin = generateRandomPin();
-    const pinSalt = crypto.randomBytes(16).toString('hex');
-    const pinHash = hashPin(pin, pinSalt);
+    const courseIds = categoryCourses.map((c) => c._id);
+    const courseTitles = categoryCourses.map((c) => c.title);
 
     let activation = await DeviceActivation.findOne({ studentId: student._id });
     if (!activation) {
@@ -510,39 +540,51 @@ async function generatePackagePin(req, res, next) {
       });
     }
 
+    const isVerified = Boolean(verified);
+
     activation.packageId = pkg._id;
-    activation.packageIdentifier = pkg.identifier;
+    activation.packageIdentifier = catConfig.packageIdentifier;
     activation.packageName = pkg.name;
+    activation.pinCategory = catConfig.category;
     activation.authorizedCourses = courseIds;
 
-    activation.paymentStatus = 'verified';
-    activation.paymentVerifiedAt = new Date();
-    activation.paymentVerifiedBy = req.user._id;
-    if (paymentAmount !== undefined) activation.paymentAmount = Number(paymentAmount) || pkg.price || 0;
+    activation.paymentStatus = isVerified ? 'verified' : 'pending';
+    activation.paymentVerifiedAt = isVerified ? new Date() : null;
+    activation.paymentVerifiedBy = isVerified ? req.user._id : null;
+    if (paymentAmount !== undefined && paymentAmount !== '') {
+      const amt = Number(paymentAmount);
+      if (Number.isNaN(amt) || amt < 0) {
+        return res.status(400).json({ error: 'Payment amount must be a valid non-negative number', code: 'INVALID_AMOUNT' });
+      }
+      activation.paymentAmount = amt;
+    } else if (!activation.paymentAmount) {
+      activation.paymentAmount = pkg.price || 0;
+    }
     if (paymentReference !== undefined) activation.paymentReference = String(paymentReference).trim();
     if (paymentNotes !== undefined) activation.paymentNotes = String(paymentNotes).trim();
 
-    activation.pinHash = pinHash;
-    activation.pinSalt = pinSalt;
-    activation.pinCreatedAt = new Date();
-    activation.pinGeneratedBy = req.user._id;
-    activation.pinConsumedAt = null;
-    activation.status = 'pin_generated';
-    activation.isActivated = false;
+    // Clear any legacy per-learner generated PIN hashes
+    activation.pinHash = null;
+    activation.pinSalt = null;
     activation.failedPinAttempts = 0;
     activation.lockedUntil = null;
 
+    if (!activation.isActivated) {
+      activation.status = isVerified ? 'course_authorized' : 'payment_pending';
+    }
+
     activation.auditLog.push({
-      action: 'package_pin_generated',
+      action: 'category_authorized',
       performedBy: req.user._id,
       performedAt: new Date(),
       details: {
+        pinCategory: catConfig.category,
         packageId: pkg._id,
-        packageIdentifier: pkg.identifier,
+        packageIdentifier: catConfig.packageIdentifier,
         packageName: pkg.name,
-        tier: pkg.tier,
         coursesCount: courseIds.length,
         courseTitles,
+        paymentStatus: activation.paymentStatus,
         paymentReference: activation.paymentReference,
         paymentAmount: activation.paymentAmount,
       },
@@ -550,141 +592,120 @@ async function generatePackagePin(req, res, next) {
 
     await activation.save();
 
-    // Deliver PIN via persistent LMS Notification to the student
-    await Notification.create({
-      userId: student._id,
-      type: 'activation_pin',
-      title: `${pkg.name} – Activation PIN Ready`,
-      message: `Your payment has been verified! Assigned Package: "${pkg.name}". Your 4-digit activation PIN is: ${pin}. Included courses: ${courseTitles.join(', ')}. Go to /activate to unlock your package.`,
-      link: '/activate',
+    // Remove any stale package-sourced grants outside the newly selected category,
+    // while preserving individual Razorpay / manual / complimentary course grants.
+    await CourseAccess.deleteMany({
+      studentId: student._id,
+      source: 'package',
+      courseId: { $nin: courseIds },
     });
+
+    // If the learner's device is already activated and payment is verified, immediately reconcile
+    // package CourseAccess grants and fullAccess flag to match the newly authorized category.
+    if (activation.isActivated && isVerified) {
+      for (const cId of courseIds) {
+        await CourseAccess.findOneAndUpdate(
+          { studentId: student._id, courseId: cId },
+          {
+            $set: {
+              active: true,
+              suspended: false,
+              suspensionReason: '',
+              source: 'package',
+              packageId: pkg._id,
+            },
+            $setOnInsert: {
+              studentId: student._id,
+              courseId: cId,
+            },
+          },
+          { upsert: true, new: true }
+        );
+      }
+
+      if (catConfig.category === 'C' || catConfig.isFullAccess) {
+        student.fullAccess = true;
+        await student.save();
+      } else if (!student.fullAccessGrantedBy) {
+        // Downgraded from Category C to Category A/B where Full Access was only via package
+        student.fullAccess = false;
+        await student.save();
+      }
+    }
+
+    if (isVerified) {
+      try {
+        await Notification.create({
+          userId: student._id,
+          type: 'access_granted',
+          title: `${catConfig.name} Authorized`,
+          message: activation.isActivated
+            ? `Your payment has been verified and your access for "${pkg.name}" (Category ${catConfig.category}) is active. Included courses: ${courseTitles.join(', ')}.`
+            : `Your payment has been verified and your account is authorized for "${pkg.name}" (Category ${catConfig.category}). Visit /activate to unlock your courses with your category activation PIN.`,
+          link: activation.isActivated ? '/my-courses' : '/activate',
+        });
+      } catch {}
+    }
 
     await activity.log(
       { user: req.user, ip: req.ip },
       {
         category: 'security',
-        action: 'activation.package_pin_generated',
-        summary: `${req.user.name} generated 4-digit activation PIN for ${student.name} (${pkg.name})`,
+        action: 'activation.category_authorized',
+        summary: `${req.user.name} verified payment & authorized Category ${catConfig.category} (${pkg.name}) for ${student.name}`,
         entityType: 'user',
         entityId: student._id,
       }
     );
 
     const populated = await DeviceActivation.findById(activation._id)
-      .populate('authorizedCourses', 'title thumbnail accent price category')
+      .populate('authorizedCourses', 'title thumbnail accent price category slug')
       .populate('packageId', 'name identifier slug tier description price features')
-      .populate('paymentVerifiedBy', 'name email')
-      .populate('pinGeneratedBy', 'name email');
+      .populate('paymentVerifiedBy', 'name email');
 
     res.json({
-      message: `4-digit activation PIN generated and sent to ${student.name}'s notifications`,
-      pin,
+      message: `Payment ${isVerified ? 'verified' : 'recorded'} and Category ${catConfig.category} (${pkg.name}) authorized for ${student.name}.`,
+      category: catConfig.category,
       activation: populated,
     });
   } catch (err) {
     next(err);
   }
+}
+
+/**
+ * POST /api/admin/activation/generate-package-pin
+ * Deprecated: Random per-learner PIN generation is permanently disabled.
+ * Fixed PINs (Class A Tier 2: 8625, Class B Tier 1: 7314, Full LMS Tier 3: 4957) are used instead.
+ */
+async function generatePackagePin(_req, res) {
+  return res.status(410).json({
+    error:
+      'Dynamic PIN generation is disabled. Use Class A (8625), Class B (7314), or Full LMS (4957) authorization via /api/admin/activation/authorize-category.',
+    code: 'DYNAMIC_PIN_DEPRECATED',
+  });
 }
 
 /**
  * POST /api/admin/activation/regenerate-package-pin
- * Explicit reset/regeneration process with audit history: invalidates previously issued PIN
+ * Deprecated: Fixed category PINs cannot be regenerated.
  */
-async function regeneratePackagePin(req, res, next) {
-  try {
-    const { studentId, reason = '' } = req.body || {};
-    if (!studentId || !mongoose.isValidObjectId(studentId)) {
-      return res.status(400).json({ error: 'Valid student ID is required', code: 'INVALID_STUDENT_ID' });
-    }
-
-    const student = await User.findById(studentId);
-    if (!student) {
-      return res.status(404).json({ error: 'Student not found', code: 'STUDENT_NOT_FOUND' });
-    }
-
-    const activation = await DeviceActivation.findOne({ studentId });
-    if (!activation) {
-      return res.status(404).json({ error: 'Activation record not found' });
-    }
-
-    if (!activation.packageId && !activation.packageName) {
-      return res.status(400).json({ error: 'No package assigned to this learner yet. Please assign a package first.' });
-    }
-
-    // Invalidate previous PIN and generate fresh PIN
-    const pin = generateRandomPin();
-    const pinSalt = crypto.randomBytes(16).toString('hex');
-    const pinHash = hashPin(pin, pinSalt);
-
-    activation.pinHash = pinHash;
-    activation.pinSalt = pinSalt;
-    activation.pinCreatedAt = new Date();
-    activation.pinGeneratedBy = req.user._id;
-    activation.pinConsumedAt = null;
-    activation.isActivated = false;
-    activation.status = 'pin_generated';
-    activation.failedPinAttempts = 0;
-    activation.lockedUntil = null;
-
-    activation.auditLog.push({
-      action: 'package_pin_regenerated',
-      performedBy: req.user._id,
-      performedAt: new Date(),
-      details: {
-        reason: String(reason || 'Admin regenerated PIN').trim(),
-        packageName: activation.packageName,
-      },
-    });
-
-    await activation.save();
-
-    // Deliver new PIN to student via persistent LMS Notification
-    await Notification.create({
-      userId: student._id,
-      type: 'activation_pin',
-      title: 'New Activation PIN Issued',
-      message: `Your activation PIN has been regenerated. Your new 4-digit PIN is: ${pin}. Enter this PIN at /activate to unlock your package "${activation.packageName}". Previous PIN has been invalidated.`,
-      link: '/activate',
-    });
-
-    await activity.log(
-      { user: req.user, ip: req.ip },
-      {
-        category: 'security',
-        action: 'activation.pin_regenerated',
-        summary: `${req.user.name} regenerated activation PIN for ${student.name}. Reason: ${reason || 'N/A'}`,
-        entityType: 'user',
-        entityId: student._id,
-      }
-    );
-
-    const populated = await DeviceActivation.findById(activation._id)
-      .populate('authorizedCourses', 'title thumbnail accent price category')
-      .populate('packageId', 'name identifier slug tier description price features')
-      .populate('paymentVerifiedBy', 'name email')
-      .populate('pinGeneratedBy', 'name email');
-
-    res.json({
-      message: `New activation PIN generated and sent to ${student.name}'s notifications`,
-      pin,
-      activation: populated,
-    });
-  } catch (err) {
-    next(err);
-  }
+async function regeneratePackagePin(_req, res) {
+  return res.status(410).json({
+    error: 'Fixed PINs (Class A: 8625, Class B: 7314, Full LMS: 4957) cannot be regenerated or modified.',
+    code: 'DYNAMIC_PIN_DEPRECATED',
+  });
 }
 
 /**
  * POST /api/admin/activation/generate-pin
- * Seamless alias for package PIN generation or manual request
+ * Deprecated: Dynamic PIN generation is disabled.
  */
-async function generatePin(req, res, next) {
-  if (req.body?.packageId || req.body?.packageIdentifier) {
-    return generatePackagePin(req, res, next);
-  }
-  return res.status(400).json({
-    error: 'Please specify a course package (packageId or packageIdentifier) to generate an activation PIN.',
-    code: 'PACKAGE_REQUIRED',
+async function generatePin(_req, res) {
+  return res.status(410).json({
+    error:
+      'Dynamic PIN generation is disabled. Use Class A (8625), Class B (7314), or Full LMS (4957) authorization via /api/admin/activation/authorize-category.',
+    code: 'DYNAMIC_PIN_DEPRECATED',
   });
 }
 
@@ -901,7 +922,7 @@ async function reauthorizeActivation(req, res, next) {
       .populate('authorizedCourses', 'title thumbnail accent price category');
 
     res.json({
-      message: 'Activation re-authorized successfully. You can now generate a PIN.',
+      message: 'Activation re-authorized successfully. You can now authorize a category for this learner.',
       activation: populated,
     });
   } catch (err) {
@@ -915,13 +936,26 @@ async function reauthorizeActivation(req, res, next) {
 
 /**
  * POST /api/auth/activate
- * Student enters email and 4-digit PIN for first device activation
+ * Student enters 4-digit category PIN for immediate activation and course unlocking.
+ * Backend strictly validates:
+ *   1. Authenticated / identified eligible learner (active account, onboarding profile completed).
+ *   2. Valid category PIN resolved centrally on the backend (Category A, B, or C).
+ *   3. Respects any Admin-assigned category boundary or requested package scope.
+ *   4. No waiting for additional manual Admin approval after valid category PIN validation.
+ *   5. Atomically binds device, grants only applicable category courses, and returns fresh session.
  */
 async function activateDevice(req, res, next) {
   try {
-    const { email: rawEmail, pin: rawPin, deviceId: rawDeviceId, deviceInfo = {} } = req.body || {};
+    const {
+      email: rawEmail,
+      pin: rawPin,
+      packageIdentifier: rawPackageIdentifier,
+      category: rawCategory,
+      deviceId: rawDeviceId,
+      deviceInfo = {},
+    } = req.body || {};
 
-    const email = String(rawEmail || '').trim().toLowerCase();
+    const email = String(rawEmail || req.user?.email || '').trim().toLowerCase();
     const pin = String(rawPin || '').trim();
 
     if (!email || !pin) {
@@ -932,19 +966,53 @@ async function activateDevice(req, res, next) {
       return res.status(400).json({ error: 'Activation PIN must be exactly 4 digits' });
     }
 
-    // 1. Verify student exists
-    const student = await User.findOne({ email });
+    // Prevent one authenticated learner from activating another learner's account
+    if (req.user && req.user.email && req.user.email.toLowerCase() !== email && req.user.role !== 'admin') {
+      return res.status(403).json({
+        error: 'You can only activate packages on your own signed-in learner account.',
+        code: 'ACCOUNT_MISMATCH',
+      });
+    }
+
+    // 1. Verify student exists and is eligible
+    const student = req.user && req.user.email.toLowerCase() === email ? req.user : await User.findOne({ email });
     if (!student) {
       return res.status(404).json({ error: 'No student account found with this email address' });
     }
 
-    // 2. Verify activation record exists
-    const activation = await DeviceActivation.findOne({ studentId: student._id });
-    if (!activation) {
-      return res.status(404).json({
-        error: 'No course authorization found for this account. Please contact the administrator.',
-        code: 'NO_AUTHORIZATION',
+    if (student.role === 'admin') {
+      return res.status(400).json({ error: 'Admin accounts do not require student PIN activation.' });
+    }
+
+    if (student.status === 'suspended' || student.status === 'deleted') {
+      return res.status(403).json({ error: 'This learner account is not active. Please contact support.' });
+    }
+
+    // Onboarding eligibility check
+    if (!student.profileCompleted) {
+      return res.status(403).json({
+        error: 'Please complete your onboarding profile before activating a course package.',
+        code: 'ONBOARDING_INCOMPLETE',
       });
+    }
+
+    // 2. Find or create activation record for this learner cleanly (no duplicates)
+    let activation = await DeviceActivation.findOne({ studentId: student._id });
+    if (!activation) {
+      activation = await DeviceActivation.findOneAndUpdate(
+        { studentId: student._id },
+        {
+          $setOnInsert: {
+            studentId: student._id,
+            email: student.email,
+            paymentStatus: 'pending',
+            status: 'not_activated',
+            isActivated: false,
+            authorizedCourses: [],
+          },
+        },
+        { upsert: true, new: true }
+      );
     }
 
     // 3. Centralized Platform Settings Check & Brute Force Lockout
@@ -973,7 +1041,6 @@ async function activateDevice(req, res, next) {
     }
 
     // 5. CRITICAL REQUIREMENT: Check if already activated on another device (System B attempt)
-    // System A must remain completely active. Second device attempt is rejected with 409 without disrupting System A.
     if (activation.isActivated || activation.status === 'activated') {
       return res.status(409).json({
         error: 'Your activation PIN has already been used on another device. This access has already been activated. Please contact the administrator if you need to reset your activation.',
@@ -981,13 +1048,45 @@ async function activateDevice(req, res, next) {
       });
     }
 
-    // 6. Validate Activation PIN (individual 4-digit package PIN per learner, with default PIN fallback)
+    // 6. Determine if learner already has an Admin-assigned category restriction or requested package scope
+    let preAssignedCategory = null;
+    if (activation.pinCategory) {
+      preAssignedCategory = resolveCategoryByInput(activation.pinCategory);
+    } else if (activation.packageIdentifier) {
+      preAssignedCategory = resolveCategoryByInput(activation.packageIdentifier);
+    } else if (activation.packageId) {
+      const assignedPkg = await packageService.getPackageByIdOrIdentifier(String(activation.packageId));
+      if (assignedPkg) {
+        preAssignedCategory = resolveCategoryByInput(assignedPkg.identifier);
+      }
+    }
+
+    const requestedPackageScope =
+      rawCategory || rawPackageIdentifier ? resolveCategoryByInput(rawCategory || rawPackageIdentifier) : null;
+
+    // 7. Validate PIN AND Class / Full-LMS Eligibility securely on the backend.
+    // Never grant access based on PIN alone.
+    const submittedCategory = resolveCategoryByPin(pin);
     let isPinValid = false;
-    if (activation.pinHash && activation.pinSalt) {
+    let assignedCategory = null;
+    let pinMismatchReason = '';
+    let eligibilityCheckResult = null;
+
+    if (submittedCategory) {
+      if (preAssignedCategory && preAssignedCategory.category !== submittedCategory.category) {
+        isPinValid = false;
+        pinMismatchReason = `The entered PIN does not match your authorized course category (${preAssignedCategory.name}).`;
+      } else if (requestedPackageScope && requestedPackageScope.category !== submittedCategory.category) {
+        isPinValid = false;
+        pinMismatchReason = `The entered PIN does not match the selected package (${requestedPackageScope.name}).`;
+      } else {
+        isPinValid = true;
+        assignedCategory = submittedCategory;
+      }
+    } else if (activation.pinHash && activation.pinSalt) {
+      // Legacy compatibility for pre-existing per-learner hashed PIN records
       isPinValid = verifyPinHash(pin, activation.pinSalt, activation.pinHash);
-    } else {
-      const pinVerification = await settingsService.verifyDefaultPin(pin);
-      isPinValid = Boolean(pinVerification.valid);
+      assignedCategory = preAssignedCategory;
     }
 
     if (!isPinValid) {
@@ -1004,77 +1103,135 @@ async function activateDevice(req, res, next) {
       return res.status(401).json({
         error:
           remainingTries > 0
-            ? `Invalid activation PIN. ${remainingTries} attempt${remainingTries === 1 ? '' : 's'} remaining.`
+            ? `${pinMismatchReason || 'Invalid activation PIN.'} ${remainingTries} attempt${remainingTries === 1 ? '' : 's'} remaining.`
             : `Invalid activation PIN. Account locked for ${lockoutMinutes} minutes due to multiple failed attempts.`,
         code: 'INVALID_PIN',
       });
     }
 
-    // 7. Verify Payment status (strictly enforced)
-    if (activation.paymentStatus !== 'verified') {
-      return res.status(403).json({
-        error: 'Payment verification is still pending. Please contact the administrator.',
-        code: 'PAYMENT_PENDING',
-      });
+    // 7b. Enforce Class Roster / Full LMS Eligibility (PIN alone is never sufficient)
+    if (assignedCategory && (assignedCategory.category === 'A' || assignedCategory.category === 'B')) {
+      try {
+        eligibilityCheckResult = await verifyStudentClassEligibility({
+          email: student.email,
+          categoryConfig: assignedCategory,
+          sheetsClient: req.app?.get?.('sheetsClient') || undefined,
+        });
+      } catch (rosterErr) {
+        return res.status(rosterErr.status || 503).json({
+          error: 'Unable to verify class eligibility from Google Sheets right now. Please contact administrator.',
+          detail: rosterErr.message,
+          code: rosterErr.code || 'CLASS_ROSTER_UNAVAILABLE',
+        });
+      }
+
+      if (!eligibilityCheckResult?.eligible) {
+        return res.status(403).json({
+          error: `Your account email (${student.email}) is not eligible for ${assignedCategory.className} (Tier ${assignedCategory.tier}) activation with this PIN.`,
+          code: 'CLASS_NOT_ELIGIBLE',
+        });
+      }
+    } else if (assignedCategory && (assignedCategory.category === 'C' || assignedCategory.isFullAccess)) {
+      const hasVerifiedFullLmsAuth =
+        activation.paymentStatus === 'verified' &&
+        (activation.pinCategory === 'C' || activation.packageIdentifier === 'full-lms');
+      const hasCompletedFullLmsEnrollment = Boolean(
+        await Enrollment.exists({
+          studentId: student._id,
+          packageIdentifier: 'full-lms',
+          status: 'completed',
+        })
+      );
+      if (!hasVerifiedFullLmsAuth && !hasCompletedFullLmsEnrollment && !student.fullAccess) {
+        return res.status(403).json({
+          error: 'Your account is not eligible for Full LMS PIN activation. Please enroll in the Full LMS Package or request Admin authorization.',
+          code: 'FULL_LMS_NOT_ELIGIBLE',
+        });
+      }
     }
 
-    // 8. Verify Authorized courses exist (shared PIN must NEVER authorize without student-specific courses)
-    if (!activation.authorizedCourses || activation.authorizedCourses.length === 0) {
+    // 8. Dynamically resolve authorized courses from database according to the validated category
+    let resolvedCourseIds = [];
+    let resolvedPkg = null;
+
+    if (assignedCategory) {
+      const categoryCourses = await packageService.resolveCoursesForCategory(assignedCategory.category);
+      resolvedCourseIds = categoryCourses.map((c) => c._id);
+      resolvedPkg = await packageService.getPackageByIdOrIdentifier(assignedCategory.packageIdentifier);
+    } else {
+      resolvedCourseIds = activation.authorizedCourses || [];
+    }
+
+    if (!resolvedCourseIds || resolvedCourseIds.length === 0) {
       return res.status(400).json({
-        error: 'No courses are currently authorized for this account. Please contact administrator.',
+        error: 'No courses are currently available for this package. Please contact administrator.',
         code: 'NO_COURSES',
       });
     }
 
-    // 10. ATOMIC PIN CONSUMPTION & FIRST DEVICE ACTIVATION (SYSTEM A)
+    // 9. ATOMIC FIRST DEVICE ACTIVATION & AUTHORIZATION
     const sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
     const finalDeviceId = rawDeviceId && String(rawDeviceId).trim()
       ? String(rawDeviceId).trim()
       : (crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex'));
 
+    const updateSet = {
+      isActivated: true,
+      status: 'activated',
+      paymentStatus: 'verified',
+      paymentVerifiedAt: activation.paymentVerifiedAt || new Date(),
+      activatedAt: new Date(),
+      activationDeviceId: finalDeviceId,
+      activationSessionId: sessionId,
+      pinConsumedAt: new Date(),
+      pinHash: null,
+      pinSalt: null,
+      failedPinAttempts: 0,
+      lockedUntil: null,
+      authorizedCourses: resolvedCourseIds,
+      deviceInfo: {
+        userAgent: req.headers['user-agent'] || '',
+        ip: req.ip || req.connection?.remoteAddress || '',
+        platform: deviceInfo?.platform || '',
+        browser: deviceInfo?.browser || '',
+        os: deviceInfo?.os || '',
+        activatedAt: new Date(),
+        lastSeenAt: new Date(),
+      },
+    };
+    if (assignedCategory) {
+      updateSet.pinCategory = assignedCategory.category;
+      updateSet.packageIdentifier = assignedCategory.packageIdentifier;
+      if (resolvedPkg) {
+        updateSet.packageId = resolvedPkg._id;
+        updateSet.packageName = resolvedPkg.name;
+      }
+    }
+
     const updatedActivation = await DeviceActivation.findOneAndUpdate(
       {
         _id: activation._id,
         isActivated: false,
-        status: { $in: ['payment_verified', 'course_authorized', 'pin_generated', 'not_activated'] },
       },
       {
-        $set: {
-          isActivated: true,
-          status: 'activated',
-          activatedAt: new Date(),
-          activationDeviceId: finalDeviceId,
-          activationSessionId: sessionId,
-          pinConsumedAt: new Date(),
-          pinHash: null, // Wipe PIN hash atomically so it can NEVER be reused
-          pinSalt: null,
-          failedPinAttempts: 0,
-          lockedUntil: null,
-          deviceInfo: {
-            userAgent: req.headers['user-agent'] || '',
-            ip: req.ip || req.connection?.remoteAddress || '',
-            platform: deviceInfo?.platform || '',
-            browser: deviceInfo?.browser || '',
-            os: deviceInfo?.os || '',
-            activatedAt: new Date(),
-            lastSeenAt: new Date(),
-          },
-        },
+        $set: updateSet,
         $push: {
           auditLog: {
             action: 'first_device_activated',
             performedBy: student._id,
             performedAt: new Date(),
             details: {
+              pinCategory: assignedCategory?.category || null,
               deviceId: finalDeviceId,
               ip: req.ip,
               userAgent: req.headers['user-agent'],
+              coursesUnlocked: resolvedCourseIds.length,
             },
           },
         },
       },
       { new: true }
-    ).populate('authorizedCourses', 'title thumbnail accent price category');
+    ).populate('authorizedCourses', 'title thumbnail accent price category slug');
 
     if (!updatedActivation) {
       // Race condition: another request just activated it
@@ -1084,10 +1241,17 @@ async function activateDevice(req, res, next) {
       });
     }
 
-    // 11. Unlock only specifically authorized courses preserving access source
-    for (const courseId of activation.authorizedCourses) {
+    // 11. Unlock ONLY the courses resolved for this validated category (preserving independent Razorpay/manual grants)
+    await CourseAccess.deleteMany({
+      studentId: student._id,
+      source: 'package',
+      courseId: { $nin: resolvedCourseIds },
+    });
+
+    for (const courseId of resolvedCourseIds) {
       const existingGrant = await CourseAccess.findOne({ studentId: student._id, courseId });
-      const accessSource = existingGrant?.source || (activation.packageId ? 'package' : 'manual');
+      const accessSource =
+        existingGrant?.source && existingGrant.source !== 'package' ? existingGrant.source : 'package';
       await CourseAccess.findOneAndUpdate(
         { studentId: student._id, courseId },
         {
@@ -1096,7 +1260,7 @@ async function activateDevice(req, res, next) {
             suspended: false,
             suspensionReason: '',
             source: accessSource,
-            packageId: activation.packageId || null,
+            packageId: resolvedPkg?._id || activation.packageId || null,
           },
           $setOnInsert: {
             studentId: student._id,
@@ -1105,29 +1269,13 @@ async function activateDevice(req, res, next) {
         },
         { upsert: true, new: true }
       );
-
-      await Enrollment.findOneAndUpdate(
-        { studentId: student._id, courseId },
-        {
-          $set: {
-            status: 'completed',
-            gateway: 'manual',
-            reference: activation.paymentReference || 'Package Activation',
-            confirmedAt: new Date(),
-          },
-          $setOnInsert: {
-            studentId: student._id,
-            courseId,
-          },
-        },
-        { upsert: true }
-      );
     }
 
-    // For Tier 3 (Full LMS Package), also enable user.fullAccess for unrestricted platform access
-    if (activation.packageIdentifier === 'full-lms') {
+    // Category C (Full LMS Package) grants Full LMS Access
+    if (assignedCategory?.category === 'C' || activation.packageIdentifier === 'full-lms') {
       student.fullAccess = true;
-      await student.save();
+    } else if (!student.fullAccessGrantedBy) {
+      student.fullAccess = false;
     }
 
     // Send LMS confirmation notification to student
@@ -1136,7 +1284,7 @@ async function activateDevice(req, res, next) {
         userId: student._id,
         type: 'access_granted',
         title: 'Package Activated Successfully!',
-        message: `Congratulations! Your courses for "${activation.packageName || 'course package'}" have been unlocked. Start learning now!`,
+        message: `Congratulations! Your courses for "${updatedActivation.packageName || 'course package'}" have been unlocked. Start learning now!`,
         link: '/my-courses',
       });
     } catch {}
@@ -1153,7 +1301,7 @@ async function activateDevice(req, res, next) {
       {
         category: 'security',
         action: 'activation.device_activated',
-        summary: `Learner ${student.name} successfully activated LMS on first device (${finalDeviceId.slice(0, 8)}...)`,
+        summary: `Learner ${student.name} activated Category ${assignedCategory?.category || 'package'} on device (${finalDeviceId.slice(0, 8)}...)`,
         entityType: 'user',
         entityId: student._id,
       }
@@ -1164,12 +1312,20 @@ async function activateDevice(req, res, next) {
       token,
       student,
       deviceId: finalDeviceId,
+      pinCategory: assignedCategory?.category || null,
+      className: assignedCategory?.className || null,
+      tier: assignedCategory?.tier || null,
+      packageIdentifier: assignedCategory?.packageIdentifier || updatedActivation.packageIdentifier || null,
       authorizedCourses: updatedActivation.authorizedCourses,
       activation: {
         status: updatedActivation.status,
         isActivated: updatedActivation.isActivated,
         activatedAt: updatedActivation.activatedAt,
         deviceId: finalDeviceId,
+        pinCategory: assignedCategory?.category || null,
+        className: assignedCategory?.className || null,
+        tier: assignedCategory?.tier || null,
+        packageIdentifier: assignedCategory?.packageIdentifier || updatedActivation.packageIdentifier || null,
       },
     });
   } catch (err) {
@@ -1211,10 +1367,11 @@ async function getActivationStatus(req, res, next) {
       currentStatus = 'activated';
     } else if (activation?.status === 'revoked') {
       currentStatus = 'activation_revoked';
-    } else if (activation?.status === 'pin_generated' || Boolean(activation?.pinHash)) {
-      currentStatus = 'pin_generated';
-    } else if (activation?.paymentStatus === 'verified' && activation?.packageId) {
-      currentStatus = 'package_assigned';
+    } else if (
+      activation?.paymentStatus === 'verified' &&
+      (activation?.pinCategory || activation?.packageId || activation?.status === 'course_authorized')
+    ) {
+      currentStatus = 'course_authorized';
     } else if (activation?.paymentStatus === 'verified') {
       currentStatus = 'payment_verified';
     } else {
@@ -1230,6 +1387,7 @@ async function getActivationStatus(req, res, next) {
       profileCompleted: Boolean(student.profileCompleted),
       activatedAt: activation?.activatedAt || null,
       isCurrentDevice,
+      pinCategory: activation?.pinCategory || null,
       packageName: activation?.packageName || activation?.packageId?.name || null,
       packageIdentifier: activation?.packageIdentifier || activation?.packageId?.identifier || null,
       package: activation?.packageId || null,
@@ -1242,9 +1400,11 @@ async function getActivationStatus(req, res, next) {
 }
 
 module.exports = {
+  getFixedCategories,
   getStudentActivation,
   listActivations,
   verifyPayment,
+  authorizeCategory,
   authorizeCourses,
   generatePin,
   generatePackagePin,

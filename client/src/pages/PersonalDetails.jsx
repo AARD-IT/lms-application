@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
@@ -22,7 +22,6 @@ import {
   Mail,
   MapPin,
   Phone,
-  Receipt,
   ShieldCheck,
   Sparkles,
   User,
@@ -98,7 +97,6 @@ export default function PersonalDetails() {
     headline: student?.headline || '',
     bio: student?.bio || '',
     learningObjectives: student?.learningObjectives || student?.bio || '',
-    workingProfession: student?.workingProfession || '',
     currentDesignation: student?.currentDesignation || '',
     employmentStatus: student?.employmentStatus || 'Fresher',
     hasCareerGap: Boolean(student?.hasCareerGap),
@@ -106,12 +104,11 @@ export default function PersonalDetails() {
     careerGapReason: student?.careerGapReason || '',
     currentCompany: student?.currentCompany || '',
     joiningDate: student?.joiningDate ? new Date(student.joiningDate).toISOString().split('T')[0] : '',
+    programJoiningDate: student?.programJoiningDate ? new Date(student.programJoiningDate).toISOString().split('T')[0] : '',
     currentCtc: student?.currentCtc || '',
     previousCompany: student?.previousCompany || '',
     previousDesignation: student?.previousDesignation || '',
     resumeUrl: student?.resumeUrl || '',
-    paymentReceiptUrl: student?.paymentReceiptUrl || '',
-    paymentReceiptNotes: student?.paymentReceiptNotes || '',
   });
 
   const [errors, setErrors] = useState({});
@@ -133,7 +130,6 @@ export default function PersonalDetails() {
         headline: student.headline || prev.headline,
         bio: student.bio || prev.bio,
         learningObjectives: student.learningObjectives || student.bio || prev.learningObjectives,
-        workingProfession: student.workingProfession || prev.workingProfession,
         currentDesignation: student.currentDesignation || prev.currentDesignation,
         employmentStatus: student.employmentStatus || prev.employmentStatus || 'Fresher',
         hasCareerGap: student.hasCareerGap !== undefined ? Boolean(student.hasCareerGap) : prev.hasCareerGap,
@@ -141,12 +137,11 @@ export default function PersonalDetails() {
         careerGapReason: student.careerGapReason || prev.careerGapReason,
         currentCompany: student.currentCompany || prev.currentCompany,
         joiningDate: student.joiningDate ? new Date(student.joiningDate).toISOString().split('T')[0] : prev.joiningDate,
+        programJoiningDate: student.programJoiningDate ? new Date(student.programJoiningDate).toISOString().split('T')[0] : prev.programJoiningDate,
         currentCtc: student.currentCtc || prev.currentCtc,
         previousCompany: student.previousCompany || prev.previousCompany,
         previousDesignation: student.previousDesignation || prev.previousDesignation,
         resumeUrl: student.resumeUrl || prev.resumeUrl,
-        paymentReceiptUrl: student.paymentReceiptUrl || prev.paymentReceiptUrl,
-        paymentReceiptNotes: student.paymentReceiptNotes || prev.paymentReceiptNotes,
       }));
       if (student.profileCompleted) {
         setSubmitted(true);
@@ -197,6 +192,11 @@ export default function PersonalDetails() {
 
     if (!form.city.trim()) errs.city = 'City / Location is required';
     if (!form.country.trim()) errs.country = 'Country is required';
+    if (!form.programJoiningDate || !String(form.programJoiningDate).trim()) {
+      errs.programJoiningDate = 'Program Joining Date is required';
+    } else if (isNaN(new Date(form.programJoiningDate).getTime())) {
+      errs.programJoiningDate = 'Please select a valid Program Joining Date';
+    }
     if (!form.education.trim()) errs.education = 'Educational background is required';
 
     if (form.hasCareerGap && !form.careerGapDuration.trim()) {
@@ -213,12 +213,6 @@ export default function PersonalDetails() {
       }
     }
 
-    if (form.paymentReceiptUrl && form.paymentReceiptUrl.trim()) {
-      if (!isGoogleDriveUrl(form.paymentReceiptUrl.trim())) {
-        errs.paymentReceiptUrl = 'Please provide a valid Google Drive link (e.g. https://drive.google.com/file/d/...)';
-      }
-    }
-
     setErrors(errs);
     return Object.keys(errs).length === 0;
   };
@@ -227,8 +221,7 @@ export default function PersonalDetails() {
     e.preventDefault();
     setSubmitError('');
     if (!validate()) {
-      const firstError = Object.values(errors)[0];
-      if (firstError) setSubmitError('Please correct the highlighted errors before submitting.');
+      setSubmitError('Please correct the highlighted errors before submitting.');
       return;
     }
 
@@ -238,14 +231,17 @@ export default function PersonalDetails() {
         ...form,
         age: Number(form.age),
       });
-      setSubmitted(true);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      navigate('/courses', { replace: true });
     } catch (err) {
       setSubmitError(toErrorMessage(err, 'Failed to save onboarding details. Please try again.'));
     } finally {
       setSubmitting(false);
     }
   };
+
+  if (student && student.role !== 'admin' && student.profileCompleted) {
+    return <Navigate to="/courses" replace />;
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 py-10 px-4 sm:px-6 lg:px-8">
@@ -361,7 +357,7 @@ export default function PersonalDetails() {
                     ? 'Your device is authenticated and your course package is unlocked. You can start learning immediately.'
                     : activationData?.status === 'pin_generated'
                     ? 'Your payment has been verified and your 4-digit activation PIN was delivered to your LMS Notifications.'
-                    : 'Your onboarding information has been recorded in the database. Our Admin team will review your payment receipt, assign your package, and generate your activation PIN.'}
+                    : 'Your onboarding information has been recorded. You can now explore packages, enroll directly, or activate your account with your 4-digit category PIN.'}
                 </p>
               </div>
             </div>
@@ -413,6 +409,12 @@ export default function PersonalDetails() {
                   <span className="font-semibold text-slate-900">{form.education || student?.education}</span>
                 </div>
                 <div>
+                  <span className="text-slate-500 block">Program Joining Date:</span>
+                  <span className="font-semibold text-slate-900">
+                    {form.programJoiningDate || (student?.programJoiningDate ? new Date(student.programJoiningDate).toISOString().split('T')[0] : null) || 'Not provided'}
+                  </span>
+                </div>
+                <div>
                   <span className="text-slate-500 block">Employment Status:</span>
                   <span className="font-semibold text-slate-900">
                     {form.employmentStatus || student?.employmentStatus || 'Fresher'}
@@ -457,18 +459,6 @@ export default function PersonalDetails() {
                   >
                     <FileText className="h-3.5 w-3.5 text-primary-600" />
                     <span>View Submitted Resume</span>
-                    <ExternalLink className="h-3 w-3 text-slate-400" />
-                  </a>
-                )}
-                {form.paymentReceiptUrl && isGoogleDriveUrl(form.paymentReceiptUrl) && (
-                  <a
-                    href={form.paymentReceiptUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-emerald-700 hover:bg-slate-50 shadow-2xs"
-                  >
-                    <Receipt className="h-3.5 w-3.5 text-emerald-600" />
-                    <span>View Payment Receipt</span>
                     <ExternalLink className="h-3 w-3 text-slate-400" />
                   </a>
                 )}
@@ -672,7 +662,7 @@ export default function PersonalDetails() {
                   </div>
 
                   {/* Country */}
-                  <div className="md:col-span-2">
+                  <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
                       Country <span className="text-red-500">*</span>
                     </label>
@@ -693,6 +683,31 @@ export default function PersonalDetails() {
                       </select>
                     </div>
                     {errors.country && <p className="text-xs text-red-600 mt-1">{errors.country}</p>}
+                  </div>
+
+                  {/* Program Joining Date */}
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                      Program Joining Date <span className="text-red-500">*</span>
+                    </label>
+                    <div className="relative">
+                      <Calendar className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                      <input
+                        type="date"
+                        value={form.programJoiningDate}
+                        onChange={setField('programJoiningDate')}
+                        className={`w-full pl-10 pr-3.5 py-2.5 rounded-xl border text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary-500/20 transition-colors ${
+                          errors.programJoiningDate ? 'border-red-300 bg-red-50/30' : 'border-slate-200 bg-white'
+                        }`}
+                      />
+                    </div>
+                    {errors.programJoiningDate ? (
+                      <p className="text-xs text-red-600 mt-1">{errors.programJoiningDate}</p>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Date you officially joined or are scheduled to join this program.
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -751,20 +766,6 @@ export default function PersonalDetails() {
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {/* Working Profession */}
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                      Working Profession <span className="text-slate-400 font-normal">(Optional)</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={form.workingProfession}
-                      onChange={setField('workingProfession')}
-                      placeholder="e.g. Software Engineer / Accountant / Student"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
-                    />
-                  </div>
-
                   {/* Current Designation */}
                   <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
@@ -774,13 +775,13 @@ export default function PersonalDetails() {
                       type="text"
                       value={form.currentDesignation}
                       onChange={setField('currentDesignation')}
-                      placeholder="e.g. Associate Analyst / Trainee"
+                      placeholder="e.g. Associate Analyst / Trainee / Student"
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
                     />
                   </div>
 
                   {/* Employment Status */}
-                  <div className="md:col-span-2">
+                  <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
                       Current Employment Status <span className="text-red-500">*</span>
                     </label>
@@ -1001,7 +1002,7 @@ export default function PersonalDetails() {
                     <span>Section 5: Verification Documents (Google Drive)</span>
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Upload your files to Google Drive, enable "Viewer access for anyone with the link", and paste the shareable URLs below.
+                    Upload your resume to Google Drive, enable "Viewer access for anyone with the link", and paste the shareable URL below.
                   </p>
                 </div>
 
@@ -1041,58 +1042,6 @@ export default function PersonalDetails() {
                       />
                     </div>
                     {errors.resumeUrl && <p className="text-xs text-red-600 mt-1">{errors.resumeUrl}</p>}
-                  </div>
-
-                  {/* Payment Receipt Link */}
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-2">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                      <label className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                        Payment Receipt / Invoice Google Drive Link <span className="text-slate-400 font-normal">(Optional)</span>
-                      </label>
-                      {form.paymentReceiptUrl && isGoogleDriveUrl(form.paymentReceiptUrl) && (
-                        <a
-                          href={form.paymentReceiptUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 hover:text-emerald-700"
-                        >
-                          <Receipt className="h-3.5 w-3.5" />
-                          <span>View Receipt Link</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-slate-500">
-                      Upload your payment receipt or invoice to Google Drive, enable Viewer access for anyone with the link where appropriate, and paste the shareable link below.
-                    </p>
-                    <div className="relative">
-                      <Receipt className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                      <input
-                        type="url"
-                        value={form.paymentReceiptUrl}
-                        onChange={setField('paymentReceiptUrl')}
-                        placeholder="https://drive.google.com/file/d/..."
-                        className={`w-full pl-10 pr-3.5 py-2.5 rounded-xl border text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-primary-500/20 ${
-                          errors.paymentReceiptUrl ? 'border-red-300 bg-red-50/30' : 'border-slate-200 bg-white'
-                        }`}
-                      />
-                    </div>
-                    {errors.paymentReceiptUrl && (
-                      <p className="text-xs text-red-600 mt-1">{errors.paymentReceiptUrl}</p>
-                    )}
-
-                    <div className="pt-2">
-                      <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
-                        Payment Reference / Receipt Notes <span className="text-slate-400 font-normal">(Optional)</span>
-                      </label>
-                      <input
-                        type="text"
-                        value={form.paymentReceiptNotes}
-                        onChange={setField('paymentReceiptNotes')}
-                        placeholder="e.g. Paid ₹4,999 via UPI to Admin Axis Bank on 28th Nov"
-                        className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
-                      />
-                    </div>
                   </div>
                 </div>
               </div>

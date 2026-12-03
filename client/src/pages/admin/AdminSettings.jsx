@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import {
   API_ORIGIN,
+  getAdminCategories,
   getAdminSettings,
   resolveMediaUrl,
   sendTestEmail,
@@ -91,7 +92,7 @@ export default function AdminSettings() {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [sheetTesting, setSheetTesting] = useState(false);
-  const [defaultPinInput, setDefaultPinInput] = useState('');
+  const [adminCategories, setAdminCategories] = useState([]);
   // Which image field is uploading, and how far along: { key, percent }.
   const [uploading, setUploading] = useState(null);
   const fileRef = useRef(null);
@@ -116,6 +117,9 @@ export default function AdminSettings() {
         setSheetScript(data.sheetScript || '');
       })
       .catch((err) => flash.error(toErrorMessage(err)));
+    getAdminCategories()
+      .then((cats) => setAdminCategories(Array.isArray(cats) ? cats : []))
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps -- load once
   }, []);
 
@@ -560,33 +564,40 @@ export default function AdminSettings() {
             <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-5 space-y-4">
               <div className="flex items-start justify-between gap-4">
                 <div>
-                  <h4 className="text-sm font-semibold text-ink-900">Reusable Default 4-Digit Activation PIN</h4>
+                  <h4 className="text-sm font-semibold text-ink-900">Class A / Class B / Full LMS Access PINs (Immutable)</h4>
                   <p className="text-xs text-ink-500 mt-0.5">
-                    Students use their registered email and this 4-digit PIN to activate their authorized courses.
-                    The PIN is hashed at rest and never exposed.
+                    PINs are permanently mapped to class eligibility: Class A students receive Tier 2, Class B students receive Tier 1, and eligible Full LMS learners receive Full LMS access.
                   </p>
                 </div>
-                <Pill tone={Boolean(activation.hasDefaultPin || activation.hasDefaultPinHash) ? 'green' : 'amber'}>
-                  {Boolean(activation.hasDefaultPin || activation.hasDefaultPinHash) ? 'PIN Configured' : 'PIN Not Set'}
-                </Pill>
+                <Pill tone="green">Fixed Config</Pill>
               </div>
 
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <Input
-                    label="Configure / Update Default PIN (4 Digits)"
-                    type="password"
-                    maxLength={4}
-                    value={defaultPinInput}
-                    onChange={(e) => setDefaultPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                    placeholder={
-                      Boolean(activation.hasDefaultPin || activation.hasDefaultPinHash)
-                        ? '•••• (Configured — enter 4 digits to change)'
-                        : 'Enter 4-digit default PIN (e.g. 1234)'
-                    }
-                    hint="Leave blank to keep currently configured default PIN. Enter 4 digits to change."
-                  />
-                </div>
+              <div className="grid gap-3 sm:grid-cols-3">
+                {adminCategories.map((cat) => (
+                  <div key={cat.category} className="rounded-xl border border-ink-200 bg-white p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-bold text-ink-900 block">
+                          {cat.className || `Category ${cat.category}`}
+                        </span>
+                        <span className="text-[10.5px] font-semibold text-ink-500">Tier {cat.tier}</span>
+                      </div>
+                      <span
+                        className={`rounded-md px-2 py-0.5 font-mono text-sm font-bold ${
+                          cat.category === 'C'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-primary-50 text-primary-700'
+                        }`}
+                      >
+                        {cat.pin}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-ink-600">{cat.accessSummary}</p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2 pt-2">
                 <div>
                   <Input
                     label="Max Failed PIN Attempts"
@@ -598,9 +609,6 @@ export default function AdminSettings() {
                     hint="Attempts before temporary lockout throttle is enforced."
                   />
                 </div>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2">
                 <div>
                   <Input
                     label="Lockout Duration (Minutes)"
@@ -610,17 +618,6 @@ export default function AdminSettings() {
                     value={activation.lockoutDurationMinutes || 15}
                     onChange={(e) => set('activation', 'lockoutDurationMinutes')(Number(e.target.value))}
                     hint="Time student must wait after exceeding max failed PIN attempts."
-                  />
-                </div>
-                <div>
-                  <Input
-                    label="Default PIN Validity (Hours)"
-                    type="number"
-                    min={1}
-                    max={168}
-                    value={activation.defaultExpiryHours || 24}
-                    onChange={(e) => set('activation', 'defaultExpiryHours')(Number(e.target.value))}
-                    hint="Reference expiration window for platform authorization."
                   />
                 </div>
               </div>
@@ -635,15 +632,9 @@ export default function AdminSettings() {
                   delete patch.hasDefaultPin;
                   delete patch.hasDefaultPinHash;
                   delete patch.hasDefaultPinSalt;
+                  delete patch.defaultPin;
 
-                  if (defaultPinInput) {
-                    if (!/^\d{4}$/.test(defaultPinInput)) {
-                      flash.error('Default PIN must be exactly 4 digits (0000 - 9999).');
-                      return;
-                    }
-                    patch.defaultPin = defaultPinInput;
-                  }
-                  save(['activation'], { activation: patch }).then(() => setDefaultPinInput(''));
+                  save(['activation'], { activation: patch });
                 }}
                 loading={saving}
               >

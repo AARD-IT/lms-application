@@ -37,6 +37,7 @@ const AdminOverview = lazy(() => import('./pages/admin/AdminOverview.jsx'));
 const AdminLearners = lazy(() => import('./pages/admin/AdminLearners.jsx'));
 const AdminLearnerDetail = lazy(() => import('./pages/admin/AdminLearnerDetail.jsx'));
 const AdminPayments = lazy(() => import('./pages/admin/AdminPayments.jsx'));
+const AdminCoupons = lazy(() => import('./pages/admin/AdminCoupons.jsx'));
 const AdminCourses = lazy(() => import('./pages/admin/AdminCourses.jsx'));
 const AdminResources = lazy(() => import('./pages/admin/AdminResources.jsx'));
 const AdminTasks = lazy(() => import('./pages/admin/AdminTasks.jsx'));
@@ -160,6 +161,8 @@ export default function App() {
               {/* Checkout lives under /courses so it reads as a step in the
                   catalogue flow, but it needs a signed-in student. */}
               <Route path="/courses/:courseId/enrol" element={<Checkout />} />
+              <Route path="/enrol/full-lms" element={<Checkout />} />
+              <Route path="/enrol/package/:packageIdentifier" element={<Checkout />} />
               <Route path="/wishlist" element={<Wishlist />} />
               <Route path="/profile" element={<Profile />} />
               <Route path="/settings" element={<SettingsPage />} />
@@ -181,6 +184,7 @@ export default function App() {
               <Route path="learners" element={<AdminLearners />} />
               <Route path="learners/:id" element={<AdminLearnerDetail />} />
               <Route path="payments" element={<AdminPayments />} />
+              <Route path="coupons" element={<AdminCoupons />} />
               <Route path="courses" element={<SuperAdminOnly><AdminCourses /></SuperAdminOnly>} />
               <Route path="resources" element={<SuperAdminOnly><AdminResources /></SuperAdminOnly>} />
               <Route path="tasks" element={<AdminTasks />} />

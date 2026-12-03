@@ -2,23 +2,26 @@ const Package = require('../models/Package');
 const Course = require('../models/Course');
 const CourseAccess = require('../models/CourseAccess');
 const DeviceActivation = require('../models/DeviceActivation');
+const { FIXED_PIN_CATEGORIES, resolveCategoryByInput } = require('../constants');
 
 /**
- * Predefined package definitions matching LMS requirements:
- * Tier 1: Core Skills Package (Python for Data Analytics, SQL, Power BI)
- * Tier 2: Advanced Skills Package (Python for Data Analytics, SQL, Power BI, Statistics for Data Analytics, Professional Skills & Technology Workshop)
- * Tier 3: Full LMS Package (All Tier 2 courses + Data Science + Generative AI / all eligible published courses)
+ * Predefined package definitions matching Class A / Class B / Full LMS requirements:
+ * - Class B / Tier 1 (PIN 7314): Core Skills Package (Python for Data Analytics, SQL, Power BI)
+ * - Class A / Tier 2 (PIN 8625): Advanced Skills Package (Python, SQL, Power BI, Statistics, Workshop)
+ * - Full LMS / Tier 3 (PIN 4957): Full LMS Package (All Tier 2 + Data Science + Generative AI / full LMS)
  */
 const DEFAULT_PACKAGE_DEFINITIONS = [
   {
+    category: 'B',
     name: 'Core Skills Package – Tier 1',
     slug: 'core-skills-package',
     identifier: 'core-skills',
     tier: 1,
-    description: 'Comprehensive foundational skills in SQL, Python for Data Analytics, and Power BI Data Visualization.',
+    description:
+      'Foundational skills in Python for Data Analytics, SQL Database Management, and Power BI Data Visualization.',
     matchKeywords: ['sql', 'python', 'power bi', 'power-bi'],
     isFullAccess: false,
-    price: 4999,
+    price: 15000,
     features: [
       'Python for Data Analytics',
       'SQL – Database Management & Querying',
@@ -28,12 +31,13 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
     ],
   },
   {
+    category: 'A',
     name: 'Advanced Skills Package – Tier 2',
     slug: 'advanced-skills-package',
     identifier: 'advanced-skills',
     tier: 2,
     description:
-      'Advanced skills package covering Python for Data Analytics, SQL Database Management, Power BI Data Visualization, Statistics for Data Analytics, and Professional Skills & Technology Workshop.',
+      'Python for Data Analytics, SQL Database Management, Power BI Data Visualization, Statistics for Data Analytics, and Professional Skills & Technology Workshop.',
     matchKeywords: [
       'sql',
       'python',
@@ -45,7 +49,7 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
       'workshop',
     ],
     isFullAccess: false,
-    price: 7999,
+    price: 25000,
     features: [
       'Python for Data Analytics',
       'SQL – Database Management & Querying',
@@ -57,15 +61,16 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
     ],
   },
   {
+    category: 'C',
     name: 'Full LMS Package – Tier 3',
     slug: 'full-lms-package',
     identifier: 'full-lms',
     tier: 3,
     description:
-      'Complete LMS access including all Tier 2 courses (Python, SQL, Power BI, Statistics, Workshop) plus Data Science and Generative AI masterclasses with full platform access.',
+      'Complete LMS access including Python, SQL, Power BI, Statistics, Workshop, Data Science, and Generative AI with full platform access.',
     matchKeywords: [],
     isFullAccess: true,
-    price: 11999,
+    price: 60000,
     features: [
       'Python for Data Analytics',
       'SQL – Database Management & Querying',
@@ -291,12 +296,76 @@ async function resolveCoursesForPackage(packageDoc) {
 }
 
 /**
+ * Dynamically resolves courses from the database for a given Fixed Category (A, B, or C).
+ * Course IDs are never hardcoded; matching uses normalized titles/slugs against DB Course docs.
+ */
+async function resolveCoursesForCategory(categoryOrIdentifier) {
+  const catConfig = resolveCategoryByInput(categoryOrIdentifier);
+  if (!catConfig) return [];
+
+  if (catConfig.isFullAccess || catConfig.category === 'C') {
+    return Course.find({ published: { $ne: false } }).select('_id title slug category price thumbnail');
+  }
+
+  const def = DEFAULT_PACKAGE_DEFINITIONS.find((d) => d.identifier === catConfig.packageIdentifier);
+  if (!def) return [];
+
+  const allCourses = await Course.find({ published: { $ne: false } }).select(
+    '_id title slug category price thumbnail'
+  );
+
+  return allCourses.filter((course) => {
+    const titleLower = (course.title || '').toLowerCase();
+    const slugLower = (course.slug || '').toLowerCase();
+    const matchesKeyword = def.matchKeywords.some(
+      (kw) => titleLower.includes(kw) || slugLower.includes(kw)
+    );
+    if (!matchesKeyword) return false;
+
+    if (catConfig.tier === 1) {
+      const isExcludedFromTier1 =
+        titleLower.includes('statistics') ||
+        slugLower.includes('statistics') ||
+        titleLower.includes('workshop') ||
+        slugLower.includes('workshop') ||
+        titleLower.includes('data science') ||
+        slugLower.includes('data-science') ||
+        titleLower.includes('generative ai') ||
+        slugLower.includes('generative-ai') ||
+        titleLower.includes('prompt engineering');
+      if (isExcludedFromTier1) return false;
+    }
+
+    if (catConfig.tier === 2) {
+      const isExcludedFromTier2 =
+        titleLower.includes('data science') ||
+        slugLower.includes('data-science') ||
+        titleLower.includes('generative ai') ||
+        slugLower.includes('generative-ai') ||
+        titleLower.includes('prompt engineering');
+      if (isExcludedFromTier2) return false;
+    }
+
+    return true;
+  });
+}
+
+/**
  * Admin updates package course inclusions.
+ * Fixed 3-category packages (Category A/B/C) are protected from silent modification.
  */
 async function updatePackageCourses(packageId, courseIds, adminUser) {
   const pkg = await Package.findById(packageId);
   if (!pkg) {
     throw new Error('Package not found');
+  }
+
+  if (['core-skills', 'advanced-skills', 'full-lms'].includes(pkg.identifier)) {
+    const err = new Error(
+      'Course mappings for fixed Categories A, B, and C are centrally locked and cannot be modified.'
+    );
+    err.status = 403;
+    throw err;
   }
 
   // Validate all course IDs exist
@@ -320,6 +389,7 @@ module.exports = {
   getAllPackages,
   getPackageByIdOrIdentifier,
   resolveCoursesForPackage,
+  resolveCoursesForCategory,
   updatePackageCourses,
   DEFAULT_PACKAGE_DEFINITIONS,
 };

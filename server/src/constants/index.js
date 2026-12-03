@@ -48,6 +48,96 @@ const ENROLLMENT_GATEWAYS = Object.freeze({
   FREE: 'free',
 });
 
+const TIER_TO_PACKAGE_IDENTIFIER = Object.freeze({
+  1: 'core-skills',
+  2: 'advanced-skills',
+  3: 'full-lms',
+});
+
+const classATier = Number(process.env.LMS_CLASS_A_TIER || 2);
+const classBTier = Number(process.env.LMS_CLASS_B_TIER || 1);
+const classAPin = String(process.env.LMS_CLASS_A_PIN || '8625').trim();
+const classBPin = String(process.env.LMS_CLASS_B_PIN || '7314').trim();
+const fullAccessPin = String(process.env.LMS_FULL_ACCESS_PIN || '4957').trim();
+
+/**
+ * Centralized Class A / Class B / Full LMS PIN & Tier configuration:
+ * - Class A (first spreadsheet tab) -> Tier 2 (Advanced Skills Package) using PIN 8625
+ * - Class B (second spreadsheet tab) -> Tier 1 (Core Skills Package) using PIN 7314
+ * - Full LMS eligible students -> Tier 3 (Full LMS Package) using PIN 4957
+ */
+const FIXED_PIN_CATEGORIES = Object.freeze({
+  A: Object.freeze({
+    category: 'A',
+    className: 'Class A',
+    pin: classAPin,
+    packageIdentifier: TIER_TO_PACKAGE_IDENTIFIER[classATier] || 'advanced-skills',
+    tier: classATier,
+    sheetTabEnv: 'LMS_CLASS_A_TAB',
+    sheetTabName: String(process.env.LMS_CLASS_A_TAB || 'Class A').trim(),
+    sheetTabIndex: 0,
+    name: 'Class A – Advanced Skills Package (Tier 2)',
+    packageName: 'Advanced Skills Package – Tier 2',
+    accessSummary: 'Python for Data Analytics, SQL, Power BI, Statistics, Workshop',
+    isFullAccess: false,
+  }),
+  B: Object.freeze({
+    category: 'B',
+    className: 'Class B',
+    pin: classBPin,
+    packageIdentifier: TIER_TO_PACKAGE_IDENTIFIER[classBTier] || 'core-skills',
+    tier: classBTier,
+    sheetTabEnv: 'LMS_CLASS_B_TAB',
+    sheetTabName: String(process.env.LMS_CLASS_B_TAB || 'Class B').trim(),
+    sheetTabIndex: 1,
+    name: 'Class B – Core Skills Package (Tier 1)',
+    packageName: 'Core Skills Package – Tier 1',
+    accessSummary: 'Python for Data Analytics, SQL, Power BI',
+    isFullAccess: false,
+  }),
+  C: Object.freeze({
+    category: 'C',
+    className: 'Full LMS',
+    pin: fullAccessPin,
+    packageIdentifier: 'full-lms',
+    tier: 3,
+    sheetTabEnv: null,
+    sheetTabName: null,
+    sheetTabIndex: null,
+    name: 'Full LMS Package – Tier 3',
+    packageName: 'Full LMS Package – Tier 3',
+    accessSummary: 'Full LMS Access (Python, SQL, Power BI, Statistics, Workshop, Data Science, Generative AI)',
+    isFullAccess: true,
+  }),
+});
+
+const FIXED_PIN_LIST = Object.freeze(Object.values(FIXED_PIN_CATEGORIES));
+
+function resolveCategoryByPin(pin) {
+  const cleanPin = String(pin || '').trim();
+  return FIXED_PIN_LIST.find((c) => c.pin === cleanPin) || null;
+}
+
+function resolveCategoryByInput(value) {
+  const clean = String(value || '').trim().toUpperCase();
+  if (FIXED_PIN_CATEGORIES[clean]) return FIXED_PIN_CATEGORIES[clean];
+  const lower = clean.toLowerCase();
+  return (
+    FIXED_PIN_LIST.find(
+      (c) =>
+        c.packageIdentifier === lower ||
+        c.pin === lower ||
+        c.className.toLowerCase() === lower ||
+        `tier ${c.tier}` === lower ||
+        `tier_${c.tier}` === lower ||
+        `category_${c.category.toLowerCase()}` === lower ||
+        `category ${c.category.toLowerCase()}` === lower ||
+        `class_${c.category.toLowerCase()}` === lower ||
+        `class ${c.category.toLowerCase()}` === lower
+    ) || null
+  );
+}
+
 module.exports = {
   COURSE_ACCESS_STATUS,
   ACTIVATION_STATUS,
@@ -55,4 +145,8 @@ module.exports = {
   USER_ROLES,
   ADMIN_ROLES,
   ENROLLMENT_GATEWAYS,
+  FIXED_PIN_CATEGORIES,
+  FIXED_PIN_LIST,
+  resolveCategoryByPin,
+  resolveCategoryByInput,
 };

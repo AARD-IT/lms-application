@@ -4,8 +4,10 @@ const DeviceActivation = require('../models/DeviceActivation');
 const Enrollment = require('../models/Enrollment');
 const User = require('../models/User');
 const settingsService = require('./settingsService');
+const packageService = require('./packageService');
+const couponService = require('./couponService');
 const { notifyUser, notifyAdmins, activeLearnerIds } = require('./notificationService');
-const { ACTIVATION_STATUS, PAYMENT_STATUS } = require('../constants');
+const { ACTIVATION_STATUS, PAYMENT_STATUS, resolveCategoryByInput } = require('../constants');
 
 /**
  * The one place course access is granted, and the payment state machine
@@ -58,8 +60,8 @@ async function courseAccessFor(user, courseId) {
     return { allowed: true, via: 'full' };
   }
 
-  // 3. Direct CourseAccess grant check (manual admin grant, razorpay grant, complimentary)
-  if (grant && isGrantLive(grant)) {
+  // 3. Direct non-package CourseAccess grant check (manual admin grant, razorpay grant, complimentary)
+  if (grant && isGrantLive(grant) && grant.source !== 'package') {
     return { allowed: true, via: 'grant', grant };
   }
 
@@ -90,9 +92,9 @@ async function courseAccessFor(user, courseId) {
       activation.status === ACTIVATION_STATUS.ACTIVATED &&
       activation.paymentStatus === PAYMENT_STATUS.VERIFIED
     ) {
-      const isIncluded = (activation.authorizedCourses || []).some(
-        (cId) => String(cId) === String(courseId)
-      );
+      const isIncluded =
+        (activation.authorizedCourses || []).some((cId) => String(cId) === String(courseId)) ||
+        (grant && grant.source === 'package' && isGrantLive(grant));
       if (isIncluded) {
         return { allowed: true, via: 'activation', activation };
       }
@@ -138,13 +140,13 @@ async function grantedCourseIds(studentId) {
 
   const courseIdSet = new Set();
 
-  // 1. Live CourseAccess grants (manual admin authorization, razorpay, bulk, free)
+  // 1. Live non-package CourseAccess grants (manual admin authorization, razorpay, bulk, free)
   const grants = await CourseAccess.find({
     studentId,
     active: true,
     suspended: { $ne: true },
-  }).select('courseId active suspended expiresAt');
-  for (const g of grants.filter(isGrantLive)) {
+  }).select('courseId source active suspended expiresAt');
+  for (const g of grants.filter((item) => isGrantLive(item) && item.source !== 'package')) {
     courseIdSet.add(String(g.courseId));
   }
 
@@ -157,7 +159,7 @@ async function grantedCourseIds(studentId) {
     if (e.courseId) courseIdSet.add(String(e.courseId));
   }
 
-  // 3. Activated DeviceActivation / Package PIN
+  // 3. Activated DeviceActivation / Fixed-Category PIN
   const activation = await DeviceActivation.findOne({
     $or: [{ studentId }, { email: user.email }],
   });
@@ -169,6 +171,9 @@ async function grantedCourseIds(studentId) {
   ) {
     for (const cId of activation.authorizedCourses || []) {
       courseIdSet.add(String(cId));
+    }
+    for (const g of grants.filter((item) => isGrantLive(item) && item.source === 'package')) {
+      courseIdSet.add(String(g.courseId));
     }
   }
 
@@ -400,8 +405,93 @@ async function revokeCourseAccess(studentId, course) {
 async function loadParties(enrollment) {
   const courseId = enrollment.courseId?._id || enrollment.courseId;
   const studentId = enrollment.studentId?._id || enrollment.studentId;
-  const [course, student] = await Promise.all([Course.findById(courseId), User.findById(studentId)]);
+  const [course, student] = await Promise.all([
+    courseId ? Course.findById(courseId) : Promise.resolve(null),
+    User.findById(studentId),
+  ]);
   return { course, student };
+}
+
+/**
+ * Grants package/category access (e.g., Full LMS Category C) upon verified payment.
+ */
+async function grantPackageAccess(student, pkgOrIdentifier, { by, enrollment, source = 'razorpay' } = {}) {
+  const catConfig = resolveCategoryByInput(
+    typeof pkgOrIdentifier === 'string' ? pkgOrIdentifier : pkgOrIdentifier?.identifier
+  );
+  if (!catConfig) return false;
+
+  const pkg =
+    typeof pkgOrIdentifier === 'object' && pkgOrIdentifier?._id
+      ? pkgOrIdentifier
+      : await packageService.getPackageByIdOrIdentifier(catConfig.packageIdentifier);
+
+  const categoryCourses = await packageService.resolveCoursesForCategory(catConfig.category);
+  const courseIds = categoryCourses.map((c) => c._id);
+
+  let activation = await DeviceActivation.findOne({ studentId: student._id });
+  if (!activation) {
+    activation = new DeviceActivation({
+      studentId: student._id,
+      email: student.email,
+    });
+  }
+
+  activation.packageId = pkg?._id || enrollment?.packageId || null;
+  activation.packageIdentifier = catConfig.packageIdentifier;
+  activation.packageName = pkg?.name || catConfig.packageName;
+  activation.pinCategory = catConfig.category;
+  activation.authorizedCourses = courseIds;
+  activation.paymentStatus = 'verified';
+  activation.paymentVerifiedAt = new Date();
+  if (by) activation.paymentVerifiedBy = by;
+  if (enrollment?.amount != null) activation.paymentAmount = enrollment.amount;
+  if (enrollment?.reference || enrollment?.transactionId) {
+    activation.paymentReference = enrollment.reference || enrollment.transactionId;
+  }
+  activation.status = 'activated';
+  activation.isActivated = true;
+  activation.activatedAt = activation.activatedAt || new Date();
+
+  activation.auditLog.push({
+    action: 'package_payment_activated',
+    performedBy: by || student._id,
+    performedAt: new Date(),
+    details: {
+      pinCategory: catConfig.category,
+      packageIdentifier: catConfig.packageIdentifier,
+      source,
+      transactionId: enrollment?.transactionId,
+    },
+  });
+  await activation.save();
+
+  for (const cId of courseIds) {
+    const existingGrant = await CourseAccess.findOne({ studentId: student._id, courseId: cId });
+    const grantSource =
+      existingGrant?.source && existingGrant.source !== 'package' ? existingGrant.source : 'package';
+    await CourseAccess.findOneAndUpdate(
+      { studentId: student._id, courseId: cId },
+      {
+        $set: {
+          active: true,
+          suspended: false,
+          suspensionReason: '',
+          source: grantSource,
+          packageId: pkg?._id || null,
+        },
+        $setOnInsert: { studentId: student._id, courseId: cId },
+      },
+      { upsert: true, new: true }
+    );
+  }
+
+  if (catConfig.category === 'C' || catConfig.isFullAccess) {
+    student.fullAccess = true;
+    await student.save();
+  }
+
+  return true;
 }
 
 /**
@@ -427,6 +517,16 @@ async function markPaymentSuccessful(enrollment, { reference = '', by, note = ''
     enrollment.history.push({ status: 'completed', note: note || (by ? 'Marked paid by admin' : 'Payment verified'), by });
     await enrollment.save();
 
+    if (enrollment.couponCode && !enrollment.couponRedeemed) {
+      await couponService
+        .redeemCouponForEnrollment({
+          couponCode: enrollment.couponCode,
+          enrollment,
+          user: student,
+        })
+        .catch(() => {});
+    }
+
     // If this payment was confirmed now, ensure createdAt is synced if it was created significantly earlier
     if (enrollment.createdAt && (now - new Date(enrollment.createdAt) > 24 * 60 * 60 * 1000)) {
       await enrollment.constructor.collection.updateOne(
@@ -437,10 +537,50 @@ async function markPaymentSuccessful(enrollment, { reference = '', by, note = ''
     }
   }
 
-  if (!course || !student) return { enrollment, granted: false };
+  if (!student || (!course && !enrollment.packageIdentifier)) return { enrollment, granted: false };
 
   const { payments } = await settingsService.get();
   const shouldEnrol = Boolean(by) || payments.autoEnrolOnSuccess;
+
+  if (!course && enrollment.packageIdentifier) {
+    let granted = false;
+    if (shouldEnrol) {
+      granted = await grantPackageAccess(student, enrollment.packageIdentifier, {
+        by,
+        enrollment,
+        source: enrollment.gateway === 'razorpay' ? 'razorpay' : 'payment',
+      });
+      if (granted) {
+        const isFull = enrollment.packageIdentifier === 'full-lms';
+        await notifyUser(
+          student._id,
+          {
+            type: 'access_granted',
+            title: isFull ? 'Full LMS Access Unlocked' : `${enrollment.packageName || 'Package'} Unlocked`,
+            message: `Your payment of ${rupees(enrollment.amount)} is confirmed and "${enrollment.packageName || 'Full LMS Package'}" is now unlocked!`,
+            link: '/my-courses',
+          },
+          { setting: 'learner.paymentConfirmed' }
+        );
+      }
+    }
+
+    if (!wasSuccessful) {
+      await notifyAdmins(
+        {
+          type: 'payment',
+          title: 'Package payment received',
+          message: `${rupees(enrollment.amount)} from ${student.name} for "${enrollment.packageName || enrollment.packageIdentifier}"${
+            shouldEnrol ? ' — access unlocked.' : ' — confirm activation from Learners.'
+          }`,
+          link: '/admin/payments',
+        },
+        { setting: 'admin.paymentReceived', exclude: by }
+      );
+    }
+
+    return { enrollment, granted };
+  }
 
   let granted = false;
   if (shouldEnrol) {
@@ -485,26 +625,28 @@ async function markPaymentFailed(enrollment, { reason = '', by } = {}) {
   enrollment.history.push({ status: 'failed', note: enrollment.failureReason, by });
   await enrollment.save();
 
-  if (!course || !student) return enrollment;
+  if (!student || (!course && !enrollment.packageIdentifier)) return enrollment;
+  const itemTitle = course?.title || enrollment.packageName || 'Full LMS Package';
+  const retryLink = course ? `/courses/${course._id}/enrol` : '/enrol/full-lms';
 
   await notifyUser(student._id, {
     type: 'payment',
     title: 'Payment failed',
-    message: `Your payment for "${course.title}" did not go through${
+    message: `Your payment for "${itemTitle}" did not go through${
       enrollment.failureReason ? ` (${enrollment.failureReason})` : ''
-    }. You can try again from the course page.`,
-    courseId: course._id,
-    link: `/courses/${course._id}/enrol`,
+    }. You can try again from checkout.`,
+    ...(course ? { courseId: course._id } : {}),
+    link: retryLink,
   });
 
   await notifyAdmins(
     {
       type: 'payment',
       title: 'Payment failed',
-      message: `${student.name}'s payment of ${rupees(enrollment.amount)} for "${course.title}" failed${
+      message: `${student.name}'s payment of ${rupees(enrollment.amount)} for "${itemTitle}" failed${
         enrollment.failureReason ? `: ${enrollment.failureReason}` : '.'
       }`,
-      courseId: course._id,
+      ...(course ? { courseId: course._id } : {}),
       link: '/admin/payments',
     },
     { setting: 'admin.paymentFailed', exclude: by }

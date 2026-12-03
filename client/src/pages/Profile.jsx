@@ -112,7 +112,6 @@ export default function Profile() {
     headline: student?.headline || '',
     bio: student?.bio || '',
     learningObjectives: student?.learningObjectives || student?.bio || '',
-    workingProfession: student?.workingProfession || '',
     currentDesignation: student?.currentDesignation || '',
     employmentStatus: student?.employmentStatus || 'Fresher',
     hasCareerGap: Boolean(student?.hasCareerGap),
@@ -121,6 +120,9 @@ export default function Profile() {
     currentCompany: student?.currentCompany || '',
     joiningDate: student?.joiningDate
       ? new Date(student.joiningDate).toISOString().split('T')[0]
+      : '',
+    programJoiningDate: student?.programJoiningDate
+      ? new Date(student.programJoiningDate).toISOString().split('T')[0]
       : '',
     currentCtc: student?.currentCtc || '',
     previousCompany: student?.previousCompany || '',
@@ -150,7 +152,6 @@ export default function Profile() {
         headline: student.headline || '',
         bio: student.bio || '',
         learningObjectives: student.learningObjectives || student.bio || '',
-        workingProfession: student.workingProfession || '',
         currentDesignation: student.currentDesignation || '',
         employmentStatus: student.employmentStatus || 'Fresher',
         hasCareerGap: Boolean(student.hasCareerGap),
@@ -159,6 +160,9 @@ export default function Profile() {
         currentCompany: student.currentCompany || '',
         joiningDate: student.joiningDate
           ? new Date(student.joiningDate).toISOString().split('T')[0]
+          : '',
+        programJoiningDate: student.programJoiningDate
+          ? new Date(student.programJoiningDate).toISOString().split('T')[0]
           : '',
         currentCtc: student.currentCtc || '',
         previousCompany: student.previousCompany || '',
@@ -193,7 +197,6 @@ export default function Profile() {
         headline: student.headline || '',
         bio: student.bio || '',
         learningObjectives: student.learningObjectives || student.bio || '',
-        workingProfession: student.workingProfession || '',
         currentDesignation: student.currentDesignation || '',
         employmentStatus: student.employmentStatus || 'Fresher',
         hasCareerGap: Boolean(student.hasCareerGap),
@@ -202,6 +205,9 @@ export default function Profile() {
         currentCompany: student.currentCompany || '',
         joiningDate: student.joiningDate
           ? new Date(student.joiningDate).toISOString().split('T')[0]
+          : '',
+        programJoiningDate: student.programJoiningDate
+          ? new Date(student.programJoiningDate).toISOString().split('T')[0]
           : '',
         currentCtc: student.currentCtc || '',
         previousCompany: student.previousCompany || '',
@@ -489,6 +495,26 @@ export default function Profile() {
                 </div>
               )}
             </div>
+
+            <div>
+              <label htmlFor="program-joining-date" className="field-label">
+                Program Joining Date
+              </label>
+              {isEditing ? (
+                <input
+                  id="program-joining-date"
+                  type="date"
+                  className="field-input"
+                  value={form.programJoiningDate}
+                  onChange={setField('programJoiningDate')}
+                />
+              ) : (
+                <div className="flex h-10 items-center rounded-xl border border-ink-100 bg-ink-50/50 px-3 text-sm text-ink-800">
+                  <Calendar className="mr-2 h-4 w-4 text-ink-400" />
+                  {form.programJoiningDate || 'Not provided'}
+                </div>
+              )}
+            </div>
           </div>
         </section>
 
@@ -586,18 +612,7 @@ export default function Profile() {
           </div>
 
           <div className="mt-5 space-y-5">
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              <div>
-                <Input
-                  label="Working Profession"
-                  icon={Briefcase}
-                  value={form.workingProfession}
-                  onChange={setField('workingProfession')}
-                  disabled={!isEditing}
-                  placeholder="e.g. Software Engineer, Analyst, Student"
-                />
-              </div>
-
+            <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <label htmlFor="employment-status" className="field-label">
                   Employment Status

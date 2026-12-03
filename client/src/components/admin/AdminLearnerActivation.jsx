@@ -1,83 +1,72 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
-  Award,
-  BookOpen,
-  Calendar,
-  Check,
   CheckCircle2,
   Clock,
-  Copy,
-  CreditCard,
   GraduationCap,
-  History,
   Hourglass,
   Info,
   KeyRound,
   Laptop,
-  Mail,
   MapPin,
   Phone,
   RefreshCw,
-  Search,
-  Send,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
-  User,
   XCircle,
 } from 'lucide-react';
 import {
-  authorizeActivationCourses,
-  generatePackagePin,
+  authorizeActivationCategory,
+  getAdminCategories,
   getAdminPackages,
   getStudentActivation,
   reauthorizeActivation,
-  regeneratePackagePin,
   resetActivation,
   revokeActivation,
   toErrorMessage,
-  verifyActivationPayment,
 } from '../../api/client';
 import Button from '../common/Button.jsx';
 import Modal from '../common/Modal.jsx';
 import Input from '../common/Input.jsx';
-import { Alert, formatDate, formatMoney, Panel, Pill } from './ui.jsx';
-import { ACTIVATION_STATUS } from '../../constants';
+import { Alert, formatMoney, Panel, Pill } from './ui.jsx';
+import { ACTIVATION_STATUS, PACKAGE_CATEGORIES, PACKAGE_CATEGORY_LIST } from '../../constants';
 
 const STATUS_CONFIG = {
   [ACTIVATION_STATUS.PAYMENT_PENDING]: { label: 'Payment Pending', tone: 'amber', icon: Hourglass },
-  [ACTIVATION_STATUS.PAYMENT_VERIFIED]: { label: 'Payment Verified (Awaiting Package / PIN)', tone: 'amber', icon: CheckCircle2 },
-  [ACTIVATION_STATUS.COURSE_AUTHORIZED]: { label: 'Package Assigned & Ready for PIN', tone: 'blue', icon: KeyRound },
-  [ACTIVATION_STATUS.PIN_GENERATED]: { label: '4-Digit PIN Issued (Awaiting Student Activation)', tone: 'blue', icon: KeyRound },
+  [ACTIVATION_STATUS.PAYMENT_VERIFIED]: { label: 'Payment Verified (Awaiting Category)', tone: 'amber', icon: CheckCircle2 },
+  [ACTIVATION_STATUS.COURSE_AUTHORIZED]: { label: 'Category Authorized (Awaiting Fixed-PIN Activation)', tone: 'blue', icon: KeyRound },
+  [ACTIVATION_STATUS.PIN_GENERATED]: { label: 'Category Authorized (Awaiting Activation)', tone: 'blue', icon: KeyRound },
   [ACTIVATION_STATUS.NOT_ACTIVATED]: { label: 'Not Activated', tone: 'amber', icon: Clock },
   [ACTIVATION_STATUS.ACTIVATED]: { label: 'Activated (Courses Unlocked & Primary Device Bound)', tone: 'green', icon: Laptop },
   [ACTIVATION_STATUS.EXPIRED]: { label: 'Activation Expired', tone: 'amber', icon: AlertTriangle },
   [ACTIVATION_STATUS.REVOKED]: { label: 'Revoked', tone: 'red', icon: XCircle },
 };
 
-export default function AdminLearnerActivation({ learner, courses = [], onUpdated }) {
+function resolveAssignedCategory(data, categoriesList = PACKAGE_CATEGORY_LIST) {
+  if (!data) return null;
+  if (data.pinCategory) {
+    const match = categoriesList.find((c) => c.category === data.pinCategory);
+    if (match) return match;
+  }
+  const id = data.packageIdentifier || data.packageId?.identifier;
+  return categoriesList.find((c) => c.packageIdentifier === id) || null;
+}
+
+export default function AdminLearnerActivation({ learner, onUpdated }) {
   const [data, setData] = useState(null);
   const [packages, setPackages] = useState([]);
+  const [categories, setCategories] = useState(PACKAGE_CATEGORY_LIST);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
-  const [generatedPinNotice, setGeneratedPinNotice] = useState(null);
 
-  // Modals state
-  const [packagePinModal, setPackagePinModal] = useState({
+  const [categoryModal, setCategoryModal] = useState({
     open: false,
-    packageId: '',
+    category: 'A',
     amount: '',
     reference: '',
     notes: '',
-  });
-
-  const [regenerateModal, setRegenerateModal] = useState({
-    open: false,
-    reason: '',
   });
 
   const [resetModal, setResetModal] = useState({
@@ -97,13 +86,15 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
     setLoading(true);
     setError('');
     try {
-      const [res, pkgs] = await Promise.all([
+      const [res, pkgs, cats] = await Promise.all([
         getStudentActivation(learner.id || learner._id),
         getAdminPackages().catch(() => []),
+        getAdminCategories().catch(() => []),
       ]);
       setData(res.activation);
       setCourseSources(res.courseSources || {});
       setPackages(pkgs || []);
+      if (Array.isArray(cats) && cats.length > 0) setCategories(cats);
     } catch (err) {
       setError(toErrorMessage(err, 'Failed to load device activation details'));
     } finally {
@@ -120,71 +111,54 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
     setTimeout(() => setSuccessMsg(''), 6000);
   };
 
-  // Generate 4-digit PIN for assigned package
-  const handleGeneratePackagePin = async (e) => {
+  const openCategoryModal = () => {
+    const currentCat = resolveAssignedCategory(data, categories)?.category || 'A';
+    const catInfo = categories.find((c) => c.category === currentCat) || PACKAGE_CATEGORIES[currentCat];
+    const matchedPkg = packages.find(
+      (p) => p.identifier === catInfo?.packageIdentifier
+    );
+    setCategoryModal({
+      open: true,
+      category: currentCat,
+      amount: data?.paymentAmount || matchedPkg?.price || '',
+      reference: data?.paymentReference || '',
+      notes: data?.paymentNotes || '',
+    });
+  };
+
+  const handleAuthorizeCategory = async (e) => {
     e.preventDefault();
-    if (!packagePinModal.packageId) {
-      setError('Please select a course package (Core Skills, Advanced Skills, or Full LMS).');
+    if (!categoryModal.category || !PACKAGE_CATEGORIES[categoryModal.category]) {
+      setError('Please select Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3).');
       return;
     }
 
     setActionBusy(true);
     setError('');
     try {
-      const res = await generatePackagePin({
+      const res = await authorizeActivationCategory({
         studentId: learner.id || learner._id,
-        packageId: packagePinModal.packageId,
-        paymentAmount: Number(packagePinModal.amount) || undefined,
-        paymentReference: packagePinModal.reference,
-        paymentNotes: packagePinModal.notes,
+        category: categoryModal.category,
+        paymentAmount: categoryModal.amount !== '' ? Number(categoryModal.amount) : undefined,
+        paymentReference: categoryModal.reference,
+        paymentNotes: categoryModal.notes,
+        verified: true,
       });
 
-      setGeneratedPinNotice({
-        pin: res.pin,
-        packageName: res.activation?.packageName || 'Course Package',
-        studentName: learner?.name,
-      });
-
-      setPackagePinModal({ open: false, packageId: '', amount: '', reference: '', notes: '' });
-      showSuccess(`4-digit PIN (${res.pin}) generated successfully and delivered to learner via LMS notification!`);
+      setCategoryModal({ open: false, category: 'A', amount: '', reference: '', notes: '' });
+      showSuccess(
+        res.message ||
+          `Payment verified and Category ${categoryModal.category} authorized successfully.`
+      );
       await load();
       onUpdated?.();
     } catch (err) {
-      setError(toErrorMessage(err, 'Failed to generate package activation PIN'));
+      setError(toErrorMessage(err, 'Failed to authorize course category'));
     } finally {
       setActionBusy(false);
     }
   };
 
-  // Regenerate 4-digit PIN
-  const handleRegeneratePin = async (e) => {
-    e.preventDefault();
-    setActionBusy(true);
-    setError('');
-    try {
-      const res = await regeneratePackagePin({
-        studentId: learner.id || learner._id,
-        reason: regenerateModal.reason,
-      });
-
-      setGeneratedPinNotice({
-        pin: res.pin,
-        packageName: res.activation?.packageName || data?.packageName || 'Course Package',
-        studentName: learner?.name,
-      });
-
-      setRegenerateModal({ open: false, reason: '' });
-      showSuccess(`New 4-digit PIN (${res.pin}) generated! Previous PIN has been invalidated.`);
-      await load();
-      onUpdated?.();
-    } catch (err) {
-      setError(toErrorMessage(err, 'Failed to regenerate activation PIN'));
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  // Reset Activation Submission (Clears Hardware Binding)
   const handleResetActivation = async (e) => {
     e.preventDefault();
     setActionBusy(true);
@@ -195,7 +169,9 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
         reason: resetModal.reason,
       });
       setResetModal({ open: false, reason: '' });
-      showSuccess('Device activation reset successfully. Old hardware binding cleared. Learner can reactivate on replacement computer.');
+      showSuccess(
+        'Device activation reset successfully. Old hardware binding cleared. Learner can reactivate on their new device.'
+      );
       await load();
       onUpdated?.();
     } catch (err) {
@@ -205,7 +181,6 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
     }
   };
 
-  // Revoke Activation Submission
   const handleRevokeActivation = async (e) => {
     e.preventDefault();
     setActionBusy(true);
@@ -226,13 +201,12 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
     }
   };
 
-  // Re-authorize Activation
   const handleReauthorize = async () => {
     setActionBusy(true);
     setError('');
     try {
       await reauthorizeActivation({ studentId: learner.id || learner._id });
-      showSuccess('Activation re-authorized. You can now generate an activation PIN.');
+      showSuccess('Activation re-authorized. You can now confirm category authorization.');
       await load();
       onUpdated?.();
     } catch (err) {
@@ -242,13 +216,7 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
     }
   };
 
-  const copyToClipboard = (text) => {
-    if (navigator?.clipboard?.writeText) {
-      navigator.clipboard.writeText(text);
-      showSuccess('PIN copied to clipboard!');
-    }
-  };
-
+  const assignedCategory = resolveAssignedCategory(data, categories);
   const isPaymentVerified = data?.paymentStatus === 'verified';
   const hasAuthorizedCourses = Boolean(data?.authorizedCourses && data.authorizedCourses.length > 0);
   const isActivated = Boolean(data?.isActivated && data?.status === ACTIVATION_STATUS.ACTIVATED);
@@ -256,9 +224,7 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
 
   let computedStatusKey = data?.status || ACTIVATION_STATUS.PAYMENT_PENDING;
   if (!isActivated && !isRevoked) {
-    if (data?.status === 'pin_generated') {
-      computedStatusKey = ACTIVATION_STATUS.PIN_GENERATED;
-    } else if (isPaymentVerified && hasAuthorizedCourses) {
+    if (isPaymentVerified && (assignedCategory || hasAuthorizedCourses)) {
       computedStatusKey = ACTIVATION_STATUS.COURSE_AUTHORIZED;
     } else if (isPaymentVerified) {
       computedStatusKey = ACTIVATION_STATUS.PAYMENT_VERIFIED;
@@ -288,7 +254,6 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
 
   return (
     <div className="space-y-6">
-      {/* Alerts */}
       {error && (
         <Alert tone="error" onClose={() => setError('')}>
           {error}
@@ -298,47 +263,6 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
         <Alert tone="success" onClose={() => setSuccessMsg('')}>
           {successMsg}
         </Alert>
-      )}
-
-      {/* Generated PIN Notice Banner */}
-      {generatedPinNotice && (
-        <div className="rounded-2xl border-2 border-primary-500 bg-primary-50/80 p-5 shadow-sm space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2.5 text-primary-900 font-bold">
-              <KeyRound className="h-5 w-5 text-primary-600" />
-              <span>4-Digit Activation PIN Issued</span>
-            </div>
-            <Pill tone="blue">{generatedPinNotice.packageName}</Pill>
-          </div>
-
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-4 rounded-xl border border-primary-200">
-            <div>
-              <span className="text-xs text-ink-500 block">Student: {generatedPinNotice.studentName}</span>
-              <div className="flex items-center gap-2 mt-1">
-                <span className="font-mono text-3xl font-extrabold tracking-widest text-primary-700">
-                  {generatedPinNotice.pin}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => copyToClipboard(generatedPinNotice.pin)}
-                  className="p-1.5 rounded-lg border border-ink-200 text-ink-600 hover:bg-ink-50 text-xs flex items-center gap-1 font-sans"
-                  title="Copy PIN"
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>Copy</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="text-xs text-ink-600 sm:text-right space-y-1">
-              <p className="flex items-center sm:justify-end gap-1.5 text-emerald-700 font-semibold">
-                <CheckCircle2 className="h-4 w-4" />
-                <span>Dispatched to Student LMS Notification</span>
-              </p>
-              <p className="text-ink-400">Student enters this PIN once at /activate to unlock courses.</p>
-            </div>
-          </div>
-        </div>
       )}
 
       {/* Main Lifecycle Status Overview */}
@@ -357,9 +281,14 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
               <StatusIcon className="h-6 w-6" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-lg font-bold text-ink-900">{learner?.name}</h3>
                 <Pill tone={statusInfo.tone}>{statusInfo.label}</Pill>
+                {assignedCategory && (
+                  <Pill tone="blue">
+                    {assignedCategory.className || `Category ${assignedCategory.category}`} (Tier {assignedCategory.tier}) &bull; PIN {assignedCategory.pin}
+                  </Pill>
+                )}
               </div>
               <p className="text-xs text-ink-500 mt-0.5">
                 Registered Email: <span className="font-mono text-ink-700">{learner?.email}</span>
@@ -372,37 +301,18 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
             </div>
           </div>
 
-          {/* Quick action buttons */}
           <div className="flex flex-wrap items-center gap-2">
-            {!isActivated && !isRevoked && (
+            {!isRevoked && (
               <Button
                 size="sm"
                 variant="primary"
-                onClick={() =>
-                  setPackagePinModal({
-                    open: true,
-                    packageId: data?.packageId?._id || data?.packageId || (packages[0]?._id || ''),
-                    amount: data?.paymentAmount || packages[0]?.price || '',
-                    reference: data?.paymentReference || '',
-                    notes: data?.paymentNotes || '',
-                  })
-                }
+                onClick={openCategoryModal}
                 disabled={actionBusy}
               >
-                <KeyRound className="h-3.5 w-3.5 mr-1.5" />
-                {data?.status === 'pin_generated' ? 'Re-Assign Package & PIN' : 'Verify Payment & Generate PIN'}
-              </Button>
-            )}
-
-            {data?.status === 'pin_generated' && !isActivated && (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => setRegenerateModal({ open: true, reason: '' })}
-                disabled={actionBusy}
-              >
-                <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-                Regenerate PIN
+                <ShieldCheck className="h-3.5 w-3.5 mr-1.5" />
+                {assignedCategory && isPaymentVerified
+                  ? 'Update Verified Category'
+                  : 'Verify Payment & Authorize Category'}
               </Button>
             )}
 
@@ -440,27 +350,33 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
         {/* Status Pipeline Progress Indicator */}
         <div className="mt-6 pt-5 border-t border-ink-100 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="p-3.5 rounded-xl bg-ink-50/70 border border-ink-100">
-            <span className="text-ink-400 block font-medium">1. Personal Details &amp; Payment</span>
+            <span className="text-ink-400 block font-medium">1. Payment Review</span>
             <span className={`font-semibold mt-0.5 block ${isPaymentVerified ? 'text-emerald-600' : 'text-amber-600'}`}>
               {isPaymentVerified ? 'Payment Verified' : 'Awaiting Payment Verification'}
             </span>
           </div>
           <div className="p-3.5 rounded-xl bg-ink-50/70 border border-ink-100">
-            <span className="text-ink-400 block font-medium">2. Package &amp; 4-Digit PIN</span>
-            <span className={`font-semibold mt-0.5 block ${data?.packageName ? 'text-primary-600' : 'text-ink-400'}`}>
-              {data?.packageName ? `${data.packageName} (PIN Issued)` : 'No Package Assigned'}
+            <span className="text-ink-400 block font-medium">2. Fixed Category Authorization</span>
+            <span className={`font-semibold mt-0.5 block ${assignedCategory ? 'text-primary-600' : 'text-ink-400'}`}>
+              {assignedCategory
+                ? `Category ${assignedCategory.category} (PIN ${assignedCategory.pin})`
+                : 'No Category Assigned'}
             </span>
           </div>
           <div className="p-3.5 rounded-xl bg-ink-50/70 border border-ink-100">
             <span className="text-ink-400 block font-medium">3. Student Activation</span>
             <span className={`font-semibold mt-0.5 block ${isActivated ? 'text-emerald-600' : 'text-ink-500'}`}>
-              {isActivated ? 'Activated (Courses Unlocked)' : 'Awaiting Student 4-Digit PIN Entry'}
+              {isActivated
+                ? 'Activated (Courses Unlocked)'
+                : assignedCategory && isPaymentVerified
+                ? `Ready for Category ${assignedCategory.category} PIN`
+                : 'Awaiting Payment & Category'}
             </span>
           </div>
         </div>
       </div>
 
-      {/* Learner Personal Details Card */}
+      {/* Learner Onboarding Snapshot Card */}
       <Panel
         title="Learner Onboarding & Personal Details"
         description="Submitted by learner during initial profile completion"
@@ -503,40 +419,47 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
         </div>
       </Panel>
 
-      {/* Package Assignment & Authorized Courses Section */}
+      {/* Class & Tier Access Assignment Section */}
       <Panel
-        title="Course Package Assignment & PIN Status"
-        description="The 3-tier package system automatically authorizes the courses mapped to the selected package"
+        title="Class / Tier Access Authorization"
+        description="Assign Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3) to authorize course access for this learner."
       >
         <div className="space-y-5">
-          {data?.packageName ? (
+          {data?.packageName || assignedCategory ? (
             <div className="rounded-2xl border border-primary-200 bg-primary-50/40 p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2">
-                    <h4 className="text-base font-bold text-primary-950">{data.packageName}</h4>
-                    <Pill tone="blue">Tier {data.packageId?.tier || 'Assigned'}</Pill>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h4 className="text-base font-bold text-primary-950">
+                      {assignedCategory?.name || data.packageName}
+                    </h4>
+                    {assignedCategory && (
+                      <Pill tone="blue">
+                        {assignedCategory.className || `Category ${assignedCategory.category}`} &bull; Tier {assignedCategory.tier} &bull; PIN: {assignedCategory.pin}
+                      </Pill>
+                    )}
                   </div>
                   <p className="text-xs text-ink-600 mt-1">
-                    {data.packageId?.description || 'Courses unlocked upon one-time 4-digit PIN activation.'}
+                    {assignedCategory?.accessSummary ||
+                      data.packageId?.description ||
+                      'Courses unlocked upon activation with the fixed category PIN.'}
                   </p>
                 </div>
 
                 <div className="text-right">
                   <span className="text-xs text-ink-500 block">Payment Reference</span>
                   <span className="font-mono text-xs font-semibold text-ink-900 block">
-                    {data.paymentReference || 'Direct Verification'}
+                    {data?.paymentReference || 'Direct Verification'}
                   </span>
                 </div>
               </div>
 
-              {/* Course list under package */}
               <div>
                 <span className="text-xs font-bold text-ink-800 uppercase tracking-wider block mb-2">
-                  Courses Included In This Package ({data.authorizedCourses?.length || 0})
+                  Courses Included In This Category ({data?.authorizedCourses?.length || 0})
                 </span>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {(data.authorizedCourses || []).map((course) => {
+                  {(data?.authorizedCourses || []).map((course) => {
                     const cId = course._id || course.id || course;
                     const cTitle = course.title || 'Course';
                     const isRazorpay = courseSources[String(cId)]?.source === 'razorpay';
@@ -564,55 +487,43 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
             <div className="rounded-2xl border border-dashed border-ink-200 p-8 text-center space-y-3">
               <KeyRound className="h-8 w-8 text-ink-400 mx-auto" />
               <div>
-                <h4 className="text-sm font-bold text-ink-900">No Course Package Assigned Yet</h4>
+                <h4 className="text-sm font-bold text-ink-900">No Class / Tier Authorized Yet</h4>
                 <p className="text-xs text-ink-500 mt-1 max-w-md mx-auto">
-                  Verify the student's payment and assign one of the 3 packages (Core Skills, Advanced Skills, or Full LMS) to generate their individual 4-digit activation PIN.
+                  Review the learner&apos;s payment details and select Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3) to authorize their course access.
                 </p>
               </div>
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() =>
-                  setPackagePinModal({
-                    open: true,
-                    packageId: packages[0]?._id || '',
-                    amount: packages[0]?.price || '',
-                    reference: data?.paymentReference || '',
-                    notes: '',
-                  })
-                }
-              >
-                Select Package &amp; Generate PIN
+              <Button variant="primary" size="sm" onClick={openCategoryModal}>
+                Verify Payment &amp; Authorize Category
               </Button>
             </div>
           )}
         </div>
       </Panel>
 
-      {/* MODAL: Verify Payment, Select Package & Generate PIN */}
+      {/* MODAL: Verify Payment & Authorize Class / Tier */}
       <Modal
-        open={packagePinModal.open}
-        onClose={() => setPackagePinModal({ ...packagePinModal, open: false })}
-        title="Verify Payment & Assign Course Package"
-        description="Select the course package the learner paid for and generate their individual 4-digit activation PIN"
+        open={categoryModal.open}
+        onClose={() => setCategoryModal({ ...categoryModal, open: false })}
+        title="Verify Payment & Authorize Class / Tier"
+        description="Confirm payment verification and select Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3)."
       >
-        <form onSubmit={handleGeneratePackagePin} className="space-y-5">
-          {/* Package Selection Cards */}
+        <form onSubmit={handleAuthorizeCategory} className="space-y-5">
           <div>
             <label className="text-xs font-bold text-ink-800 uppercase tracking-wider block mb-2">
-              Select Course Package <span className="text-red-500">*</span>
+              Select Category <span className="text-red-500">*</span>
             </label>
-            <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
-              {packages.map((pkg) => {
-                const isSelected = packagePinModal.packageId === pkg._id;
+            <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+              {categories.map((cat) => {
+                const pkg = packages.find((p) => p.identifier === cat.packageIdentifier);
+                const isSelected = categoryModal.category === cat.category;
                 return (
                   <div
-                    key={pkg._id}
+                    key={cat.category}
                     onClick={() =>
-                      setPackagePinModal({
-                        ...packagePinModal,
-                        packageId: pkg._id,
-                        amount: packagePinModal.amount || pkg.price || '',
+                      setCategoryModal({
+                        ...categoryModal,
+                        category: cat.category,
+                        amount: pkg?.price || categoryModal.amount || '',
                       })
                     }
                     className={`p-3.5 rounded-xl border cursor-pointer transition-all ${
@@ -621,26 +532,28 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
                         : 'border-ink-200 bg-white hover:border-ink-300'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <span className={`h-4 w-4 rounded-full border flex items-center justify-center ${
-                          isSelected ? 'border-primary-600 bg-primary-600 text-white' : 'border-ink-300'
-                        }`}>
+                        <span
+                          className={`h-4 w-4 rounded-full border flex items-center justify-center ${
+                            isSelected ? 'border-primary-600 bg-primary-600 text-white' : 'border-ink-300'
+                          }`}
+                        >
                           {isSelected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
                         </span>
-                        <span className="font-bold text-sm text-ink-900">{pkg.name}</span>
-                        <Pill tone={pkg.tier === 1 ? 'blue' : pkg.tier === 2 ? 'purple' : 'green'}>
-                          Tier {pkg.tier}
-                        </Pill>
+                        <span className="font-bold text-sm text-ink-900">{cat.name}</span>
+                        <span className="rounded-md bg-ink-100 px-2 py-0.5 font-mono text-xs font-bold text-ink-800">
+                          PIN: {cat.pin}
+                        </span>
                       </div>
                       <span className="font-semibold text-xs text-ink-900">
-                        {pkg.price ? formatMoney(pkg.price) : 'Free'}
+                        {pkg?.price ? formatMoney(pkg.price) : ''}
                       </span>
                     </div>
 
-                    <p className="text-xs text-ink-500 mt-1.5 pl-6">{pkg.description}</p>
+                    <p className="text-xs text-ink-500 mt-1.5 pl-6">{cat.accessSummary}</p>
 
-                    {pkg.courses?.length > 0 && (
+                    {pkg?.courses?.length > 0 && (
                       <div className="mt-2 pl-6 flex flex-wrap gap-1.5">
                         {pkg.courses.map((c) => (
                           <span
@@ -658,22 +571,21 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
             </div>
           </div>
 
-          {/* Payment Verification inputs */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <Input
               label="Payment Amount (₹)"
               type="number"
-              placeholder="e.g. 4999"
-              value={packagePinModal.amount}
-              onChange={(e) => setPackagePinModal({ ...packagePinModal, amount: e.target.value })}
+              placeholder="e.g. 15000"
+              value={categoryModal.amount}
+              onChange={(e) => setCategoryModal({ ...categoryModal, amount: e.target.value })}
               required
             />
 
             <Input
               label="Payment Reference / UTR / Transaction ID"
               placeholder="e.g. UPI-9283749281 / Bank Ref"
-              value={packagePinModal.reference}
-              onChange={(e) => setPackagePinModal({ ...packagePinModal, reference: e.target.value })}
+              value={categoryModal.reference}
+              onChange={(e) => setCategoryModal({ ...categoryModal, reference: e.target.value })}
               required
             />
           </div>
@@ -686,18 +598,27 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
               className="w-full text-xs rounded-xl border border-ink-200 p-2.5 focus:border-primary-600 focus:outline-none"
               rows={2}
               placeholder="e.g. Verified via Bank Statement"
-              value={packagePinModal.notes}
-              onChange={(e) => setPackagePinModal({ ...packagePinModal, notes: e.target.value })}
+              value={categoryModal.notes}
+              onChange={(e) => setCategoryModal({ ...categoryModal, notes: e.target.value })}
             />
           </div>
 
           <div className="p-3 rounded-xl bg-primary-50 border border-primary-200 text-xs text-primary-900 space-y-1">
             <p className="font-semibold flex items-center gap-1.5">
               <Sparkles className="h-4 w-4 text-primary-600" />
-              <span>Automatic PIN Generation &amp; Notification</span>
+              <span>Category PIN Enforcement</span>
             </p>
             <p className="text-ink-600 leading-relaxed">
-              Upon clicking Generate, a secure 4-digit PIN will be assigned exclusively to this student and package, and immediately delivered to the student's LMS notifications.
+              This learner will only be able to activate and access courses belonging to{' '}
+              <strong>
+                {categories.find((c) => c.category === categoryModal.category)?.name ||
+                  `Category ${categoryModal.category}`}
+              </strong>{' '}
+              using PIN{' '}
+              <strong className="font-mono">
+                {categories.find((c) => c.category === categoryModal.category)?.pin || '—'}
+              </strong>
+              . Class eligibility and PINs are enforced securely on the server.
             </p>
           </div>
 
@@ -705,48 +626,13 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
             <Button
               type="button"
               variant="outline"
-              onClick={() => setPackagePinModal({ ...packagePinModal, open: false })}
+              onClick={() => setCategoryModal({ ...categoryModal, open: false })}
             >
               Cancel
             </Button>
             <Button type="submit" variant="primary" loading={actionBusy} className="flex items-center gap-1.5">
-              <KeyRound className="h-4 w-4" />
-              <span>Generate &amp; Send Activation PIN</span>
-            </Button>
-          </div>
-        </form>
-      </Modal>
-
-      {/* MODAL: Regenerate PIN */}
-      <Modal
-        open={regenerateModal.open}
-        onClose={() => setRegenerateModal({ ...regenerateModal, open: false })}
-        title="Regenerate Activation PIN"
-        description="Issues a new 4-digit PIN for this learner and invalidates the previous PIN"
-      >
-        <form onSubmit={handleRegeneratePin} className="space-y-4">
-          <div className="p-3 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900">
-            <strong>Audit Safeguard:</strong> Regenerating the PIN will permanently invalidate the previous PIN. The student will receive an LMS notification with their new PIN.
-          </div>
-
-          <Input
-            label="Reason for Regeneration"
-            placeholder="e.g. Student misplaced PIN / PIN expired"
-            value={regenerateModal.reason}
-            onChange={(e) => setRegenerateModal({ ...regenerateModal, reason: e.target.value })}
-            required
-          />
-
-          <div className="flex justify-end gap-2 pt-3">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setRegenerateModal({ ...regenerateModal, open: false })}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" variant="primary" loading={actionBusy}>
-              Confirm Regeneration
+              <ShieldCheck className="h-4 w-4" />
+              <span>Confirm Payment &amp; Authorize Category</span>
             </Button>
           </div>
         </form>
@@ -761,7 +647,7 @@ export default function AdminLearnerActivation({ learner, courses = [], onUpdate
       >
         <form onSubmit={handleResetActivation} className="space-y-4">
           <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900 leading-relaxed">
-            <strong>Hardware Binding Reset:</strong> The current primary device (System A) binding will be cleared. The student will be able to activate on their replacement computer.
+            <strong>Hardware Binding Reset:</strong> The current primary device (System A) binding will be cleared. The student will be able to reactivate on their replacement computer using their authorized category PIN.
           </div>
 
           <Input
