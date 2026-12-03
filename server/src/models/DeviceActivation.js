@@ -88,6 +88,12 @@ const deviceActivationSchema = new mongoose.Schema(
     ],
 
     // PIN & Activation Lifecycle
+    activationWorkflow: {
+      type: String,
+      enum: ['legacy', 'category_pin'],
+      default: 'legacy',
+      index: true,
+    },
     status: {
       type: String,
       enum: STATUSES,
@@ -157,6 +163,29 @@ deviceActivationSchema.set('toJSON', {
 });
 
 deviceActivationSchema.statics.STATUSES = STATUSES;
+
+/**
+ * Safely marks pre-existing User and DeviceActivation records created before
+ * the category-PIN-only cutoff as 'legacy' when `activationWorkflow` is absent.
+ * Never overwrites existing activation, PIN, payment, or session data.
+ */
+deviceActivationSchema.statics.ensureWorkflowCompatibility = async function ensureWorkflowCompatibility() {
+  try {
+    const User = mongoose.model('User');
+    await Promise.all([
+      User.updateMany(
+        { activationWorkflow: { $exists: false } },
+        { $set: { activationWorkflow: 'legacy' } }
+      ),
+      this.updateMany(
+        { activationWorkflow: { $exists: false } },
+        { $set: { activationWorkflow: 'legacy' } }
+      ),
+    ]);
+  } catch (err) {
+    console.warn('[db] Workflow compatibility marker warning:', err.message);
+  }
+};
 
 const DeviceActivation = mongoose.model('DeviceActivation', deviceActivationSchema);
 

@@ -34,8 +34,8 @@ import { ACTIVATION_STATUS, PACKAGE_CATEGORIES, PACKAGE_CATEGORY_LIST } from '..
 const STATUS_CONFIG = {
   [ACTIVATION_STATUS.PAYMENT_PENDING]: { label: 'Payment Pending', tone: 'amber', icon: Hourglass },
   [ACTIVATION_STATUS.PAYMENT_VERIFIED]: { label: 'Payment Verified (Awaiting Category)', tone: 'amber', icon: CheckCircle2 },
-  [ACTIVATION_STATUS.COURSE_AUTHORIZED]: { label: 'Category Authorized (Awaiting Fixed-PIN Activation)', tone: 'blue', icon: KeyRound },
-  [ACTIVATION_STATUS.PIN_GENERATED]: { label: 'Category Authorized (Awaiting Activation)', tone: 'blue', icon: KeyRound },
+  [ACTIVATION_STATUS.COURSE_AUTHORIZED]: { label: 'Category Authorized (Awaiting Category Activation)', tone: 'blue', icon: KeyRound },
+  [ACTIVATION_STATUS.PIN_GENERATED]: { label: 'Legacy Individual PIN Issued (Pending Activation)', tone: 'blue', icon: KeyRound },
   [ACTIVATION_STATUS.NOT_ACTIVATED]: { label: 'Not Activated', tone: 'amber', icon: Clock },
   [ACTIVATION_STATUS.ACTIVATED]: { label: 'Activated (Courses Unlocked & Primary Device Bound)', tone: 'green', icon: Laptop },
   [ACTIVATION_STATUS.EXPIRED]: { label: 'Activation Expired', tone: 'amber', icon: AlertTriangle },
@@ -54,6 +54,7 @@ function resolveAssignedCategory(data, categoriesList = PACKAGE_CATEGORY_LIST) {
 
 export default function AdminLearnerActivation({ learner, onUpdated }) {
   const [data, setData] = useState(null);
+  const [studentMeta, setStudentMeta] = useState(learner || null);
   const [packages, setPackages] = useState([]);
   const [categories, setCategories] = useState(PACKAGE_CATEGORY_LIST);
   const [loading, setLoading] = useState(true);
@@ -92,6 +93,7 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
         getAdminCategories().catch(() => []),
       ]);
       setData(res.activation);
+      if (res.student) setStudentMeta(res.student);
       setCourseSources(res.courseSources || {});
       setPackages(pkgs || []);
       if (Array.isArray(cats) && cats.length > 0) setCategories(cats);
@@ -221,10 +223,19 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
   const hasAuthorizedCourses = Boolean(data?.authorizedCourses && data.authorizedCourses.length > 0);
   const isActivated = Boolean(data?.isActivated && data?.status === ACTIVATION_STATUS.ACTIVATED);
   const isRevoked = data?.status === ACTIVATION_STATUS.REVOKED;
+  const workflow = data?.activationWorkflow || studentMeta?.activationWorkflow || 'legacy';
+  const hasLegacyPinAudit = Boolean(
+    data?.pinCreatedAt ||
+      data?.pinConsumedAt ||
+      data?.pinGeneratedBy ||
+      data?.status === ACTIVATION_STATUS.PIN_GENERATED
+  );
 
   let computedStatusKey = data?.status || ACTIVATION_STATUS.PAYMENT_PENDING;
   if (!isActivated && !isRevoked) {
-    if (isPaymentVerified && (assignedCategory || hasAuthorizedCourses)) {
+    if (data?.status === ACTIVATION_STATUS.PIN_GENERATED) {
+      computedStatusKey = ACTIVATION_STATUS.PIN_GENERATED;
+    } else if (isPaymentVerified && (assignedCategory || hasAuthorizedCourses)) {
       computedStatusKey = ACTIVATION_STATUS.COURSE_AUTHORIZED;
     } else if (isPaymentVerified) {
       computedStatusKey = ACTIVATION_STATUS.PAYMENT_VERIFIED;
@@ -284,6 +295,9 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-lg font-bold text-ink-900">{learner?.name}</h3>
                 <Pill tone={statusInfo.tone}>{statusInfo.label}</Pill>
+                <Pill tone={workflow === 'category_pin' ? 'blue' : 'neutral'}>
+                  {workflow === 'category_pin' ? 'Category PIN + Sheets Workflow' : 'Legacy Record'}
+                </Pill>
                 {assignedCategory && (
                   <Pill tone="blue">
                     {assignedCategory.className || `Category ${assignedCategory.category}`} (Tier {assignedCategory.tier}) &bull; PIN {assignedCategory.pin}
@@ -356,10 +370,12 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
             </span>
           </div>
           <div className="p-3.5 rounded-xl bg-ink-50/70 border border-ink-100">
-            <span className="text-ink-400 block font-medium">2. Fixed Category Authorization</span>
+            <span className="text-ink-400 block font-medium">2. Class / Category Authorization</span>
             <span className={`font-semibold mt-0.5 block ${assignedCategory ? 'text-primary-600' : 'text-ink-400'}`}>
               {assignedCategory
-                ? `Category ${assignedCategory.category} (PIN ${assignedCategory.pin})`
+                ? `${assignedCategory.className || `Category ${assignedCategory.category}`} (Tier ${assignedCategory.tier})`
+                : workflow === 'category_pin'
+                ? 'Verified Automatically via Sheets'
                 : 'No Category Assigned'}
             </span>
           </div>
@@ -369,12 +385,49 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
               {isActivated
                 ? 'Activated (Courses Unlocked)'
                 : assignedCategory && isPaymentVerified
-                ? `Ready for Category ${assignedCategory.category} PIN`
+                ? `Ready for ${assignedCategory.className || `Category ${assignedCategory.category}`} PIN`
+                : workflow === 'category_pin'
+                ? 'Awaiting Google Sheets + Category PIN'
                 : 'Awaiting Payment & Category'}
             </span>
           </div>
         </div>
       </div>
+
+      {/* Historical Legacy PIN Audit Record (Read-Only for older pre-cutoff accounts only) */}
+      {hasLegacyPinAudit && (
+        <Panel
+          title="Legacy Individual PIN History (Read-Only Audit Record)"
+          description="Historical PIN record issued prior to transitioning to the automated Google Sheets + Category PIN workflow. Manual individual PIN generation is disabled."
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+            <div className="p-3.5 rounded-xl border border-ink-100 bg-ink-50/50">
+              <span className="text-ink-400 block font-medium">Legacy PIN Status</span>
+              <span className="font-semibold text-ink-900 mt-1 block">
+                {data?.pinConsumedAt
+                  ? 'Activated / Consumed'
+                  : data?.status === ACTIVATION_STATUS.PIN_GENERATED
+                  ? 'Pending Legacy Activation'
+                  : 'Historical Record'}
+              </span>
+            </div>
+            <div className="p-3.5 rounded-xl border border-ink-100 bg-ink-50/50">
+              <span className="text-ink-400 block font-medium">Issued At</span>
+              <span className="font-semibold text-ink-900 mt-1 block">
+                {data?.pinCreatedAt ? new Date(data.pinCreatedAt).toLocaleString('en-IN') : '—'}
+              </span>
+            </div>
+            <div className="p-3.5 rounded-xl border border-ink-100 bg-ink-50/50">
+              <span className="text-ink-400 block font-medium">Consumed / Issued By</span>
+              <span className="font-semibold text-ink-900 mt-1 block">
+                {data?.pinConsumedAt
+                  ? `Activated ${new Date(data.pinConsumedAt).toLocaleDateString('en-IN')}`
+                  : data?.pinGeneratedBy?.name || 'Administrator'}
+              </span>
+            </div>
+          </div>
+        </Panel>
+      )}
 
       {/* Learner Onboarding Snapshot Card */}
       <Panel
