@@ -10,7 +10,17 @@ const { temporaryPassword } = require('./learnerController');
  *                 tasks, view certificates, send notifications
  */
 
-const ROLE_LABEL = { super_admin: 'Super Admin', support: 'Support / Reviewer' };
+const ROLE_LABEL = {
+  super_admin: 'Super Admin',
+  support: 'Support / Reviewer',
+  reviewer: 'Reviewer',
+};
+const ALLOWED_ADMIN_ROLES = Object.freeze(
+  Array.isArray(User.ALLOWED_ADMIN_ROLES)
+    ? User.ALLOWED_ADMIN_ROLES
+    : Object.values(User.ADMIN_ROLES || {})
+);
+const isValidAdminRole = (role) => typeof role === 'string' && ALLOWED_ADMIN_ROLES.includes(role);
 const normaliseEmail = (value) => String(value || '').trim().toLowerCase();
 
 /** Refuses a change that would leave the platform without an active super admin. */
@@ -18,7 +28,7 @@ async function wouldOrphan(member, next) {
   const losingSuper =
     member.staffRole() === 'super_admin' &&
     member.status !== 'suspended' &&
-    (next.adminRole === 'support' || next.status === 'suspended');
+    ((next.adminRole !== undefined && next.adminRole !== 'super_admin') || next.status === 'suspended');
   if (!losingSuper) return false;
 
   const supers = await User.find({ role: 'admin', status: { $ne: 'suspended' } });
@@ -44,7 +54,7 @@ async function addMember(req, res, next) {
     const { name, adminRole } = req.body || {};
     const email = normaliseEmail(req.body?.email);
     if (!name || !email) return res.status(400).json({ error: 'Name and email are required' });
-    if (!User.ADMIN_ROLES.includes(adminRole)) return res.status(400).json({ error: 'Choose a role' });
+    if (!isValidAdminRole(adminRole)) return res.status(400).json({ error: 'Choose a role' });
     if (await User.exists({ email })) {
       return res.status(400).json({ error: 'An account with this email already exists' });
     }
@@ -82,7 +92,7 @@ async function updateMember(req, res, next) {
     if (!member) return res.status(404).json({ error: 'Team member not found' });
 
     const { adminRole, status } = req.body || {};
-    if (adminRole !== undefined && !User.ADMIN_ROLES.includes(adminRole)) {
+    if (adminRole !== undefined && !isValidAdminRole(adminRole)) {
       return res.status(400).json({ error: 'Unknown role' });
     }
     if (status !== undefined && !['active', 'suspended'].includes(status)) {
