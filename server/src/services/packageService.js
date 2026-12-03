@@ -5,14 +5,14 @@ const DeviceActivation = require('../models/DeviceActivation');
 const { FIXED_PIN_CATEGORIES, resolveCategoryByInput } = require('../constants');
 
 /**
- * Predefined package definitions matching fixed 3-category PIN LMS requirements:
- * Category A / Tier 1 (PIN 7314): Core Skills Package (Python for Data Analytics, SQL, Power BI)
- * Category B / Tier 2 (PIN 8625): Advanced Skills Package (Python, SQL, Power BI, Statistics, Workshop)
- * Category C / Tier 3 (PIN 4957): Full LMS Package (All Tier 2 + Data Science + Generative AI / full LMS)
+ * Predefined package definitions matching Class A / Class B / Full LMS requirements:
+ * - Class B / Tier 1 (PIN 7314): Core Skills Package (Python for Data Analytics, SQL, Power BI)
+ * - Class A / Tier 2 (PIN 8625): Advanced Skills Package (Python, SQL, Power BI, Statistics, Workshop)
+ * - Full LMS / Tier 3 (PIN 4957): Full LMS Package (All Tier 2 + Data Science + Generative AI / full LMS)
  */
 const DEFAULT_PACKAGE_DEFINITIONS = [
   {
-    category: 'A',
+    category: 'B',
     name: 'Core Skills Package – Tier 1',
     slug: 'core-skills-package',
     identifier: 'core-skills',
@@ -31,7 +31,7 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
     ],
   },
   {
-    category: 'B',
+    category: 'A',
     name: 'Advanced Skills Package – Tier 2',
     slug: 'advanced-skills-package',
     identifier: 'advanced-skills',
@@ -70,7 +70,7 @@ const DEFAULT_PACKAGE_DEFINITIONS = [
       'Complete LMS access including Python, SQL, Power BI, Statistics, Workshop, Data Science, and Generative AI with full platform access.',
     matchKeywords: [],
     isFullAccess: true,
-    price: 40000,
+    price: 60000,
     features: [
       'Python for Data Analytics',
       'SQL – Database Management & Querying',
@@ -322,8 +322,8 @@ async function resolveCoursesForCategory(categoryOrIdentifier) {
     );
     if (!matchesKeyword) return false;
 
-    if (catConfig.category === 'A') {
-      const isExcludedFromA =
+    if (catConfig.tier === 1) {
+      const isExcludedFromTier1 =
         titleLower.includes('statistics') ||
         slugLower.includes('statistics') ||
         titleLower.includes('workshop') ||
@@ -333,17 +333,17 @@ async function resolveCoursesForCategory(categoryOrIdentifier) {
         titleLower.includes('generative ai') ||
         slugLower.includes('generative-ai') ||
         titleLower.includes('prompt engineering');
-      if (isExcludedFromA) return false;
+      if (isExcludedFromTier1) return false;
     }
 
-    if (catConfig.category === 'B') {
-      const isExcludedFromB =
+    if (catConfig.tier === 2) {
+      const isExcludedFromTier2 =
         titleLower.includes('data science') ||
         slugLower.includes('data-science') ||
         titleLower.includes('generative ai') ||
         slugLower.includes('generative-ai') ||
         titleLower.includes('prompt engineering');
-      if (isExcludedFromB) return false;
+      if (isExcludedFromTier2) return false;
     }
 
     return true;

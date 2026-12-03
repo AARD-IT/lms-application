@@ -906,10 +906,125 @@ async function syncAllPendingLearners() {
   return await migrateHistoricalLearners({ onlyPending: true });
 }
 
+/**
+ * Verifies whether a student's normalized email exists in the expected class tab
+ * of the configured student roster Google Spreadsheet (`LMS_STUDENT_SPREADSHEET_ID`).
+ *
+ * - Class A -> first tab (or `LMS_CLASS_A_TAB`)
+ * - Class B -> second tab (or `LMS_CLASS_B_TAB`)
+ *
+ * Reuses the existing Google Service Account credentials. Fails closed on API errors
+ * so PIN-only access is never granted.
+ */
+async function verifyStudentClassEligibility({ email, categoryConfig, spreadsheetId: explicitSheetId, sheetsClient } = {}) {
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  if (!normalizedEmail || !categoryConfig) {
+    return { eligible: false, reason: 'Email and class configuration are required.' };
+  }
+
+  const spreadsheetId =
+    explicitSheetId ||
+    process.env.LMS_STUDENT_SPREADSHEET_ID ||
+    DEFAULT_SPREADSHEET_ID;
+  const serviceEmail = getServiceAccountEmail();
+
+  try {
+    const sheets =
+      sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
+
+    const meta = await sheets.spreadsheets.get({ spreadsheetId });
+    const tabs = meta.data?.sheets || [];
+    if (tabs.length === 0) {
+      const err = new Error('Student class spreadsheet contains no worksheet tabs.');
+      err.status = 503;
+      err.code = 'CLASS_ROSTER_UNAVAILABLE';
+      throw err;
+    }
+
+    const expectedTabName = String(categoryConfig.sheetTabName || '').trim().toLowerCase();
+    let targetTab = expectedTabName
+      ? tabs.find((t) => String(t.properties?.title || '').trim().toLowerCase() === expectedTabName)
+      : null;
+
+    if (!targetTab && Number.isInteger(categoryConfig.sheetTabIndex) && tabs[categoryConfig.sheetTabIndex]) {
+      targetTab = tabs[categoryConfig.sheetTabIndex];
+    }
+
+    if (!targetTab) {
+      const err = new Error(
+        `Could not locate worksheet tab for ${categoryConfig.className || `Category ${categoryConfig.category}`} in Google Spreadsheet.`
+      );
+      err.status = 503;
+      err.code = 'CLASS_ROSTER_UNAVAILABLE';
+      throw err;
+    }
+
+    const tabTitle = targetTab.properties.title;
+    const valuesRes = await sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: `'${tabTitle}'!A:Z`,
+    });
+    const rows = valuesRes.data?.values || [];
+    if (rows.length === 0) {
+      return { eligible: false, tabTitle, spreadsheetId, checkedRows: 0 };
+    }
+
+    const headerRow = rows[0] || [];
+    const emailColIndexes = [];
+    headerRow.forEach((cell, idx) => {
+      const norm = normalizeKey(cell);
+      if (norm === 'email' || norm === 'emailaddress' || norm === 'studentemail' || norm === 'learneremail' || norm === 'emailid' || norm === 'mail' || norm.includes('email')) {
+        emailColIndexes.push(idx);
+      }
+    });
+
+    const hasExplicitEmailHeader = emailColIndexes.length > 0;
+    const dataRows = hasExplicitEmailHeader ? rows.slice(1) : rows;
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    let matchedRowIndex = null;
+    for (let i = 0; i < dataRows.length; i++) {
+      const row = dataRows[i] || [];
+      const candidateCols = hasExplicitEmailHeader
+        ? emailColIndexes
+        : row.map((_, idx) => idx);
+
+      for (const colIdx of candidateCols) {
+        const rawCell = row[colIdx];
+        if (!rawCell) continue;
+        const cleanCell = String(rawCell).trim().toLowerCase();
+        if (!emailPattern.test(cleanCell)) continue;
+        if (cleanCell === normalizedEmail) {
+          matchedRowIndex = hasExplicitEmailHeader ? i + 2 : i + 1;
+          break;
+        }
+      }
+      if (matchedRowIndex !== null) break;
+    }
+
+    return {
+      eligible: matchedRowIndex !== null,
+      tabTitle,
+      spreadsheetId,
+      matchedRowIndex,
+      checkedRows: dataRows.length,
+    };
+  } catch (err) {
+    if (err.code === 'CLASS_ROSTER_UNAVAILABLE') throw err;
+    const formatted = formatSyncError(err, spreadsheetId, serviceEmail);
+    const rosterErr = new Error(formatted);
+    rosterErr.status = 503;
+    rosterErr.code = 'CLASS_ROSTER_UNAVAILABLE';
+    rosterErr.originalError = err;
+    throw rosterErr;
+  }
+}
+
 module.exports = {
   syncLearnerProfileToSheets,
   migrateHistoricalLearners,
   syncAllPendingLearners,
+  verifyStudentClassEligibility,
   testWorkbookConnection,
   getTargetSpreadsheetId,
   getServiceAccountEmail,

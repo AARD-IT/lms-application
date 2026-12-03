@@ -129,7 +129,7 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
   const handleAuthorizeCategory = async (e) => {
     e.preventDefault();
     if (!categoryModal.category || !PACKAGE_CATEGORIES[categoryModal.category]) {
-      setError('Please select Category A, Category B, or Category C.');
+      setError('Please select Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3).');
       return;
     }
 
@@ -286,7 +286,7 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
                 <Pill tone={statusInfo.tone}>{statusInfo.label}</Pill>
                 {assignedCategory && (
                   <Pill tone="blue">
-                    Category {assignedCategory.category} &bull; PIN {assignedCategory.pin}
+                    {assignedCategory.className || `Category ${assignedCategory.category}`} (Tier {assignedCategory.tier}) &bull; PIN {assignedCategory.pin}
                   </Pill>
                 )}
               </div>
@@ -419,10 +419,10 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
         </div>
       </Panel>
 
-      {/* 3-Category Assignment & Authorized Courses Section */}
+      {/* Class & Tier Access Assignment Section */}
       <Panel
-        title="3-Category Access Assignment"
-        description="Assign Category A, Category B, or Category C to authorize course access for this learner."
+        title="Class / Tier Access Authorization"
+        description="Assign Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3) to authorize course access for this learner."
       >
         <div className="space-y-5">
           {data?.packageName || assignedCategory ? (
@@ -434,7 +434,9 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
                       {assignedCategory?.name || data.packageName}
                     </h4>
                     {assignedCategory && (
-                      <Pill tone="blue">Category {assignedCategory.category} &bull; PIN: {assignedCategory.pin}</Pill>
+                      <Pill tone="blue">
+                        {assignedCategory.className || `Category ${assignedCategory.category}`} &bull; Tier {assignedCategory.tier} &bull; PIN: {assignedCategory.pin}
+                      </Pill>
                     )}
                   </div>
                   <p className="text-xs text-ink-600 mt-1">
@@ -485,9 +487,9 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
             <div className="rounded-2xl border border-dashed border-ink-200 p-8 text-center space-y-3">
               <KeyRound className="h-8 w-8 text-ink-400 mx-auto" />
               <div>
-                <h4 className="text-sm font-bold text-ink-900">No Category Authorized Yet</h4>
+                <h4 className="text-sm font-bold text-ink-900">No Class / Tier Authorized Yet</h4>
                 <p className="text-xs text-ink-500 mt-1 max-w-md mx-auto">
-                  Review the learner&apos;s payment details and select Category A, Category B, or Category C to authorize their course access.
+                  Review the learner&apos;s payment details and select Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3) to authorize their course access.
                 </p>
               </div>
               <Button variant="primary" size="sm" onClick={openCategoryModal}>
@@ -498,12 +500,12 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
         </div>
       </Panel>
 
-      {/* MODAL: Verify Payment & Authorize Category */}
+      {/* MODAL: Verify Payment & Authorize Class / Tier */}
       <Modal
         open={categoryModal.open}
         onClose={() => setCategoryModal({ ...categoryModal, open: false })}
-        title="Verify Payment & Authorize Category"
-        description="Confirm payment verification and select Category A, Category B, or Category C."
+        title="Verify Payment & Authorize Class / Tier"
+        description="Confirm payment verification and select Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3)."
       >
         <form onSubmit={handleAuthorizeCategory} className="space-y-5">
           <div>
@@ -608,11 +610,15 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
             </p>
             <p className="text-ink-600 leading-relaxed">
               This learner will only be able to activate and access courses belonging to{' '}
-              <strong>Category {categoryModal.category}</strong> using PIN{' '}
+              <strong>
+                {categories.find((c) => c.category === categoryModal.category)?.name ||
+                  `Category ${categoryModal.category}`}
+              </strong>{' '}
+              using PIN{' '}
               <strong className="font-mono">
                 {categories.find((c) => c.category === categoryModal.category)?.pin || '—'}
               </strong>
-              . Category PINs are managed securely on the server.
+              . Class eligibility and PINs are enforced securely on the server.
             </p>
           </div>
 

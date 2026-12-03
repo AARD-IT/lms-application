@@ -12,6 +12,7 @@ const { grantCourseAccess } = require('../services/enrolmentService');
 const packageService = require('../services/packageService');
 const activity = require('../services/activityService');
 const settingsService = require('../services/settingsService');
+const { verifyStudentClassEligibility } = require('../services/learnerSheetsSyncService');
 const {
   ACTIVATION_STATUS,
   PAYMENT_STATUS,
@@ -462,9 +463,9 @@ async function getFixedCategories(_req, res) {
 
 /**
  * POST /api/admin/activation/authorize-category
- * Admin reviews payment, marks it verified, selects fixed Category A, B, or C,
+ * Admin reviews payment, marks it verified, selects Class A (Tier 2), Class B (Tier 1), or Full LMS (Tier 3),
  * and authorizes the dynamically mapped courses for the learner.
- * Fixed PINs (A: 7314, B: 8625, C: 4957) are never generated, regenerated, or modified.
+ * Fixed PINs (Class A / Tier 2: 8625, Class B / Tier 1: 7314, Full LMS / Tier 3: 4957) are never generated, regenerated, or modified.
  */
 async function authorizeCategory(req, res, next) {
   try {
@@ -675,12 +676,12 @@ async function authorizeCategory(req, res, next) {
 /**
  * POST /api/admin/activation/generate-package-pin
  * Deprecated: Random per-learner PIN generation is permanently disabled.
- * Fixed 3-Category PINs (Category A: 7314, Category B: 8625, Category C: 4957) are used instead.
+ * Fixed PINs (Class A Tier 2: 8625, Class B Tier 1: 7314, Full LMS Tier 3: 4957) are used instead.
  */
 async function generatePackagePin(_req, res) {
   return res.status(410).json({
     error:
-      'Dynamic PIN generation is disabled. Use fixed Category A (7314), Category B (8625), or Category C (4957) authorization via /api/admin/activation/authorize-category.',
+      'Dynamic PIN generation is disabled. Use Class A (8625), Class B (7314), or Full LMS (4957) authorization via /api/admin/activation/authorize-category.',
     code: 'DYNAMIC_PIN_DEPRECATED',
   });
 }
@@ -691,7 +692,7 @@ async function generatePackagePin(_req, res) {
  */
 async function regeneratePackagePin(_req, res) {
   return res.status(410).json({
-    error: 'Fixed 3-Category PINs (7314, 8625, 4957) cannot be regenerated or modified.',
+    error: 'Fixed PINs (Class A: 8625, Class B: 7314, Full LMS: 4957) cannot be regenerated or modified.',
     code: 'DYNAMIC_PIN_DEPRECATED',
   });
 }
@@ -703,7 +704,7 @@ async function regeneratePackagePin(_req, res) {
 async function generatePin(_req, res) {
   return res.status(410).json({
     error:
-      'Dynamic PIN generation is disabled. Use fixed Category A (7314), Category B (8625), or Category C (4957) authorization via /api/admin/activation/authorize-category.',
+      'Dynamic PIN generation is disabled. Use Class A (8625), Class B (7314), or Full LMS (4957) authorization via /api/admin/activation/authorize-category.',
     code: 'DYNAMIC_PIN_DEPRECATED',
   });
 }
@@ -1063,11 +1064,13 @@ async function activateDevice(req, res, next) {
     const requestedPackageScope =
       rawCategory || rawPackageIdentifier ? resolveCategoryByInput(rawCategory || rawPackageIdentifier) : null;
 
-    // 7. Validate Category PIN securely on the backend (no waiting for manual Admin payment approval)
+    // 7. Validate PIN AND Class / Full-LMS Eligibility securely on the backend.
+    // Never grant access based on PIN alone.
     const submittedCategory = resolveCategoryByPin(pin);
     let isPinValid = false;
     let assignedCategory = null;
     let pinMismatchReason = '';
+    let eligibilityCheckResult = null;
 
     if (submittedCategory) {
       if (preAssignedCategory && preAssignedCategory.category !== submittedCategory.category) {
@@ -1104,6 +1107,47 @@ async function activateDevice(req, res, next) {
             : `Invalid activation PIN. Account locked for ${lockoutMinutes} minutes due to multiple failed attempts.`,
         code: 'INVALID_PIN',
       });
+    }
+
+    // 7b. Enforce Class Roster / Full LMS Eligibility (PIN alone is never sufficient)
+    if (assignedCategory && (assignedCategory.category === 'A' || assignedCategory.category === 'B')) {
+      try {
+        eligibilityCheckResult = await verifyStudentClassEligibility({
+          email: student.email,
+          categoryConfig: assignedCategory,
+          sheetsClient: req.app?.get?.('sheetsClient') || undefined,
+        });
+      } catch (rosterErr) {
+        return res.status(rosterErr.status || 503).json({
+          error: 'Unable to verify class eligibility from Google Sheets right now. Please contact administrator.',
+          detail: rosterErr.message,
+          code: rosterErr.code || 'CLASS_ROSTER_UNAVAILABLE',
+        });
+      }
+
+      if (!eligibilityCheckResult?.eligible) {
+        return res.status(403).json({
+          error: `Your account email (${student.email}) is not eligible for ${assignedCategory.className} (Tier ${assignedCategory.tier}) activation with this PIN.`,
+          code: 'CLASS_NOT_ELIGIBLE',
+        });
+      }
+    } else if (assignedCategory && (assignedCategory.category === 'C' || assignedCategory.isFullAccess)) {
+      const hasVerifiedFullLmsAuth =
+        activation.paymentStatus === 'verified' &&
+        (activation.pinCategory === 'C' || activation.packageIdentifier === 'full-lms');
+      const hasCompletedFullLmsEnrollment = Boolean(
+        await Enrollment.exists({
+          studentId: student._id,
+          packageIdentifier: 'full-lms',
+          status: 'completed',
+        })
+      );
+      if (!hasVerifiedFullLmsAuth && !hasCompletedFullLmsEnrollment && !student.fullAccess) {
+        return res.status(403).json({
+          error: 'Your account is not eligible for Full LMS PIN activation. Please enroll in the Full LMS Package or request Admin authorization.',
+          code: 'FULL_LMS_NOT_ELIGIBLE',
+        });
+      }
     }
 
     // 8. Dynamically resolve authorized courses from database according to the validated category
@@ -1269,6 +1313,9 @@ async function activateDevice(req, res, next) {
       student,
       deviceId: finalDeviceId,
       pinCategory: assignedCategory?.category || null,
+      className: assignedCategory?.className || null,
+      tier: assignedCategory?.tier || null,
+      packageIdentifier: assignedCategory?.packageIdentifier || updatedActivation.packageIdentifier || null,
       authorizedCourses: updatedActivation.authorizedCourses,
       activation: {
         status: updatedActivation.status,
@@ -1276,6 +1323,9 @@ async function activateDevice(req, res, next) {
         activatedAt: updatedActivation.activatedAt,
         deviceId: finalDeviceId,
         pinCategory: assignedCategory?.category || null,
+        className: assignedCategory?.className || null,
+        tier: assignedCategory?.tier || null,
+        packageIdentifier: assignedCategory?.packageIdentifier || updatedActivation.packageIdentifier || null,
       },
     });
   } catch (err) {

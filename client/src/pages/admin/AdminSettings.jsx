@@ -564,10 +564,9 @@ export default function AdminSettings() {
             <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-5 space-y-4">
               <div className="flex items-start justify-between gap-4">
                 <div>
-                  <h4 className="text-sm font-semibold text-ink-900">Fixed 3-Category Access PINs (Immutable)</h4>
+                  <h4 className="text-sm font-semibold text-ink-900">Class A / Class B / Full LMS Access PINs (Immutable)</h4>
                   <p className="text-xs text-ink-500 mt-0.5">
-                    Category PINs are permanently configured and cannot be regenerated, modified, or replaced.
-                    Learners can only activate a category after payment is verified and that category is authorized.
+                    PINs are permanently mapped to class eligibility: Class A students receive Tier 2, Class B students receive Tier 1, and eligible Full LMS learners receive Full LMS access.
                   </p>
                 </div>
                 <Pill tone="green">Fixed Config</Pill>
@@ -576,8 +575,13 @@ export default function AdminSettings() {
               <div className="grid gap-3 sm:grid-cols-3">
                 {adminCategories.map((cat) => (
                   <div key={cat.category} className="rounded-xl border border-ink-200 bg-white p-3.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-ink-900">Category {cat.category}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-bold text-ink-900 block">
+                          {cat.className || `Category ${cat.category}`}
+                        </span>
+                        <span className="text-[10.5px] font-semibold text-ink-500">Tier {cat.tier}</span>
+                      </div>
                       <span
                         className={`rounded-md px-2 py-0.5 font-mono text-sm font-bold ${
                           cat.category === 'C'

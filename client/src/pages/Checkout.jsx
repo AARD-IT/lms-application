@@ -466,7 +466,11 @@ export default function Checkout() {
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone="primary">Tier {fullLmsPkg?.tier || (isFullLms ? 3 : 1)} Package</Badge>
                   <Badge tone="success">
-                    Category {fullLmsPkg?.tier === 1 ? 'A' : fullLmsPkg?.tier === 2 ? 'B' : 'C'}
+                    {fullLmsPkg?.tier === 1
+                      ? 'Class B'
+                      : fullLmsPkg?.tier === 2
+                      ? 'Class A'
+                      : 'Full LMS'}
                   </Badge>
                 </div>
                 <h2 className="text-xl font-bold text-ink-900">{fullLmsPkg?.name || 'Programme Package'}</h2>

@@ -48,38 +48,63 @@ const ENROLLMENT_GATEWAYS = Object.freeze({
   FREE: 'free',
 });
 
+const TIER_TO_PACKAGE_IDENTIFIER = Object.freeze({
+  1: 'core-skills',
+  2: 'advanced-skills',
+  3: 'full-lms',
+});
+
+const classATier = Number(process.env.LMS_CLASS_A_TIER || 2);
+const classBTier = Number(process.env.LMS_CLASS_B_TIER || 1);
+const classAPin = String(process.env.LMS_CLASS_A_PIN || '8625').trim();
+const classBPin = String(process.env.LMS_CLASS_B_PIN || '7314').trim();
+const fullAccessPin = String(process.env.LMS_FULL_ACCESS_PIN || '4957').trim();
+
 /**
- * Predefined, immutable 3-Category Fixed PIN Access System.
- * PINs are permanent category access keys and must never be generated,
- * regenerated, or edited dynamically.
+ * Centralized Class A / Class B / Full LMS PIN & Tier configuration:
+ * - Class A (first spreadsheet tab) -> Tier 2 (Advanced Skills Package) using PIN 8625
+ * - Class B (second spreadsheet tab) -> Tier 1 (Core Skills Package) using PIN 7314
+ * - Full LMS eligible students -> Tier 3 (Full LMS Package) using PIN 4957
  */
 const FIXED_PIN_CATEGORIES = Object.freeze({
   A: Object.freeze({
     category: 'A',
-    pin: '7314',
-    packageIdentifier: 'core-skills',
-    tier: 1,
-    name: 'Category A – Core Skills Package',
-    packageName: 'Core Skills Package – Tier 1',
-    accessSummary: 'Python for Data Analytics, SQL, Power BI',
-    isFullAccess: false,
-  }),
-  B: Object.freeze({
-    category: 'B',
-    pin: '8625',
-    packageIdentifier: 'advanced-skills',
-    tier: 2,
-    name: 'Category B – Advanced Skills Package',
+    className: 'Class A',
+    pin: classAPin,
+    packageIdentifier: TIER_TO_PACKAGE_IDENTIFIER[classATier] || 'advanced-skills',
+    tier: classATier,
+    sheetTabEnv: 'LMS_CLASS_A_TAB',
+    sheetTabName: String(process.env.LMS_CLASS_A_TAB || 'Class A').trim(),
+    sheetTabIndex: 0,
+    name: 'Class A – Advanced Skills Package (Tier 2)',
     packageName: 'Advanced Skills Package – Tier 2',
     accessSummary: 'Python for Data Analytics, SQL, Power BI, Statistics, Workshop',
     isFullAccess: false,
   }),
+  B: Object.freeze({
+    category: 'B',
+    className: 'Class B',
+    pin: classBPin,
+    packageIdentifier: TIER_TO_PACKAGE_IDENTIFIER[classBTier] || 'core-skills',
+    tier: classBTier,
+    sheetTabEnv: 'LMS_CLASS_B_TAB',
+    sheetTabName: String(process.env.LMS_CLASS_B_TAB || 'Class B').trim(),
+    sheetTabIndex: 1,
+    name: 'Class B – Core Skills Package (Tier 1)',
+    packageName: 'Core Skills Package – Tier 1',
+    accessSummary: 'Python for Data Analytics, SQL, Power BI',
+    isFullAccess: false,
+  }),
   C: Object.freeze({
     category: 'C',
-    pin: '4957',
+    className: 'Full LMS',
+    pin: fullAccessPin,
     packageIdentifier: 'full-lms',
     tier: 3,
-    name: 'Category C – Full LMS Package',
+    sheetTabEnv: null,
+    sheetTabName: null,
+    sheetTabIndex: null,
+    name: 'Full LMS Package – Tier 3',
     packageName: 'Full LMS Package – Tier 3',
     accessSummary: 'Full LMS Access (Python, SQL, Power BI, Statistics, Workshop, Data Science, Generative AI)',
     isFullAccess: true,
@@ -102,8 +127,13 @@ function resolveCategoryByInput(value) {
       (c) =>
         c.packageIdentifier === lower ||
         c.pin === lower ||
+        c.className.toLowerCase() === lower ||
+        `tier ${c.tier}` === lower ||
+        `tier_${c.tier}` === lower ||
         `category_${c.category.toLowerCase()}` === lower ||
-        `category ${c.category.toLowerCase()}` === lower
+        `category ${c.category.toLowerCase()}` === lower ||
+        `class_${c.category.toLowerCase()}` === lower ||
+        `class ${c.category.toLowerCase()}` === lower
     ) || null
   );
 }

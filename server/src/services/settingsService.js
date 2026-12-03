@@ -309,7 +309,7 @@ async function update(patch, userId) {
   if (patch.activation) {
     if (patch.activation.defaultPin !== undefined && String(patch.activation.defaultPin).trim() !== '') {
       throw badRequest(
-        'Fixed 3-Category PINs (Category A: 7314, Category B: 8625, Category C: 4957) are permanent and cannot be modified.'
+        'Fixed PINs (Class A Tier 2: 8625, Class B Tier 1: 7314, Full LMS Tier 3: 4957) are permanent and cannot be modified.'
       );
     }
     delete patch.activation.defaultPin;
