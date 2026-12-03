@@ -162,5 +162,6 @@ userSchema.set('toJSON', {
 
 const User = mongoose.model('User', userSchema);
 User.ADMIN_ROLES = ADMIN_ROLES;
+User.ALLOWED_ADMIN_ROLES = ALLOWED_ADMIN_ROLES;
 
 module.exports = User;
