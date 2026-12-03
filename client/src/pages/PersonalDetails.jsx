@@ -348,16 +348,12 @@ export default function PersonalDetails() {
                 <h2 className="text-xl font-bold text-slate-900">
                   {activationData?.isActivated
                     ? 'Course Package Activated!'
-                    : activationData?.status === 'pin_generated'
-                    ? 'Activation PIN Ready!'
-                    : 'Profile & Documents Submitted Successfully!'}
+                    : 'Onboarding Profile Submitted Successfully!'}
                 </h2>
                 <p className="text-sm text-slate-600 leading-relaxed">
                   {activationData?.isActivated
                     ? 'Your device is authenticated and your course package is unlocked. You can start learning immediately.'
-                    : activationData?.status === 'pin_generated'
-                    ? 'Your payment has been verified and your 4-digit activation PIN was delivered to your LMS Notifications.'
-                    : 'Your onboarding information has been recorded. You can now explore packages, enroll directly, or activate your account with your 4-digit category PIN.'}
+                    : 'Your onboarding information has been recorded. You can now explore packages, enroll directly, or activate your account with your assigned category PIN.'}
                 </p>
               </div>
             </div>
@@ -473,9 +469,7 @@ export default function PersonalDetails() {
               <p className="text-xs text-slate-600 leading-relaxed">
                 {activationData?.isActivated
                   ? 'Your courses and learning resources are unlocked. Click "Go to My Courses" below to access your curriculum.'
-                  : activationData?.status === 'pin_generated'
-                  ? 'Your 4-digit activation PIN is available in your LMS Notifications. Click "Enter Activation PIN" to complete device activation.'
-                  : 'Once the Administrator verifies your payment and assigns your course package (Core Skills, Advanced Skills, or Full LMS), you will receive an LMS notification containing your individual 4-digit activation PIN.'}
+                  : 'Browse Courses to select a programme package or activate your eligible course tier using your 4-digit category PIN.'}
               </p>
             </div>
 

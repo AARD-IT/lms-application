@@ -111,6 +111,15 @@ const userSchema = new mongoose.Schema(
     // When a login occurs on another device/browser, this is updated,
     // invalidating any previous session.
     currentSessionId: { type: String, default: null, index: true },
+
+    // Distinguishes pre-cutoff legacy accounts from newly registered learners
+    // using automated Google Sheets + category PIN activation.
+    activationWorkflow: {
+      type: String,
+      enum: ['legacy', 'category_pin'],
+      default: 'legacy',
+      index: true,
+    },
   },
   { timestamps: true }
 );

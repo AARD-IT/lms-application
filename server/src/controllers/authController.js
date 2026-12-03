@@ -57,6 +57,7 @@ async function register(req, res, next) {
       phone: String(phone || '').trim().slice(0, 20),
       lastLoginAt: new Date(),
       currentSessionId: sessionId,
+      activationWorkflow: 'category_pin',
     });
     await user.save();
 
@@ -67,6 +68,7 @@ async function register(req, res, next) {
         $setOnInsert: {
           studentId: user._id,
           email: user.email,
+          activationWorkflow: 'category_pin',
           paymentStatus: 'pending',
           status: 'payment_pending',
           isActivated: false,
@@ -369,6 +371,7 @@ async function completeProfile(req, res, next) {
         $setOnInsert: {
           studentId: req.user._id,
           email: req.user.email,
+          activationWorkflow: req.user.activationWorkflow || 'category_pin',
           status: 'payment_pending',
           paymentStatus: 'pending',
         },
@@ -381,7 +384,7 @@ async function completeProfile(req, res, next) {
       {
         type: 'learner_registered',
         title: 'New Learner Onboarding Submitted',
-        message: `${req.user.name} (${req.user.email}) submitted comprehensive onboarding profile. Payment verification pending.`,
+        message: `${req.user.name} (${req.user.email}) submitted comprehensive onboarding profile.`,
         link: `/admin/learners/${req.user._id}?tab=profile`,
       },
       { setting: 'admin.learnerRegistered' }
@@ -393,7 +396,7 @@ async function completeProfile(req, res, next) {
     });
 
     res.json({
-      message: 'Comprehensive profile saved successfully. Please wait for payment verification and activation PIN.',
+      message: 'Comprehensive profile saved successfully. You can now activate your eligible course category or enroll in a package.',
       student: req.user,
     });
   } catch (err) {

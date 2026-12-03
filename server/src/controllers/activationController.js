@@ -7,7 +7,7 @@ const Course = require('../models/Course');
 const CourseAccess = require('../models/CourseAccess');
 const Enrollment = require('../models/Enrollment');
 const Notification = require('../models/Notification');
-const { sendActivationPinEmail, sendActivationResetEmail, sendActivationRevokedEmail } = require('../services/activationEmailService');
+const { sendActivationResetEmail, sendActivationRevokedEmail } = require('../services/activationEmailService');
 const { grantCourseAccess } = require('../services/enrolmentService');
 const packageService = require('../services/packageService');
 const activity = require('../services/activityService');
@@ -78,7 +78,7 @@ async function getStudentActivation(req, res, next) {
     }
 
     const student = await User.findById(studentId).select(
-      'name email phone city education headline bio profileCompleted onboardingSubmittedAt status lastLoginAt'
+      'name email phone city education headline bio profileCompleted onboardingSubmittedAt status lastLoginAt activationWorkflow createdAt'
     );
     if (!student) {
       return res.status(404).json({ error: 'Student not found' });
@@ -1064,11 +1064,16 @@ async function activateDevice(req, res, next) {
     const requestedPackageScope =
       rawCategory || rawPackageIdentifier ? resolveCategoryByInput(rawCategory || rawPackageIdentifier) : null;
 
-    // 7. Validate PIN AND Class / Full-LMS Eligibility securely on the backend.
+    const isLegacyLearner =
+      student.activationWorkflow !== 'category_pin' ||
+      activation.activationWorkflow !== 'category_pin';
+
+    // 7. Validate PIN AND Class / Full-LMS / Legacy Eligibility securely on the backend.
     // Never grant access based on PIN alone.
     const submittedCategory = resolveCategoryByPin(pin);
     let isPinValid = false;
     let assignedCategory = null;
+    let usedLegacyIndividualPin = false;
     let pinMismatchReason = '';
     let eligibilityCheckResult = null;
 
@@ -1083,10 +1088,14 @@ async function activateDevice(req, res, next) {
         isPinValid = true;
         assignedCategory = submittedCategory;
       }
-    } else if (activation.pinHash && activation.pinSalt) {
-      // Legacy compatibility for pre-existing per-learner hashed PIN records
+    } else if (isLegacyLearner && activation.pinHash && activation.pinSalt) {
+      // Backward compatibility strictly for pre-existing legacy learners who already
+      // received a hashed individual PIN before manual PIN generation was disabled.
       isPinValid = verifyPinHash(pin, activation.pinSalt, activation.pinHash);
-      assignedCategory = preAssignedCategory;
+      if (isPinValid) {
+        usedLegacyIndividualPin = true;
+        assignedCategory = preAssignedCategory;
+      }
     }
 
     if (!isPinValid) {
@@ -1109,8 +1118,9 @@ async function activateDevice(req, res, next) {
       });
     }
 
-    // 7b. Enforce Class Roster / Full LMS Eligibility (PIN alone is never sufficient)
-    if (assignedCategory && (assignedCategory.category === 'A' || assignedCategory.category === 'B')) {
+    // 7b. Enforce Class Roster / Full LMS Eligibility (PIN alone is never sufficient;
+    // existing legacy individual-PIN records honor their already-issued pre-cutoff authorization)
+    if (!usedLegacyIndividualPin && assignedCategory && (assignedCategory.category === 'A' || assignedCategory.category === 'B')) {
       try {
         eligibilityCheckResult = await verifyStudentClassEligibility({
           email: student.email,
@@ -1131,7 +1141,7 @@ async function activateDevice(req, res, next) {
           code: 'CLASS_NOT_ELIGIBLE',
         });
       }
-    } else if (assignedCategory && (assignedCategory.category === 'C' || assignedCategory.isFullAccess)) {
+    } else if (!usedLegacyIndividualPin && assignedCategory && (assignedCategory.category === 'C' || assignedCategory.isFullAccess)) {
       const hasVerifiedFullLmsAuth =
         activation.paymentStatus === 'verified' &&
         (activation.pinCategory === 'C' || activation.packageIdentifier === 'full-lms');
@@ -1151,10 +1161,16 @@ async function activateDevice(req, res, next) {
     }
 
     // 8. Dynamically resolve authorized courses from database according to the validated category
+    // or preserve legacy learner's existing authorized courses if activated with legacy individual PIN
     let resolvedCourseIds = [];
     let resolvedPkg = null;
 
-    if (assignedCategory) {
+    if (usedLegacyIndividualPin && activation.authorizedCourses?.length > 0) {
+      resolvedCourseIds = activation.authorizedCourses;
+      if (assignedCategory) {
+        resolvedPkg = await packageService.getPackageByIdOrIdentifier(assignedCategory.packageIdentifier);
+      }
+    } else if (assignedCategory) {
       const categoryCourses = await packageService.resolveCoursesForCategory(assignedCategory.category);
       resolvedCourseIds = categoryCourses.map((c) => c._id);
       resolvedPkg = await packageService.getPackageByIdOrIdentifier(assignedCategory.packageIdentifier);
@@ -1385,6 +1401,12 @@ async function getActivationStatus(req, res, next) {
       paymentStatus,
       isActivated,
       profileCompleted: Boolean(student.profileCompleted),
+      activationWorkflow: student.activationWorkflow || activation?.activationWorkflow || 'legacy',
+      hasLegacyPin: Boolean(
+        activation?.pinHash || activation?.pinCreatedAt || activation?.status === 'pin_generated'
+      ),
+      pinCreatedAt: activation?.pinCreatedAt || null,
+      pinConsumedAt: activation?.pinConsumedAt || null,
       activatedAt: activation?.activatedAt || null,
       isCurrentDevice,
       pinCategory: activation?.pinCategory || null,
