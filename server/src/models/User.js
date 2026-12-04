@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
-const { USER_ROLES, ADMIN_ROLES } = require('../constants');
+const { USER_ROLES, ADMIN_ROLES, SESSION_STALE_MS } = require('../constants');
 
 /**
  * Staff permissions within the admin panel. Every staff account has
@@ -107,10 +107,12 @@ const userSchema = new mongoose.Schema(
     lockUntil: { type: Date },
 
     // --- single-device session tracking ------------------------------------
-    // Holds the unique identifier of the user's active session.
-    // When a login occurs on another device/browser, this is updated,
-    // invalidating any previous session.
+    // Holds the unique identifier of the user's active session & bound device.
+    // Releasing on logout or stale/expiry allows switching to another device.
     currentSessionId: { type: String, default: null, index: true },
+    activeDeviceId: { type: String, default: null, index: true },
+    sessionExpiresAt: { type: Date, default: null },
+    lastActivityAt: { type: Date, default: null },
 
     // Distinguishes pre-cutoff legacy accounts from newly registered learners
     // using automated Google Sheets + category PIN activation.
@@ -161,6 +163,8 @@ userSchema.set('toJSON', {
     delete ret.lockUntil;
     delete ret.passwordChangedAt;
     delete ret.currentSessionId;
+    delete ret.activeDeviceId;
+    delete ret.sessionExpiresAt;
     if (ret.role === 'admin') ret.adminRole = ret.adminRole || 'super_admin';
     // Map _id to id to match the expected frontend shape for 'student'
     ret.id = ret._id;
@@ -172,5 +176,79 @@ userSchema.set('toJSON', {
 const User = mongoose.model('User', userSchema);
 User.ADMIN_ROLES = ADMIN_ROLES;
 User.ALLOWED_ADMIN_ROLES = ALLOWED_ADMIN_ROLES;
+
+/**
+ * Safely clears expired or stale learner session/device locks without altering
+ * activation status, course access, enrollments, progress, or certificates.
+ */
+User.recoverStaleSessions = async function recoverStaleSessions() {
+  const now = new Date();
+  const staleCutoff = new Date(now.getTime() - SESSION_STALE_MS);
+
+  const staleLearners = await User.find({
+    role: 'student',
+    currentSessionId: { $ne: null },
+    $or: [
+      { sessionExpiresAt: { $lte: now } },
+      { lastActivityAt: { $lte: staleCutoff } },
+      {
+        $and: [
+          { $or: [{ lastActivityAt: null }, { lastActivityAt: { $exists: false } }] },
+          {
+            $or: [
+              { lastLoginAt: null },
+              { lastLoginAt: { $exists: false } },
+              { lastLoginAt: { $lte: staleCutoff } },
+            ],
+          },
+        ],
+      },
+    ],
+  })
+    .select('_id')
+    .lean();
+
+  const staleIds = staleLearners.map((u) => u._id);
+  if (staleIds.length > 0) {
+    await User.updateMany(
+      { _id: { $in: staleIds } },
+      {
+        $set: {
+          currentSessionId: null,
+          activeDeviceId: null,
+          sessionExpiresAt: null,
+          lastActivityAt: null,
+        },
+      }
+    );
+  }
+
+  // Also release any DeviceActivation device bindings whose learner already has no active session
+  const DeviceActivation = mongoose.models.DeviceActivation;
+  let releasedBindings = 0;
+  if (DeviceActivation) {
+    const loggedOutLearners = await User.find({
+      role: 'student',
+      $or: [{ currentSessionId: null }, { currentSessionId: { $exists: false } }],
+    })
+      .select('_id')
+      .lean();
+    if (loggedOutLearners.length > 0) {
+      const releaseRes = await DeviceActivation.updateMany(
+        {
+          studentId: { $in: loggedOutLearners.map((u) => u._id) },
+          $or: [
+            { activationDeviceId: { $ne: null } },
+            { activationSessionId: { $ne: null } },
+          ],
+        },
+        { $set: { activationDeviceId: null, activationSessionId: null } }
+      );
+      releasedBindings = releaseRes.modifiedCount || 0;
+    }
+  }
+
+  return { clearedStaleUsers: staleIds.length, releasedBindings };
+};
 
 module.exports = User;

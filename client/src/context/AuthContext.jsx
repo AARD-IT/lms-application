@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import * as authApi from '../api/client';
 import { checkSession, getMe, setAuthToken, setUnauthorizedHandler, updateMe } from '../api/client';
 
@@ -32,6 +33,7 @@ function writeStoredSession(session) {
 }
 
 export function AuthProvider({ children }) {
+  const navigate = useNavigate();
   const [session, setSession] = useState(() => readStoredSession());
   const [initialising, setInitialising] = useState(true);
 
@@ -107,12 +109,25 @@ export function AuthProvider({ children }) {
     [establish]
   );
 
-  const signOut = useCallback(() => {
-    authApi.logout().catch(() => {});
-    setAuthToken(null);
-    setSession(null);
-    writeStoredSession(null);
-  }, []);
+  const signOut = useCallback(async () => {
+    try {
+      await authApi.logout();
+    } catch {
+      // Proceed with local teardown even if offline or token already expired
+    } finally {
+      try {
+        sessionStorage.removeItem('lms.session_terminated_message');
+      } catch {
+        // ignore in restricted environments
+      }
+      setAuthToken(null);
+      setSession(null);
+      writeStoredSession(null);
+      if (!window.location.pathname.startsWith('/login')) {
+        navigate('/login', { replace: true });
+      }
+    }
+  }, [navigate]);
 
   /**
    * Called when a session is invalidated because the user logged in on another device/browser.

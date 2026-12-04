@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getCourseLessons, getCourses, toErrorMessage } from '../api/client';
 
 const HOUR = 3600;
@@ -17,6 +17,9 @@ export default function useLearningData() {
   const [lessonsByCourse, setLessonsByCourse] = useState({});
   const [status, setStatus] = useState('loading');
   const [error, setError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const reload = useCallback(() => setReloadTick((t) => t + 1), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -51,7 +54,7 @@ export default function useLearningData() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadTick]);
 
   const derived = useMemo(() => {
     const allLessons = courses.flatMap((course) =>
@@ -114,5 +117,5 @@ export default function useLearningData() {
     };
   }, [courses, lessonsByCourse]);
 
-  return { courses, status, error, ...derived };
+  return { courses, status, error, reload, ...derived };
 }

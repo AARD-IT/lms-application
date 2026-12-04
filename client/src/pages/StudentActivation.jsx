@@ -373,7 +373,7 @@ export default function StudentActivation() {
               <span className="font-semibold block text-primary-900 mb-0.5">
                 First Device Binding Rule
               </span>
-              This PIN can only be used once for first-time activation. Once activated, access is bound to this device (System A). The PIN cannot be reused on a secondary computer or phone.
+              Once activated, your course access is protected by single-device session enforcement. Always log out properly before signing in on another device or browser.
             </div>
           </div>
         </div>

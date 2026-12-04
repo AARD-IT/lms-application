@@ -6,7 +6,16 @@ const activity = require('../services/activityService');
 const mailService = require('../services/mailService');
 const settingsService = require('../services/settingsService');
 const { notifyAdmins } = require('../services/notificationService');
-const { notifySessionTerminated } = require('../services/socketService');
+const {
+  notifySessionTerminated,
+  hasLiveSocketForSession,
+  disconnectUserSockets,
+} = require('../services/socketService');
+const {
+  isUserSessionCurrentlyActive,
+  buildSessionClaimFilter,
+} = require('../middleware/authMiddleware');
+const { SESSION_TTL_MS } = require('../constants');
 const { syncLearnerProfileToSheets } = require('../services/learnerSheetsSyncService');
 const { appUrl } = require('../utils/url');
 
@@ -48,6 +57,8 @@ async function register(req, res, next) {
     }
 
     const sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
+    const clientDeviceId = String(req.headers['x-device-id'] || req.body?.deviceId || '').trim() || null;
+    const now = new Date();
 
     // Only name/email/password/phone are taken from the body — never `role`.
     const user = new User({
@@ -55,7 +66,10 @@ async function register(req, res, next) {
       email,
       password,
       phone: String(phone || '').trim().slice(0, 20),
-      lastLoginAt: new Date(),
+      lastLoginAt: now,
+      lastActivityAt: now,
+      sessionExpiresAt: new Date(now.getTime() + SESSION_TTL_MS),
+      activeDeviceId: clientDeviceId,
       currentSessionId: sessionId,
       activationWorkflow: 'category_pin',
     });
@@ -149,54 +163,102 @@ async function login(req, res, next) {
       return res.status(403).json({ error: 'Your account is suspended. Please contact support.' });
     }
 
-    // Check device activation restriction: if user is a student,
-    // enforce one-time PIN first device activation and prevent multi-device logins.
+    // Single-device login enforcement for learners:
+    // Allow login on the same device or after explicit logout / expired / stale session;
+    // block another device while an active session is open without disrupting the active device.
+    const clientDeviceId = String(req.headers['x-device-id'] || req.body?.deviceId || '').trim() || null;
+    const now = new Date();
+    const sessionExpiresAt = new Date(now.getTime() + SESSION_TTL_MS);
+    const sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
     let isActivated = false;
+    let responseUser = user;
+
     if (user.role !== 'admin') {
       const activation = await DeviceActivation.findOne({ studentId: user._id });
       isActivated = Boolean(activation?.isActivated && activation.status === 'activated');
 
-      // If already activated, enforce single primary device binding (System B rejection)
-      if (isActivated) {
-        const clientDeviceId = req.headers['x-device-id'] || req.body?.deviceId;
-        if (clientDeviceId && activation.activationDeviceId && clientDeviceId !== activation.activationDeviceId) {
-          // Reject System B without disrupting System A's session or login state
-          return res.status(403).json({
-            error:
-              'This account has already been activated on another device. Multi-device access is restricted. Please access your courses from your activated device, or contact the administrator to reset your activation.',
-            code: 'ALREADY_ACTIVATED_ON_OTHER_DEVICE',
-          });
-        }
+      const liveSocket = hasLiveSocketForSession(user._id, user.currentSessionId);
+      const hasActiveSession = isUserSessionCurrentlyActive(user, liveSocket, now);
+      const boundDeviceId =
+        user.activeDeviceId || (hasActiveSession ? activation?.activationDeviceId : null);
+      const isSameDevice = Boolean(clientDeviceId && boundDeviceId && clientDeviceId === boundDeviceId);
+
+      const sessionConflictPayload = () => ({
+        error: isActivated
+          ? 'This account is currently active on another device. Please log out from your active device first, or contact the administrator if you need a session reset.'
+          : 'This account is currently signed in on another device. Please log out from that device first before signing in here.',
+        code: isActivated ? 'ALREADY_ACTIVATED_ON_OTHER_DEVICE' : 'ACTIVE_SESSION_EXISTS',
+      });
+
+      if (hasActiveSession && !isSameDevice) {
+        return res.status(403).json(sessionConflictPayload());
       }
+
+      const claimed = await User.findOneAndUpdate(
+        buildSessionClaimFilter(user._id, clientDeviceId, now),
+        {
+          $set: {
+            currentSessionId: sessionId,
+            activeDeviceId: clientDeviceId || boundDeviceId || null,
+            lastActivityAt: now,
+            sessionExpiresAt,
+            failedLoginAttempts: 0,
+            lastLoginAt: now,
+          },
+          $unset: { lockUntil: '' },
+        },
+        { new: true }
+      );
+
+      if (!claimed) {
+        return res.status(403).json(sessionConflictPayload());
+      }
+
+      responseUser = claimed;
+
+      if (isActivated && activation) {
+        await DeviceActivation.updateOne(
+          { _id: activation._id },
+          {
+            $set: {
+              activationDeviceId: clientDeviceId || activation.activationDeviceId || null,
+              activationSessionId: sessionId,
+              'deviceInfo.lastSeenAt': now,
+            },
+          }
+        );
+      }
+
+      // Disconnect any leftover stale sockets belonging to prior sessions for this user
+      notifySessionTerminated(user._id, sessionId);
+    } else {
+      user.currentSessionId = sessionId;
+      user.activeDeviceId = clientDeviceId;
+      user.lastActivityAt = now;
+      user.sessionExpiresAt = sessionExpiresAt;
+      user.failedLoginAttempts = 0;
+      user.lockUntil = undefined;
+      user.lastLoginAt = now;
+      await user.save();
+
+      notifySessionTerminated(user._id, sessionId);
     }
 
-    // Generate a new unique session identifier for single-device login enforcement.
-    // Any prior session from another device/browser will be rejected and disconnected.
-    const sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
-    user.currentSessionId = sessionId;
-    user.failedLoginAttempts = 0;
-    user.lockUntil = undefined;
-    user.lastLoginAt = new Date();
-    await user.save();
-
-    // Invalidate existing sessions/sockets for this user on other devices
-    notifySessionTerminated(user._id, sessionId);
-
-    if (user.role === 'admin') {
+    if (responseUser.role === 'admin') {
       await activity.log(
-        { user, ip: req.ip },
+        { user: responseUser, ip: req.ip },
         {
           category: 'security',
           action: 'auth.admin_login',
-          summary: `${user.name} signed in to the admin panel`,
+          summary: `${responseUser.name} signed in to the admin panel`,
           entityType: 'user',
-          entityId: user._id,
+          entityId: responseUser._id,
         }
       );
     }
 
-    const token = generateToken(user, sessionId);
-    res.json({ student: user, token, isActivated });
+    const token = generateToken(responseUser, sessionId);
+    res.json({ student: responseUser, token, isActivated, deviceId: responseUser.activeDeviceId || clientDeviceId });
   } catch (err) {
     next(err);
   }
@@ -647,10 +709,44 @@ function escapeHtml(value) {
 
 async function logout(req, res) {
   try {
-    // If authenticated and this session is the active session, clear it on the server
-    if (req.user && req.sessionId && req.user.currentSessionId === req.sessionId) {
-      req.user.currentSessionId = null;
-      await req.user.save();
+    if (req.user && req.sessionId) {
+      const clientDeviceId =
+        String(req.headers['x-device-id'] || req.body?.deviceId || '').trim() || null;
+
+      // Prevent releasing an active session from a mismatched device
+      if (req.user.activeDeviceId && clientDeviceId && req.user.activeDeviceId !== clientDeviceId) {
+        return res.status(403).json({
+          error: 'You can only log out from the currently active device.',
+          code: 'DEVICE_MISMATCH',
+        });
+      }
+
+      const released = await User.findOneAndUpdate(
+        { _id: req.user._id, currentSessionId: req.sessionId },
+        {
+          $set: {
+            currentSessionId: null,
+            activeDeviceId: null,
+            sessionExpiresAt: null,
+            lastActivityAt: null,
+          },
+        },
+        { new: true }
+      );
+
+      if (released) {
+        // Release active session/device lock while preserving activation, category PIN, and course grants
+        await DeviceActivation.updateOne(
+          { studentId: req.user._id },
+          {
+            $set: {
+              activationDeviceId: null,
+              activationSessionId: null,
+            },
+          }
+        );
+        disconnectUserSockets(req.user._id, req.sessionId);
+      }
     }
   } catch (err) {
     console.error('[auth] error invalidating session on logout:', err.message);
@@ -660,7 +756,12 @@ async function logout(req, res) {
 
 /** GET /api/auth/session — returns active session status under requireAuth */
 async function checkSession(req, res) {
-  res.json({ valid: true, sessionId: req.sessionId });
+  res.json({
+    valid: true,
+    sessionId: req.sessionId,
+    activeDeviceId: req.user?.activeDeviceId || null,
+    expiresAt: req.user?.sessionExpiresAt || null,
+  });
 }
 
 module.exports = {

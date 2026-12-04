@@ -74,6 +74,41 @@ function initSocket(httpServer, isOriginAllowed) {
 }
 
 /**
+ * Returns true if the user currently has an active, connected Socket.IO client
+ * for the given sessionId (or any socket when sessionId is omitted).
+ */
+function hasLiveSocketForSession(userId, sessionId = null) {
+  if (!io || !userId) return false;
+  const room = userRoom(userId);
+  const roomSockets = io.sockets.adapter.rooms.get(room);
+  if (!roomSockets) return false;
+  for (const socketId of roomSockets) {
+    const s = io.sockets.sockets.get(socketId);
+    if (s && s.connected && (!sessionId || s.sessionId === sessionId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Disconnects sockets for a user cleanly (e.g. normal logout or admin reset)
+ * without emitting a "logged in on another device" warning.
+ */
+function disconnectUserSockets(userId, sessionId = null) {
+  if (!io || !userId) return;
+  const room = userRoom(userId);
+  const roomSockets = io.sockets.adapter.rooms.get(room);
+  if (!roomSockets) return;
+  for (const socketId of Array.from(roomSockets)) {
+    const s = io.sockets.sockets.get(socketId);
+    if (s && (!sessionId || s.sessionId === sessionId)) {
+      s.disconnect(true);
+    }
+  }
+}
+
+/**
  * Notifies existing connected sockets for this user that their session was terminated
  * due to a login on another device, then forcefully disconnects those sockets.
  */
@@ -114,4 +149,12 @@ function emitToAll(payload) {
   io.emit('notification', payload);
 }
 
-module.exports = { initSocket, emitToUser, emitToUsers, emitToAll, notifySessionTerminated };
+module.exports = {
+  initSocket,
+  emitToUser,
+  emitToUsers,
+  emitToAll,
+  notifySessionTerminated,
+  hasLiveSocketForSession,
+  disconnectUserSockets,
+};
