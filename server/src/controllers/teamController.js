@@ -1,3 +1,5 @@
+const crypto = require('crypto');
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const activity = require('../services/activityService');
 const { temporaryPassword } = require('./learnerController');
@@ -23,23 +25,52 @@ const ALLOWED_ADMIN_ROLES = Object.freeze(
 const isValidAdminRole = (role) => typeof role === 'string' && ALLOWED_ADMIN_ROLES.includes(role);
 const normaliseEmail = (value) => String(value || '').trim().toLowerCase();
 
-/** Refuses a change that would leave the platform without an active super admin. */
+const PROTECTED_ADMIN_EMAILS = new Set(
+  [
+    'analyticsavenue@gmail.com',
+    process.env.ADMIN_EMAIL || '',
+    ...(process.env.PROTECTED_ADMIN_EMAILS || '').split(','),
+  ]
+    .map(normaliseEmail)
+    .filter(Boolean)
+);
+
+function isProtectedSystemAdmin(member) {
+  return Boolean(member && PROTECTED_ADMIN_EMAILS.has(normaliseEmail(member.email)));
+}
+
+/** Refuses a change or deletion that would leave the platform without an active super admin. */
 async function wouldOrphan(member, next) {
-  const losingSuper =
+  const isActiveSuper =
     member.staffRole() === 'super_admin' &&
     member.status !== 'suspended' &&
-    ((next.adminRole !== undefined && next.adminRole !== 'super_admin') || next.status === 'suspended');
+    member.status !== 'deleted';
+  const losingSuper =
+    isActiveSuper &&
+    ((next.adminRole !== undefined && next.adminRole !== 'super_admin') ||
+      next.status === 'suspended' ||
+      next.status === 'deleted');
   if (!losingSuper) return false;
 
-  const supers = await User.find({ role: 'admin', status: { $ne: 'suspended' } });
+  const supers = await User.find({
+    role: 'admin',
+    status: { $nin: ['suspended', 'deleted'] },
+  });
   return supers.filter((u) => u.staffRole() === 'super_admin').length <= 1;
 }
 
 /** GET /api/admin/team */
 async function listTeam(_req, res, next) {
   try {
-    const team = await User.find({ role: 'admin' }).sort({ createdAt: 1 });
-    res.json(team);
+    const team = await User.find({ role: 'admin', status: { $ne: 'deleted' } }).sort({
+      createdAt: 1,
+    });
+    res.json(
+      team.map((member) => ({
+        ...member.toJSON(),
+        isProtected: isProtectedSystemAdmin(member),
+      }))
+    );
   } catch (err) {
     next(err);
   }
@@ -88,7 +119,10 @@ async function addMember(req, res, next) {
 /** PATCH /api/admin/team/:id  body: { adminRole?, status? } */
 async function updateMember(req, res, next) {
   try {
-    const member = await User.findOne({ _id: req.params.id, role: 'admin' });
+    if (!req.params.id || !mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Valid team member ID is required' });
+    }
+    const member = await User.findOne({ _id: req.params.id, role: 'admin', status: { $ne: 'deleted' } });
     if (!member) return res.status(404).json({ error: 'Team member not found' });
 
     const { adminRole, status } = req.body || {};
@@ -132,4 +166,98 @@ async function updateMember(req, res, next) {
   }
 }
 
-module.exports = { listTeam, addMember, updateMember, ROLE_LABEL };
+/**
+ * DELETE /api/admin/team/:id
+ * Soft-deletes an unwanted admin account while terminating all sessions,
+ * scrambling credentials, freeing the email, and preserving audit history.
+ * Strictly restricted to Super Admins with self/last-super-admin/system guards.
+ */
+async function deleteMember(req, res, next) {
+  try {
+    if (!req.user || req.user.role !== 'admin' || req.user.staffRole() !== 'super_admin') {
+      return res.status(403).json({ error: 'Only a Super Admin can delete admin accounts.' });
+    }
+
+    const { id } = req.params;
+    if (!id || !mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ error: 'Valid admin ID is required.' });
+    }
+
+    const member = await User.findById(id);
+    if (!member || member.status === 'deleted') {
+      return res.status(404).json({ error: 'Admin account not found.' });
+    }
+
+    if (member.role !== 'admin') {
+      return res.status(403).json({
+        error: 'Learner accounts cannot be deleted through Team & Roles management.',
+      });
+    }
+
+    if (String(member._id) === String(req.user._id)) {
+      return res.status(400).json({
+        error: 'You cannot delete your own currently logged-in account.',
+      });
+    }
+
+    if (isProtectedSystemAdmin(member)) {
+      return res.status(403).json({
+        error: 'This protected system Admin account cannot be deleted.',
+      });
+    }
+
+    if (await wouldOrphan(member, { status: 'deleted' })) {
+      return res.status(400).json({
+        error: 'Cannot delete the last active Super Admin account. At least one active Super Admin must remain.',
+      });
+    }
+
+    const memberName = member.name;
+    const memberEmail = member.email;
+    const memberRole = member.staffRole();
+
+    member.email = `deleted_admin_${member._id}_${Date.now()}@deleted.local`;
+    member.password = crypto.randomBytes(32).toString('hex');
+    member.status = 'deleted';
+    member.currentSessionId = null;
+    member.passwordChangedAt = new Date();
+    member.resetPasswordTokenHash = undefined;
+    member.resetPasswordExpires = undefined;
+    member.lockUntil = undefined;
+    member.deletedAt = new Date();
+    member.deletedBy = req.user._id;
+
+    await member.save();
+
+    await activity.log(req, {
+      category: 'team',
+      action: 'team.member_deleted',
+      summary: `Deleted admin account "${memberName}" (${memberEmail}, ${ROLE_LABEL[memberRole] || memberRole})`,
+      entityType: 'user',
+      entityId: member._id,
+      meta: {
+        deletedAdminId: String(member._id),
+        deletedAdminName: memberName,
+        deletedAdminEmail: memberEmail,
+        deletedAdminRole: memberRole,
+      },
+    });
+
+    res.json({
+      success: true,
+      deletedId: String(member._id),
+      message: `Admin account "${memberName}" (${memberEmail}) has been removed.`,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = {
+  listTeam,
+  addMember,
+  updateMember,
+  deleteMember,
+  ROLE_LABEL,
+  isProtectedSystemAdmin,
+};

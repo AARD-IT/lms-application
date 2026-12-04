@@ -306,6 +306,7 @@ export const resyncAllEnquiries = () => api.post('/admin/enquiries/sync').then((
 export const getTeam = () => api.get('/admin/team').then((r) => r.data);
 export const addTeamMember = (payload) => api.post('/admin/team', payload).then((r) => r.data);
 export const updateTeamMember = (id, payload) => api.patch(`/admin/team/${id}`, payload).then((r) => r.data);
+export const deleteTeamMember = (id) => api.delete(`/admin/team/${id}`).then((r) => r.data);
 export const getActivity = (params) => api.get('/admin/activity', { params }).then((r) => r.data);
 
 // --- assignments (student-specific tasks with a due date) -------------------------

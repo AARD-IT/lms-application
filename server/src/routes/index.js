@@ -199,6 +199,7 @@ router.post('/admin/settings/test-email', ...superAdmin, settingsController.send
 router.get('/admin/team', ...superAdmin, teamController.listTeam);
 router.post('/admin/team', ...superAdmin, teamController.addMember);
 router.patch('/admin/team/:id', ...superAdmin, teamController.updateMember);
+router.delete('/admin/team/:id', ...superAdmin, teamController.deleteMember);
 router.get('/admin/activity', ...superAdmin, insightsController.listActivity);
 
 // --- lessons (require an active access grant for the lesson's course) ---

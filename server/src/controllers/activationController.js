@@ -12,7 +12,24 @@ const { grantCourseAccess } = require('../services/enrolmentService');
 const packageService = require('../services/packageService');
 const activity = require('../services/activityService');
 const settingsService = require('../services/settingsService');
-const { verifyStudentClassEligibility } = require('../services/learnerSheetsSyncService');
+const {
+  verifyStudentClassEligibility,
+  syncLearnerProfileToSheets,
+} = require('../services/learnerSheetsSyncService');
+
+/**
+ * Safely triggers a non-fatal onboarding Google Sheets sync after backend
+ * authorization or activation has succeeded. Never rejects or breaks callers.
+ */
+async function syncStudentSheetsSafely(student, req) {
+  if (!student) return;
+  try {
+    const sheetsClient = req?.app?.get?.('onboardingSheetsClient') || undefined;
+    await syncLearnerProfileToSheets(student, sheetsClient ? { sheetsClient } : {});
+  } catch (err) {
+    console.error('[sheets-sync] activation sync error:', err?.message || err);
+  }
+}
 const {
   ACTIVATION_STATUS,
   PAYMENT_STATUS,
@@ -338,6 +355,8 @@ async function verifyPayment(req, res, next) {
       }
     );
 
+    await syncStudentSheetsSafely(student, req);
+
     const populated = await DeviceActivation.findById(activation._id)
       .populate('authorizedCourses', 'title thumbnail accent price category')
       .populate('paymentVerifiedBy', 'name email');
@@ -657,6 +676,8 @@ async function authorizeCategory(req, res, next) {
         entityId: student._id,
       }
     );
+
+    await syncStudentSheetsSafely(student, req);
 
     const populated = await DeviceActivation.findById(activation._id)
       .populate('authorizedCourses', 'title thumbnail accent price category slug')
@@ -1322,6 +1343,8 @@ async function activateDevice(req, res, next) {
         entityId: student._id,
       }
     );
+
+    await syncStudentSheetsSafely(student, req);
 
     res.json({
       message: 'Device activation successful! Your course access is unlocked.',

@@ -7,6 +7,7 @@ const settingsService = require('./settingsService');
 const packageService = require('./packageService');
 const couponService = require('./couponService');
 const { notifyUser, notifyAdmins, activeLearnerIds } = require('./notificationService');
+const { syncLearnerProfileToSheets } = require('./learnerSheetsSyncService');
 const { ACTIVATION_STATUS, PAYMENT_STATUS, resolveCategoryByInput } = require('../constants');
 
 /**
@@ -489,6 +490,12 @@ async function grantPackageAccess(student, pkgOrIdentifier, { by, enrollment, so
   if (catConfig.category === 'C' || catConfig.isFullAccess) {
     student.fullAccess = true;
     await student.save();
+  }
+
+  try {
+    await syncLearnerProfileToSheets(student);
+  } catch (syncErr) {
+    console.error('[sheets-sync] package enrollment sync error:', syncErr?.message || syncErr);
   }
 
   return true;

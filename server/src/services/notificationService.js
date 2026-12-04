@@ -64,7 +64,7 @@ async function notifyUsers(userIds, { type, title, message, courseId, link }, { 
  * about or act on. `exclude` skips the admin whose own action caused it.
  */
 async function notifyAdmins(payload, { setting, exclude } = {}) {
-  const filter = { role: 'admin', status: { $ne: 'suspended' } };
+  const filter = { role: 'admin', status: { $nin: ['suspended', 'deleted'] } };
   if (exclude) filter._id = { $ne: exclude };
   const admins = await User.find(filter).select('_id');
   return notifyUsers(admins.map((a) => a._id), payload, { setting });
@@ -74,7 +74,11 @@ async function notifyAdmins(payload, { setting, exclude } = {}) {
 async function activeLearnerIds(extraFilter = {}) {
   // $ne (not $eq 'student') also matches accounts created before the role
   // field existed, which never got it persisted to their stored document.
-  const learners = await User.find({ role: { $ne: 'admin' }, status: { $ne: 'suspended' }, ...extraFilter }).select('_id');
+  const learners = await User.find({
+    role: { $ne: 'admin' },
+    status: { $nin: ['suspended', 'deleted'] },
+    ...extraFilter,
+  }).select('_id');
   return learners.map((u) => u._id);
 }
 
