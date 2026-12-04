@@ -22,7 +22,11 @@ const User = require('../models/User');
 const DeviceActivation = require('../models/DeviceActivation');
 const Package = require('../models/Package');
 const settingsService = require('./settingsService');
-const { prepareLearnerSpreadsheetRow, SPREADSHEET_COLUMNS } = require('./learnerExportService');
+const {
+  prepareLearnerSpreadsheetRow,
+  resolveAssignedPinCategory,
+  SPREADSHEET_COLUMNS,
+} = require('./learnerExportService');
 
 const DEFAULT_SPREADSHEET_ID = '1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM';
 const DEFAULT_TAB_NAME = 'LMS Onboarding Profile';
@@ -235,11 +239,96 @@ const FIELD_SYNONYMS = {
   onboardingsubmittedat: 'Onboarding Submitted At',
   assignedpackage: 'Assigned Package',
   package: 'Assigned Package',
+  assignedpincategory: 'Assigned PIN Category',
+  pincategory: 'Assigned PIN Category',
+  categorypin: 'Assigned PIN Category',
+  assignedcategory: 'Assigned PIN Category',
   activationstatus: 'Activation Status',
   paymentstatus: 'Payment Status',
   registeredat: 'Registered At',
   createdat: 'Registered At',
 };
+
+const REQUIRED_SHEET_HEADERS = ['Program Joining Date', 'Assigned PIN Category'];
+
+/**
+ * Resolves header strings into canonical rowDict field keys.
+ */
+function buildColumnMap(headers) {
+  return headers.map((col) => {
+    const trimmed = String(col || '').trim();
+    const norm = normalizeKey(trimmed);
+    return FIELD_SYNONYMS[norm] || trimmed;
+  });
+}
+
+/**
+ * Ensures the target worksheet has Row 1 headers and appends any missing
+ * required columns (e.g., 'Program Joining Date', 'Assigned PIN Category')
+ * safely without overwriting or reordering existing columns.
+ */
+async function ensureSheetHeaders(sheets, spreadsheetId, targetSheet) {
+  const headerRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!1:1`);
+  let headers = headerRes.data.values?.[0] || [];
+
+  if (!headers || headers.length === 0 || !headers.some((h) => String(h).trim() !== '')) {
+    headers = [...SPREADSHEET_COLUMNS];
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `'${targetSheet}'!1:1`,
+      valueInputOption: 'USER_ENTERED',
+      requestBody: { values: [headers] },
+    });
+    console.log(`[sheets-sync] Initialized header row in sheet "${targetSheet}".`);
+    return headers;
+  }
+
+  const addedHeaders = [];
+  for (const requiredHeader of REQUIRED_SHEET_HEADERS) {
+    const reqNorm = normalizeKey(requiredHeader);
+    const exists = headers.some(
+      (h) => normalizeKey(h) === reqNorm || FIELD_SYNONYMS[normalizeKey(h)] === requiredHeader
+    );
+    if (!exists) {
+      headers.push(requiredHeader);
+      addedHeaders.push(requiredHeader);
+    }
+  }
+
+  if (addedHeaders.length > 0) {
+    try {
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `'${targetSheet}'!1:1`,
+        valueInputOption: 'USER_ENTERED',
+        requestBody: { values: [headers] },
+      });
+      console.log(`[sheets-sync] Appended header(s) [${addedHeaders.join(', ')}] to "${targetSheet}".`);
+    } catch (hdrErr) {
+      console.warn(`[sheets-sync] Could not append header(s) to "${targetSheet}":`, hdrErr.message);
+    }
+  }
+
+  return headers;
+}
+
+/**
+ * Builds a single spreadsheet row aligned to `headers`, preserving any
+ * unrelated/manual cells already present in `baseRow`.
+ */
+function buildAlignedRow(headers, columnMap, rowDict, baseRow = []) {
+  const row = [...baseRow];
+  while (row.length < headers.length) {
+    row.push('');
+  }
+  columnMap.forEach((fieldKey, idx) => {
+    if (fieldKey && rowDict[fieldKey] !== undefined) {
+      const val = rowDict[fieldKey];
+      row[idx] = val === null || val === undefined ? '' : String(val);
+    }
+  });
+  return row;
+}
 
 /**
  * Inspects the workbook metadata and identifies the most suitable sheet
@@ -352,8 +441,8 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
   const serviceEmail = getServiceAccountEmail();
 
   try {
-    const auth = getAuthClient();
-    const sheets = google.sheets({ version: 'v4', auth });
+    const sheets =
+      options.sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
 
     // Fetch related activation data if available
     const activation = await DeviceActivation.findOne({ studentId: user._id })
@@ -377,47 +466,8 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
       options.tabName || configuredTab || DEFAULT_TAB_NAME
     );
 
-    // Fetch Row 1 headers from the target sheet
-    const headerRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!1:1`);
-    let headers = headerRes.data.values?.[0] || [];
-
-    // If sheet has no headers, write standard headers
-    if (!headers || headers.length === 0 || !headers.some((h) => String(h).trim() !== '')) {
-      headers = [...SPREADSHEET_COLUMNS];
-      await sheets.spreadsheets.values.update({
-        spreadsheetId,
-        range: `'${targetSheet}'!1:1`,
-        valueInputOption: 'USER_ENTERED',
-        requestBody: { values: [headers] },
-      });
-      console.log(`[sheets-sync] Initialized header row in sheet "${targetSheet}".`);
-    } else {
-      // Ensure 'Program Joining Date' column exists in headers
-      const hasProgramJoiningDate = headers.some(
-        (h) => normalizeKey(h) === 'programjoiningdate' || FIELD_SYNONYMS[normalizeKey(h)] === 'Program Joining Date'
-      );
-      if (!hasProgramJoiningDate) {
-        headers.push('Program Joining Date');
-        try {
-          await sheets.spreadsheets.values.update({
-            spreadsheetId,
-            range: `'${targetSheet}'!1:1`,
-            valueInputOption: 'USER_ENTERED',
-            requestBody: { values: [headers] },
-          });
-          console.log(`[sheets-sync] Appended 'Program Joining Date' header to "${targetSheet}".`);
-        } catch (hdrErr) {
-          console.warn(`[sheets-sync] Could not append header to "${targetSheet}":`, hdrErr.message);
-        }
-      }
-    }
-
-    // Build column-to-data mapping
-    const columnMap = headers.map((col) => {
-      const trimmed = String(col || '').trim();
-      const norm = normalizeKey(trimmed);
-      return FIELD_SYNONYMS[norm] || trimmed;
-    });
+    const headers = await ensureSheetHeaders(sheets, spreadsheetId, targetSheet);
+    const columnMap = buildColumnMap(headers);
 
     // Fetch all existing rows (from row 2 downwards) to search for existing learner
     const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`);
@@ -446,29 +496,12 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
       }
     }
 
-    // Build the row array aligned with the sheet's existing columns
-    const buildRowArray = (baseRow = []) => {
-      const row = [...baseRow];
-      // Ensure row array has enough length
-      while (row.length < headers.length) {
-        row.push('');
-      }
-
-      columnMap.forEach((fieldKey, idx) => {
-        if (fieldKey && rowDict[fieldKey] !== undefined) {
-          const val = rowDict[fieldKey];
-          row[idx] = val === null || val === undefined ? '' : String(val);
-        }
-      });
-      return row;
-    };
-
     let action = 'appended';
 
     if (targetRowIndex > 0) {
       // UPDATE EXISTING ROW in-place (preserves any unmapped/manual columns)
       const existingRowData = existingRows[targetRowIndex - 2] || [];
-      const updatedRow = buildRowArray(existingRowData);
+      const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
 
       await sheets.spreadsheets.values.update({
         spreadsheetId,
@@ -483,7 +516,7 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
       );
     } else {
       // APPEND NEW ROW
-      const newRow = buildRowArray([]);
+      const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
       const appendRes = await sheets.spreadsheets.values.append({
         spreadsheetId,
         range: `'${targetSheet}'!A1`,
@@ -646,8 +679,8 @@ async function migrateHistoricalLearners(options = {}) {
   const serviceEmail = getServiceAccountEmail();
 
   try {
-    const auth = getAuthClient();
-    const sheets = google.sheets({ version: 'v4', auth });
+    const sheets =
+      options.sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
 
     // 1. Identify target sheet
     let configuredTab = '';
@@ -663,46 +696,9 @@ async function migrateHistoricalLearners(options = {}) {
       options.tabName || configuredTab || DEFAULT_TAB_NAME
     );
 
-    // 2. Fetch Row 1 headers from target sheet
-    const headerRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!1:1`);
-    let headers = headerRes.data.values?.[0] || [];
-
-    if (!headers || headers.length === 0 || !headers.some((h) => String(h).trim() !== '')) {
-      headers = [...SPREADSHEET_COLUMNS];
-      await sheets.spreadsheets.values.update({
-        spreadsheetId,
-        range: `'${targetSheet}'!1:1`,
-        valueInputOption: 'USER_ENTERED',
-        requestBody: { values: [headers] },
-      });
-      console.log(`[sheets-sync] Initialized header row in sheet "${targetSheet}".`);
-    } else {
-      // Ensure 'Program Joining Date' column exists in headers
-      const hasProgramJoiningDate = headers.some(
-        (h) => normalizeKey(h) === 'programjoiningdate' || FIELD_SYNONYMS[normalizeKey(h)] === 'Program Joining Date'
-      );
-      if (!hasProgramJoiningDate) {
-        headers.push('Program Joining Date');
-        try {
-          await sheets.spreadsheets.values.update({
-            spreadsheetId,
-            range: `'${targetSheet}'!1:1`,
-            valueInputOption: 'USER_ENTERED',
-            requestBody: { values: [headers] },
-          });
-          console.log(`[sheets-sync] Appended 'Program Joining Date' header to "${targetSheet}".`);
-        } catch (hdrErr) {
-          console.warn(`[sheets-sync] Could not append header to "${targetSheet}":`, hdrErr.message);
-        }
-      }
-    }
-
-    // Build column-to-data mapping
-    const columnMap = headers.map((col) => {
-      const trimmed = String(col || '').trim();
-      const norm = normalizeKey(trimmed);
-      return FIELD_SYNONYMS[norm] || trimmed;
-    });
+    // 2. Ensure headers & build column-to-data mapping
+    const headers = await ensureSheetHeaders(sheets, spreadsheetId, targetSheet);
+    const columnMap = buildColumnMap(headers);
 
     const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
     const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
@@ -750,21 +746,6 @@ async function migrateHistoricalLearners(options = {}) {
       activationMap.set(String(a.studentId), a);
     }
 
-    // Helper to build row values aligned with sheet headers
-    const buildRowArray = (rowDict, baseRow = []) => {
-      const row = [...baseRow];
-      while (row.length < headers.length) {
-        row.push('');
-      }
-      columnMap.forEach((fieldKey, idx) => {
-        if (fieldKey && rowDict[fieldKey] !== undefined) {
-          const val = rowDict[fieldKey];
-          row[idx] = val === null || val === undefined ? '' : String(val);
-        }
-      });
-      return row;
-    };
-
     const batchUpdates = [];
     const newRowsToAppend = [];
     const appendLearnerMeta = [];
@@ -786,7 +767,7 @@ async function migrateHistoricalLearners(options = {}) {
       if (existingRowIdx) {
         // UPDATE existing row
         const existingRowData = existingRows[existingRowIdx - 2] || [];
-        const updatedRow = buildRowArray(rowDict, existingRowData);
+        const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
 
         batchUpdates.push({
           range: `'${targetSheet}'!A${existingRowIdx}`,
@@ -798,7 +779,7 @@ async function migrateHistoricalLearners(options = {}) {
         });
       } else {
         // APPEND new row
-        const newRow = buildRowArray(rowDict, []);
+        const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
         newRowsToAppend.push(newRow);
         appendLearnerMeta.push({
           learner,
@@ -1020,10 +1001,48 @@ async function verifyStudentClassEligibility({ email, categoryConfig, spreadshee
   }
 }
 
+/**
+ * Non-destructively backfills `pinCategory` in MongoDB for pre-existing activated learners
+ * whose packageIdentifier unambiguously maps to a Category (A, B, or C), and then runs
+ * `migrateHistoricalLearners` to backfill the 'Assigned PIN Category' column in Google Sheets.
+ * Never alters activation status, payment status, enrollment, course access, or PINs,
+ * and skips records with ambiguous or unactivated histories.
+ */
+async function backfillHistoricalAssignedPinCategories(options = {}) {
+  const candidates = await DeviceActivation.find({
+    $or: [{ isActivated: true }, { status: 'activated' }],
+    pinCategory: { $in: [null, ''] },
+    packageIdentifier: { $in: ['core-skills', 'advanced-skills', 'full-lms'] },
+  })
+    .select('_id studentId email isActivated status packageIdentifier pinCategory')
+    .lean();
+
+  let dbUpdated = 0;
+  for (const act of candidates) {
+    const resolvedDisplay = resolveAssignedPinCategory(act); // e.g. 'Category A'
+    const code = resolvedDisplay.replace('Category ', '').trim();
+    if (code === 'A' || code === 'B' || code === 'C') {
+      await DeviceActivation.updateOne(
+        { _id: act._id, pinCategory: { $in: [null, ''] } },
+        { $set: { pinCategory: code } }
+      );
+      dbUpdated += 1;
+    }
+  }
+
+  const sheetResult = await migrateHistoricalLearners(options);
+  return {
+    ...sheetResult,
+    dbBackfilledCount: dbUpdated,
+  };
+}
+
 module.exports = {
   syncLearnerProfileToSheets,
   migrateHistoricalLearners,
   syncAllPendingLearners,
+  backfillHistoricalAssignedPinCategories,
+  ensureSheetHeaders,
   verifyStudentClassEligibility,
   testWorkbookConnection,
   getTargetSpreadsheetId,

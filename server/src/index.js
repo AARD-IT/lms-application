@@ -5,6 +5,7 @@ const express = require('express');
 const cors = require('cors');
 
 const { connectDB } = require('./config/db');
+const User = require('./models/User');
 const Enrollment = require('./models/Enrollment');
 const DeviceActivation = require('./models/DeviceActivation');
 const packageService = require('./services/packageService');
@@ -21,6 +22,8 @@ const routes = require('./routes');
 
 const PORT = process.env.PORT || 5000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+
 
 const ALLOWED_ORIGINS = (process.env.CLIENT_URL || '')
   .split(',')
@@ -112,12 +115,23 @@ initSocket(httpServer, isOriginAllowed);
 async function start() {
   try {
     await connectDB();
-    await Enrollment.ensureIndexesCompatible();
-    await DeviceActivation.ensureWorkflowCompatibility();
-    await packageService.ensureDefaultPackages();
+    console.log('[db] MongoDB connected successfully');
   } catch (err) {
     console.error('[db] connection failed:', err.message);
     console.error('[db] is MongoDB running? Try: net start MongoDB');
+    process.exit(1);
+  }
+
+  try {
+    await Enrollment.ensureIndexesCompatible();
+    await DeviceActivation.ensureWorkflowCompatibility();
+    await User.recoverStaleSessions();
+    await packageService.ensureDefaultPackages();
+  } catch (err) {
+    console.error('[server] Application initialization failed:', err.message);
+    if (!IS_PRODUCTION && err.stack) {
+      console.error(err.stack);
+    }
     process.exit(1);
   }
 

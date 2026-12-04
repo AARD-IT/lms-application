@@ -1,13 +1,13 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { SESSION_TTL_MS, SESSION_STALE_MS } = require('../constants');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback-dev-secret-key-change-in-prod';
 
 /**
  * Why a user who presented a valid token is still refused, or null if they
- * may proceed: the account was suspended, or the password changed after the
- * token was issued (which is how a reset signs out every other session), or
- * the account was signed into on another device (single-device login).
+ * may proceed: account deleted/suspended, password changed, session logged out,
+ * session expired, or superseded by a login on another device.
  */
 function rejectionFor(user, decoded) {
   if (user.status === 'deleted') {
@@ -32,16 +32,76 @@ function rejectionFor(user, decoded) {
       };
     }
   }
-  // Single-device login enforcement:
-  // If user has an active session ID recorded and the token does not match it,
-  // this session is no longer active and has been replaced by a newer login.
-  if (user.currentSessionId && (!decoded.sessionId || decoded.sessionId !== user.currentSessionId)) {
+  if (decoded.sessionId) {
+    if (!user.currentSessionId) {
+      return {
+        error: 'Your session has ended. Please sign in again.',
+        code: 'SESSION_EXPIRED',
+      };
+    }
+    if (decoded.sessionId !== user.currentSessionId) {
+      return {
+        error: 'You have been logged out because your account was logged in on another device.',
+        code: 'SESSION_TERMINATED',
+      };
+    }
+  } else if (user.currentSessionId) {
     return {
-      error: 'You have been logged out because your account was logged in on another device.',
-      code: 'SESSION_TERMINATED',
+      error: 'Your session has expired. Please sign in again.',
+      code: 'SESSION_EXPIRED',
+    };
+  }
+  if (user.sessionExpiresAt && new Date(user.sessionExpiresAt).getTime() <= Date.now()) {
+    return {
+      error: 'Your session has expired. Please sign in again.',
+      code: 'SESSION_EXPIRED',
     };
   }
   return null;
+}
+
+/**
+ * Evaluates whether a learner currently holds an active, non-expired, non-stale session.
+ */
+function isUserSessionCurrentlyActive(user, hasLiveSocket = false, now = new Date()) {
+  if (!user || !user.currentSessionId) return false;
+  if (user.sessionExpiresAt && new Date(user.sessionExpiresAt).getTime() <= now.getTime()) {
+    return false;
+  }
+  if (hasLiveSocket) return true;
+  const lastSeen = user.lastActivityAt || user.lastLoginAt;
+  if (!lastSeen) return false;
+  return now.getTime() - new Date(lastSeen).getTime() <= SESSION_STALE_MS;
+}
+
+/**
+ * Builds an atomic MongoDB filter for claiming single-device login/activation ownership.
+ * Rejects concurrent attempts from other devices when a live/fresh session is active.
+ */
+function buildSessionClaimFilter(userId, clientDeviceId = null, now = new Date()) {
+  const staleCutoff = new Date(now.getTime() - SESSION_STALE_MS);
+  return {
+    _id: userId,
+    $or: [
+      { currentSessionId: null },
+      { currentSessionId: { $exists: false } },
+      ...(clientDeviceId ? [{ activeDeviceId: clientDeviceId }] : []),
+      { sessionExpiresAt: { $lte: now } },
+      {
+        $and: [
+          { $or: [{ lastActivityAt: null }, { lastActivityAt: { $exists: false } }] },
+          {
+            $or: [
+              { lastLoginAt: null },
+              { lastLoginAt: { $exists: false } },
+              { lastLoginAt: { $lte: staleCutoff } },
+            ],
+          },
+        ],
+      },
+      { lastActivityAt: { $lte: staleCutoff } },
+    ],
+  };
 }
 
 async function requireAuth(req, res, next) {
@@ -78,7 +138,21 @@ async function requireAuth(req, res, next) {
     req.user = user;
     req.sessionId = decoded.sessionId;
     req.deviceActivationId = decoded.deviceActivationId || req.headers['x-device-id'] || null;
-    
+
+    // Refresh lastActivityAt throttled so unexpected disconnects eventually expire cleanly
+    // while active browser tabs stay alive via heartbeat/requests.
+    const now = new Date();
+    if (
+      decoded.sessionId &&
+      (!user.lastActivityAt || now.getTime() - new Date(user.lastActivityAt).getTime() > 20000)
+    ) {
+      user.lastActivityAt = now;
+      User.updateOne(
+        { _id: user._id, currentSessionId: decoded.sessionId },
+        { $set: { lastActivityAt: now } }
+      ).catch(() => {});
+    }
+
     // Also attach to req.student for backwards compatibility with existing mock auth endpoints
     req.student = user;
     
@@ -158,4 +232,6 @@ module.exports = {
   requireAdmin,
   requireSuperAdmin,
   rejectionFor,
+  isUserSessionCurrentlyActive,
+  buildSessionClaimFilter,
 };

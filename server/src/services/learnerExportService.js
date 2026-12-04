@@ -4,6 +4,8 @@
  * to facilitate future Excel / Google Sheet integration without dummy connections.
  */
 
+const { resolveCategoryByInput } = require('../constants');
+
 const SPREADSHEET_COLUMNS = [
   'User ID',
   'Full Name',
@@ -33,13 +35,44 @@ const SPREADSHEET_COLUMNS = [
   'Profile Completed',
   'Onboarding Submitted At',
   'Assigned Package',
+  'Assigned PIN Category',
   'Activation Status',
   'Payment Status',
   'Registered At',
 ];
 
+/**
+ * Resolves the canonical display name ("Category A", "Category B", or "Category C")
+ * strictly from backend-validated activation/package fields. Never guesses on
+ * ambiguous or unactivated records and never exposes raw 4-digit PINs.
+ */
+function resolveAssignedPinCategory(activation = null) {
+  if (!activation) return '';
+
+  const explicitCategory = String(activation.pinCategory || '').trim().toUpperCase();
+  if (explicitCategory === 'A' || explicitCategory === 'B' || explicitCategory === 'C') {
+    return `Category ${explicitCategory}`;
+  }
+
+  // Only infer from historical packageIdentifier when activation actually completed.
+  const isActivated = activation.isActivated === true || activation.status === 'activated';
+  if (!isActivated) return '';
+
+  const pkgIdent = String(
+    activation.packageIdentifier || activation.packageId?.identifier || ''
+  ).trim().toLowerCase();
+  if (!['core-skills', 'advanced-skills', 'full-lms'].includes(pkgIdent)) {
+    return '';
+  }
+
+  const matched = resolveCategoryByInput(pkgIdent);
+  return matched?.category ? `Category ${matched.category}` : '';
+}
+
 function prepareLearnerSpreadsheetRow(user, activation = null) {
   if (!user) return null;
+
+  const assignedPinCategory = resolveAssignedPinCategory(activation);
 
   return {
     'User ID': String(user._id || user.id || ''),
@@ -72,6 +105,7 @@ function prepareLearnerSpreadsheetRow(user, activation = null) {
     'Profile Completed': user.profileCompleted ? 'Yes' : 'No',
     'Onboarding Submitted At': user.onboardingSubmittedAt ? new Date(user.onboardingSubmittedAt).toISOString() : '',
     'Assigned Package': activation?.packageName || 'None Assigned',
+    'Assigned PIN Category': assignedPinCategory,
     'Activation Status': activation?.status || 'unactivated',
     'Payment Status': activation?.paymentStatus === 'verified' ? 'Verified' : 'Pending Admin Verification',
     'Registered At': user.createdAt ? new Date(user.createdAt).toISOString() : '',
@@ -103,6 +137,7 @@ function prepareLearnerSpreadsheetRow(user, activation = null) {
     headline: user.headline || '',
     programJoiningDate: user.programJoiningDate ? new Date(user.programJoiningDate).toISOString().split('T')[0] : '',
     assignedPackage: activation?.packageName || '',
+    assignedPinCategory,
     activationStatus: activation?.status || '',
     paymentStatus: activation?.paymentStatus || '',
     createdAt: user.createdAt ? new Date(user.createdAt).toISOString() : '',
@@ -111,5 +146,6 @@ function prepareLearnerSpreadsheetRow(user, activation = null) {
 
 module.exports = {
   prepareLearnerSpreadsheetRow,
+  resolveAssignedPinCategory,
   SPREADSHEET_COLUMNS,
 };

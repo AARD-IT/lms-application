@@ -138,6 +138,10 @@ function resolveCategoryByInput(value) {
   );
 }
 
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_STALE_MS =
+  Math.max(1, Number(process.env.LMS_SESSION_INACTIVITY_MINUTES || 15)) * 60 * 1000;
+
 module.exports = {
   COURSE_ACCESS_STATUS,
   ACTIVATION_STATUS,
@@ -149,4 +153,6 @@ module.exports = {
   FIXED_PIN_LIST,
   resolveCategoryByPin,
   resolveCategoryByInput,
+  SESSION_TTL_MS,
+  SESSION_STALE_MS,
 };

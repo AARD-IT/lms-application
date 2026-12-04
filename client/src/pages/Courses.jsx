@@ -503,7 +503,9 @@ export default function Courses() {
               Get Access to the Full LMS System
             </h2>
             <p className="text-sm leading-relaxed text-[#475569]">
-              Enroll in the Complete Program or activate instantly with your 4-Digit PIN if you are an enrolled candidate.
+              {isAuthenticated
+                ? 'Enroll in the Complete Program or activate instantly with your 4-Digit PIN if you are an enrolled candidate.'
+                : 'Enroll in the Complete Program for structured access to all courses, study materials, assessments, and placement guidance.'}
             </p>
 
             {/* Horizontal benefits row */}
@@ -623,71 +625,75 @@ export default function Courses() {
               )}
             </div>
 
-            {/* Responsive OR Divider */}
-            <div className="relative flex items-center justify-center sm:flex-col lg:flex-row xl:flex-col">
-              <div className="h-px w-full bg-ink-200 sm:h-full sm:w-px lg:h-px lg:w-full xl:h-full xl:w-px" />
-              <span className="absolute rounded-full border border-ink-200 bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-ink-500">
-                OR
-              </span>
-            </div>
-
-            {/* Option 2: Already Enrolled Candidates - 4-Digit PIN */}
-            <form
-              onSubmit={handleActivatePin}
-              className="flex flex-1 flex-col justify-between space-y-3 rounded-lg bg-[#FFFFFF] p-3.5 shadow-2xs border border-[#E2E8F0]/70"
-            >
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <KeyRound className="h-3.5 w-3.5 text-[#7C3AED]" />
-                  <span className="text-xs font-bold text-[#101827]">Enter 4-Digit PIN</span>
-                </div>
-                <p className="text-[11px] text-[#64748B] mt-0.5">For Program Enrolled Candidates</p>
-
-                <div className="mt-2.5 grid grid-cols-4 gap-2" onPaste={handlePinPaste}>
-                  {pinDigits.map((digit, idx) => (
-                    <input
-                      key={idx}
-                      ref={digitRefs[idx]}
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      maxLength={1}
-                      value={digit}
-                      onChange={(e) => handlePinDigitChange(idx, e.target.value)}
-                      onKeyDown={(e) => handlePinKeyDown(idx, e)}
-                      disabled={pinSubmitting}
-                      aria-label={`Activation PIN digit ${idx + 1}`}
-                      className="h-10 w-full rounded-lg border border-ink-200 bg-surface-muted text-center font-mono text-base font-bold text-ink-900 transition focus:border-primary-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:opacity-50"
-                    />
-                  ))}
+            {isAuthenticated && (
+              <>
+                {/* Responsive OR Divider */}
+                <div className="relative flex items-center justify-center sm:flex-col lg:flex-row xl:flex-col">
+                  <div className="h-px w-full bg-ink-200 sm:h-full sm:w-px lg:h-px lg:w-full xl:h-full xl:w-px" />
+                  <span className="absolute rounded-full border border-ink-200 bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-ink-500">
+                    OR
+                  </span>
                 </div>
 
-                {pinError && (
-                  <p className="mt-1.5 flex items-start gap-1 text-[11px] font-medium text-red-600">
-                    <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
-                    <span>{pinError}</span>
-                  </p>
-                )}
-                {pinSuccess && (
-                  <p className="mt-1.5 flex items-start gap-1 text-[11px] font-medium text-emerald-700">
-                    <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0" />
-                    <span>{pinSuccess}</span>
-                  </p>
-                )}
-              </div>
+                {/* Option 2: Already Enrolled Candidates - 4-Digit PIN (Authenticated Learners Only) */}
+                <form
+                  onSubmit={handleActivatePin}
+                  className="flex flex-1 flex-col justify-between space-y-3 rounded-lg bg-[#FFFFFF] p-3.5 shadow-2xs border border-[#E2E8F0]/70"
+                >
+                  <div>
+                    <div className="flex items-center gap-1.5">
+                      <KeyRound className="h-3.5 w-3.5 text-[#7C3AED]" />
+                      <span className="text-xs font-bold text-[#101827]">Enter 4-Digit PIN</span>
+                    </div>
+                    <p className="text-[11px] text-[#64748B] mt-0.5">For Program Enrolled Candidates</p>
 
-              <Button
-                type="submit"
-                size="sm"
-                variant="secondary"
-                loading={pinSubmitting}
-                disabled={pinSubmitting}
-                className="w-full border border-primary-200 bg-primary-50/70 text-primary-800 hover:bg-primary-100"
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span>Activate &amp; Enroll</span>
-              </Button>
-            </form>
+                    <div className="mt-2.5 grid grid-cols-4 gap-2" onPaste={handlePinPaste}>
+                      {pinDigits.map((digit, idx) => (
+                        <input
+                          key={idx}
+                          ref={digitRefs[idx]}
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          maxLength={1}
+                          value={digit}
+                          onChange={(e) => handlePinDigitChange(idx, e.target.value)}
+                          onKeyDown={(e) => handlePinKeyDown(idx, e)}
+                          disabled={pinSubmitting}
+                          aria-label={`Activation PIN digit ${idx + 1}`}
+                          className="h-10 w-full rounded-lg border border-ink-200 bg-surface-muted text-center font-mono text-base font-bold text-ink-900 transition focus:border-primary-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:opacity-50"
+                        />
+                      ))}
+                    </div>
+
+                    {pinError && (
+                      <p className="mt-1.5 flex items-start gap-1 text-[11px] font-medium text-red-600">
+                        <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span>{pinError}</span>
+                      </p>
+                    )}
+                    {pinSuccess && (
+                      <p className="mt-1.5 flex items-start gap-1 text-[11px] font-medium text-emerald-700">
+                        <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span>{pinSuccess}</span>
+                      </p>
+                    )}
+                  </div>
+
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="secondary"
+                    loading={pinSubmitting}
+                    disabled={pinSubmitting}
+                    className="w-full border border-primary-200 bg-primary-50/70 text-primary-800 hover:bg-primary-100"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>Activate &amp; Enroll</span>
+                  </Button>
+                </form>
+              </>
+            )}
           </div>
         </div>
       </section>
@@ -1015,14 +1021,16 @@ export default function Courses() {
                             </Link>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => openPkgPinModal(pkg)}
-                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-4 py-2 text-xs font-semibold text-[#1E293B] transition hover:border-[#4361EE] hover:bg-[#4361EE]/5 hover:text-[#4361EE]"
-                          >
-                            <KeyRound className="h-3.5 w-3.5" />
-                            <span>Activate Package with PIN</span>
-                          </button>
+                          {isAuthenticated && (
+                            <button
+                              type="button"
+                              onClick={() => openPkgPinModal(pkg)}
+                              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-4 py-2 text-xs font-semibold text-[#1E293B] transition hover:border-[#4361EE] hover:bg-[#4361EE]/5 hover:text-[#4361EE]"
+                            >
+                              <KeyRound className="h-3.5 w-3.5" />
+                              <span>Activate Package with PIN</span>
+                            </button>
+                          )}
                         </>
                       )}
                     </div>

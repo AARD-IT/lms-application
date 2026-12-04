@@ -12,7 +12,24 @@ const { grantCourseAccess } = require('../services/enrolmentService');
 const packageService = require('../services/packageService');
 const activity = require('../services/activityService');
 const settingsService = require('../services/settingsService');
-const { verifyStudentClassEligibility } = require('../services/learnerSheetsSyncService');
+const {
+  verifyStudentClassEligibility,
+  syncLearnerProfileToSheets,
+} = require('../services/learnerSheetsSyncService');
+
+/**
+ * Safely triggers a non-fatal onboarding Google Sheets sync after backend
+ * authorization or activation has succeeded. Never rejects or breaks callers.
+ */
+async function syncStudentSheetsSafely(student, req) {
+  if (!student) return;
+  try {
+    const sheetsClient = req?.app?.get?.('onboardingSheetsClient') || undefined;
+    await syncLearnerProfileToSheets(student, sheetsClient ? { sheetsClient } : {});
+  } catch (err) {
+    console.error('[sheets-sync] activation sync error:', err?.message || err);
+  }
+}
 const {
   ACTIVATION_STATUS,
   PAYMENT_STATUS,
@@ -20,7 +37,10 @@ const {
   FIXED_PIN_LIST,
   resolveCategoryByPin,
   resolveCategoryByInput,
+  SESSION_TTL_MS,
 } = require('../constants');
+const { disconnectUserSockets, hasLiveSocketForSession } = require('../services/socketService');
+const { isUserSessionCurrentlyActive } = require('../middleware/authMiddleware');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback-dev-secret-key-change-in-prod';
 const JWT_EXPIRES_IN = '7d';
@@ -337,6 +357,8 @@ async function verifyPayment(req, res, next) {
         entityId: student._id,
       }
     );
+
+    await syncStudentSheetsSafely(student, req);
 
     const populated = await DeviceActivation.findById(activation._id)
       .populate('authorizedCourses', 'title thumbnail accent price category')
@@ -658,6 +680,8 @@ async function authorizeCategory(req, res, next) {
       }
     );
 
+    await syncStudentSheetsSafely(student, req);
+
     const populated = await DeviceActivation.findById(activation._id)
       .populate('authorizedCourses', 'title thumbnail accent price category slug')
       .populate('packageId', 'name identifier slug tier description price features')
@@ -777,6 +801,21 @@ async function resetActivation(req, res, next) {
     });
 
     await activation.save();
+
+    // Release active/stale session and device lock on User while preserving courses,
+    // enrollments, payments, and category records.
+    await User.updateOne(
+      { _id: student._id },
+      {
+        $set: {
+          currentSessionId: null,
+          activeDeviceId: null,
+          sessionExpiresAt: null,
+          lastActivityAt: null,
+        },
+      }
+    );
+    disconnectUserSockets(student._id);
 
     await activity.log(
       { user: req.user, ip: req.ip },
@@ -1185,11 +1224,28 @@ async function activateDevice(req, res, next) {
       });
     }
 
+    // Single-device session guard: prevent activating from a second device while an active session exists elsewhere
+    const clientDeviceId =
+      (rawDeviceId && String(rawDeviceId).trim()) ||
+      (req.headers['x-device-id'] && String(req.headers['x-device-id']).trim()) ||
+      null;
+    const now = new Date();
+    const liveSocket = hasLiveSocketForSession(student._id, student.currentSessionId);
+    if (
+      isUserSessionCurrentlyActive(student, liveSocket, now) &&
+      (!clientDeviceId || (student.activeDeviceId && student.activeDeviceId !== clientDeviceId))
+    ) {
+      return res.status(403).json({
+        error: 'This account is currently signed in on another device. Please log out from that device first before activating here.',
+        code: 'ACTIVE_SESSION_EXISTS',
+      });
+    }
+
     // 9. ATOMIC FIRST DEVICE ACTIVATION & AUTHORIZATION
     const sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
-    const finalDeviceId = rawDeviceId && String(rawDeviceId).trim()
-      ? String(rawDeviceId).trim()
-      : (crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex'));
+    const finalDeviceId =
+      clientDeviceId ||
+      (crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex'));
 
     const updateSet = {
       isActivated: true,
@@ -1306,8 +1362,12 @@ async function activateDevice(req, res, next) {
     } catch {}
 
     // 12. Establish student's authenticated session
+    const sessionNow = new Date();
     student.currentSessionId = sessionId;
-    student.lastLoginAt = new Date();
+    student.activeDeviceId = finalDeviceId;
+    student.lastLoginAt = sessionNow;
+    student.lastActivityAt = sessionNow;
+    student.sessionExpiresAt = new Date(sessionNow.getTime() + SESSION_TTL_MS);
     await student.save();
 
     const token = generateAuthToken(student, sessionId, finalDeviceId);
@@ -1322,6 +1382,8 @@ async function activateDevice(req, res, next) {
         entityId: student._id,
       }
     );
+
+    await syncStudentSheetsSafely(student, req);
 
     res.json({
       message: 'Device activation successful! Your course access is unlocked.',

@@ -129,7 +129,7 @@ export default function CourseDetails() {
     { icon: BookOpen, label: `${course.lessonCount} lessons` },
     { icon: Clock, label: formatHours(course.hours) || formatDuration(totalSeconds) },
     { icon: BarChart3, label: course.level },
-    { icon: Globe, label: course.language || 'Tamil' },
+    { icon: Globe, label: course.language || 'English' },
     { icon: InfinityIcon, label: 'Lifetime access' },
     course.certificateIncluded !== false
       ? { icon: Award, label: 'Certificate of completion' }

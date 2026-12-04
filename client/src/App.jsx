@@ -137,13 +137,13 @@ export default function App() {
           <Route path="/register" element={<Register />} />
           <Route path="/forgot-password" element={<ForgotPassword />} />
           <Route path="/reset-password" element={<ResetPassword />} />
-          <Route path="/activate" element={<StudentActivation />} />
-          <Route path="/student/activate" element={<StudentActivation />} />
 
           {/* ---------- Authenticated ---------- */}
           <Route element={<ProtectedRoute />}>
             <Route path="/complete-profile" element={<PersonalDetails />} />
             <Route path="/onboarding" element={<PersonalDetails />} />
+            <Route path="/activate" element={<StudentActivation />} />
+            <Route path="/student/activate" element={<StudentActivation />} />
 
             <Route element={<DashboardLayout />}>
               <Route path="/dashboard" element={<Dashboard />} />
