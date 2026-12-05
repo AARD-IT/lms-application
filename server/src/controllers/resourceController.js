@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const Course = require('../models/Course');
+const Lesson = require('../models/Lesson');
 const DeviceActivation = require('../models/DeviceActivation');
 const Resource = require('../models/Resource');
 const ResourceAccess = require('../models/ResourceAccess');
@@ -193,13 +194,23 @@ async function listMine(req, res, next) {
       .select('title slug description thumbnail accent category price level hours lessons published')
       .sort({ createdAt: 1 });
 
-    // Fetch resources belonging to these published courses
+    // Fetch resources and actual lesson counts belonging to these published courses
     const courseIds = courses.map((c) => c._id);
-    const resources = await Resource.find({
-      courseId: { $in: courseIds },
-      isGlobal: { $ne: true },
-      isPlacementChecklist: { $ne: true },
-    }).sort({ createdAt: 1 });
+    const [resources, lessonCounts] = await Promise.all([
+      Resource.find({
+        courseId: { $in: courseIds },
+        isGlobal: { $ne: true },
+        isPlacementChecklist: { $ne: true },
+      }).sort({ createdAt: 1 }),
+      Lesson.aggregate([
+        { $match: { courseId: { $in: courseIds } } },
+        { $group: { _id: '$courseId', count: { $sum: 1 } } },
+      ]),
+    ]);
+
+    const lessonCountByCourse = new Map(
+      lessonCounts.map((item) => [String(item._id), item.count])
+    );
 
     const byCourse = new Map();
     for (const resource of resources) {
@@ -260,7 +271,9 @@ async function listMine(req, res, next) {
             price: course.price,
             level: course.level || 'All Levels',
             hours: course.hours || 0,
-            lessonCount: Array.isArray(course.lessons) ? course.lessons.length : 0,
+            lessonCount:
+              lessonCountByCourse.get(key) ??
+              (Array.isArray(course.lessons) ? course.lessons.length : 0),
           },
           access: isAuthorized ? (isStaff || hasFullAccess ? 'full' : 'course') : 'restricted',
           isAuthorized,
