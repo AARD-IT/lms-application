@@ -147,16 +147,15 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
               )}
             </div>
 
-            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-ink-500">
-              {course.lessonCount > 0 && <span>{course.lessonCount} lessons</span>}
-              {coursePriceText && <span>{coursePriceText}</span>}
-              <span>
-                {filteredResources.length} study {filteredResources.length === 1 ? 'material' : 'materials'}
-              </span>
-              {!isAuthorized && (
-                <span className="text-amber-700 font-medium">· Enrollment required to open files</span>
-              )}
-            </div>
+            {(course.lessonCount > 0 || coursePriceText || !isAuthorized) && (
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-ink-500">
+                {course.lessonCount > 0 && <span>{course.lessonCount} lessons</span>}
+                {coursePriceText && <span>{coursePriceText}</span>}
+                {!isAuthorized && (
+                  <span className="text-amber-700 font-medium">Enrollment required to open files</span>
+                )}
+              </div>
+            )}
 
             {course.description && (
               <p className="mt-1.5 text-xs text-ink-500 line-clamp-1 max-w-2xl">{course.description}</p>
