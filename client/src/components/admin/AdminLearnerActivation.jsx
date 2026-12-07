@@ -68,6 +68,8 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
     amount: '',
     reference: '',
     notes: '',
+    overrideSheetsAssignment: false,
+    modalError: '',
   });
 
   const [resetModal, setResetModal] = useState({
@@ -125,6 +127,8 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
       amount: data?.paymentAmount || matchedPkg?.price || '',
       reference: data?.paymentReference || '',
       notes: data?.paymentNotes || '',
+      overrideSheetsAssignment: false,
+      modalError: '',
     });
   };
 
@@ -137,6 +141,7 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
 
     setActionBusy(true);
     setError('');
+    setCategoryModal((prev) => ({ ...prev, modalError: '' }));
     try {
       const res = await authorizeActivationCategory({
         studentId: learner.id || learner._id,
@@ -145,9 +150,18 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
         paymentReference: categoryModal.reference,
         paymentNotes: categoryModal.notes,
         verified: true,
+        overrideSheetsAssignment: Boolean(categoryModal.overrideSheetsAssignment),
       });
 
-      setCategoryModal({ open: false, category: 'A', amount: '', reference: '', notes: '' });
+      setCategoryModal({
+        open: false,
+        category: 'A',
+        amount: '',
+        reference: '',
+        notes: '',
+        overrideSheetsAssignment: false,
+        modalError: '',
+      });
       showSuccess(
         res.message ||
           `Payment verified and Category ${categoryModal.category} authorized successfully.`
@@ -155,7 +169,12 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
       await load();
       onUpdated?.();
     } catch (err) {
-      setError(toErrorMessage(err, 'Failed to authorize course category'));
+      const msg = toErrorMessage(err, 'Failed to authorize course category');
+      if (err?.response?.data?.code === 'SHEETS_OVERRIDE_REQUIRED') {
+        setCategoryModal((prev) => ({ ...prev, modalError: msg }));
+      } else {
+        setError(msg);
+      }
     } finally {
       setActionBusy(false);
     }
@@ -362,11 +381,17 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
         </div>
 
         {/* Status Pipeline Progress Indicator */}
-        <div className="mt-6 pt-5 border-t border-ink-100 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <div className="mt-6 pt-5 border-t border-ink-100 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <div className="p-3.5 rounded-xl bg-ink-50/70 border border-ink-100">
-            <span className="text-ink-400 block font-medium">1. Payment Review</span>
-            <span className={`font-semibold mt-0.5 block ${isPaymentVerified ? 'text-emerald-600' : 'text-amber-600'}`}>
-              {isPaymentVerified ? 'Payment Verified' : 'Awaiting Payment Verification'}
+            <span className="text-ink-400 block font-medium">1. Sheets / Payment Verification</span>
+            <span className={`font-semibold mt-0.5 block ${isPaymentVerified ? 'text-emerald-600' : data?.sheetsVerificationStatus === 'failed' ? 'text-red-600' : 'text-amber-600'}`}>
+              {isPaymentVerified
+                ? data?.authorizationSource === 'google_sheets'
+                  ? `Verified via Sheets (${data?.sheetsVerifiedTab || 'Auto'})`
+                  : 'Verified'
+                : data?.sheetsVerificationStatus === 'failed'
+                ? 'Sheets Verification Failed'
+                : 'Awaiting Verification'}
             </span>
           </div>
           <div className="p-3.5 rounded-xl bg-ink-50/70 border border-ink-100">
@@ -380,7 +405,15 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
             </span>
           </div>
           <div className="p-3.5 rounded-xl bg-ink-50/70 border border-ink-100">
-            <span className="text-ink-400 block font-medium">3. Student Activation</span>
+            <span className="text-ink-400 block font-medium">3. PIN Notification Delivery</span>
+            <span className={`font-semibold mt-0.5 block ${data?.pinNotificationSentAt ? 'text-emerald-600' : 'text-ink-500'}`}>
+              {data?.pinNotificationSentAt
+                ? `PIN Sent (Cat ${data?.lastPinNotifiedCategory || assignedCategory?.category || '—'})`
+                : 'Not Sent Yet'}
+            </span>
+          </div>
+          <div className="p-3.5 rounded-xl bg-ink-50/70 border border-ink-100">
+            <span className="text-ink-400 block font-medium">4. Student Activation</span>
             <span className={`font-semibold mt-0.5 block ${isActivated ? 'text-emerald-600' : 'text-ink-500'}`}>
               {isActivated
                 ? 'Activated (Courses Unlocked)'
@@ -392,6 +425,11 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
             </span>
           </div>
         </div>
+        {data?.sheetsVerificationError && (
+          <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
+            <strong>Google Sheets Verification Error:</strong> {data.sheetsVerificationError}
+          </div>
+        )}
       </div>
 
       {/* Historical Legacy PIN Audit Record (Read-Only for older pre-cutoff accounts only) */}
@@ -674,6 +712,36 @@ export default function AdminLearnerActivation({ learner, onUpdated }) {
               . Class eligibility and PINs are enforced securely on the server.
             </p>
           </div>
+
+          {data?.authorizationSource === 'google_sheets' &&
+            data?.sheetsVerificationStatus === 'verified' &&
+            data?.pinCategory &&
+            data.pinCategory !== categoryModal.category && (
+              <label className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                  checked={Boolean(categoryModal.overrideSheetsAssignment)}
+                  onChange={(e) =>
+                    setCategoryModal({
+                      ...categoryModal,
+                      overrideSheetsAssignment: e.target.checked,
+                      modalError: '',
+                    })
+                  }
+                />
+                <span>
+                  <strong>Confirm Manual Override:</strong> This learner was already verified via Google Sheets for{' '}
+                  <strong>Category {data.pinCategory}</strong>. Check this box to explicitly override the Google Sheets assignment.
+                </span>
+              </label>
+            )}
+
+          {categoryModal.modalError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
+              {categoryModal.modalError}
+            </div>
+          )}
 
           <div className="flex justify-end gap-2 pt-2">
             <Button

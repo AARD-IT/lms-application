@@ -301,7 +301,7 @@ export default function AdminLearnerDetail() {
     );
   }
 
-  const { learner, enrollments, submissions, certificates } = record;
+  const { learner, activation, enrollments, submissions, certificates } = record;
   const suspended = learner.status === 'suspended';
   const liveCourses = record.courses.filter((c) => c.live);
 
@@ -866,6 +866,25 @@ export default function AdminLearnerDetail() {
                       ? 'Sync Failed / Action Required'
                       : 'Sync Pending'}
                   </span>
+                  {activation?.sheetsVerificationStatus && (
+                    <span
+                      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                        activation.sheetsVerificationStatus === 'verified'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : activation.sheetsVerificationStatus === 'failed'
+                          ? 'bg-red-100 text-red-800'
+                          : 'bg-slate-100 text-slate-700'
+                      }`}
+                    >
+                      {activation.sheetsVerificationStatus === 'verified'
+                        ? `Sheets Verified (${activation.sheetsVerifiedCategory ? `Category ${activation.sheetsVerifiedCategory}` : 'Authorized'})`
+                        : activation.sheetsVerificationStatus === 'failed'
+                        ? 'Sheets Verification Failed'
+                        : activation.sheetsVerificationStatus === 'not_matched'
+                        ? 'No Sheets Match Yet'
+                        : 'Verification Pending'}
+                    </span>
+                  )}
                 </div>
                 <p className="mt-0.5 text-xs text-ink-500">
                   {learner.googleSheetsSyncStatus === 'synced' ? (
@@ -877,9 +896,49 @@ export default function AdminLearnerDetail() {
                   ) : learner.googleSheetsSyncError ? (
                     <span className="text-red-600 font-medium">{learner.googleSheetsSyncError}</span>
                   ) : (
-                    'Profile details will synchronize with workbook 1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM.'
+                    'Profile details synchronize with Google Sheets and automatically check package eligibility.'
                   )}
                 </p>
+                {activation && (
+                  <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-ink-600">
+                    <span>
+                      Assigned Package:{' '}
+                      <strong className="text-ink-900">
+                        {activation.packageName || 'None Assigned'}
+                        {activation.pinCategory ? ` (Category ${activation.pinCategory})` : ''}
+                      </strong>
+                    </span>
+                    <span>
+                      Authorization Source:{' '}
+                      <strong className="text-ink-900">
+                        {activation.authorizationSource === 'google_sheets'
+                          ? `Google Sheets${activation.sheetsVerifiedTab ? ` (${activation.sheetsVerifiedTab})` : ''}`
+                          : activation.authorizationSource === 'manual'
+                          ? 'Manual Admin'
+                          : activation.authorizationSource || 'Pending'}
+                      </strong>
+                    </span>
+                    <span>
+                      Activation:{' '}
+                      <strong className="text-ink-900">
+                        {activation.isActivated ? 'Activated' : activation.status === 'course_authorized' ? 'Authorized (Awaiting PIN Entry)' : activation.status || 'Pending'}
+                      </strong>
+                    </span>
+                    <span>
+                      PIN Notification:{' '}
+                      <strong className={activation.pinNotificationSentAt ? 'text-emerald-700' : 'text-ink-700'}>
+                        {activation.pinNotificationSentAt
+                          ? `Sent Category ${activation.lastPinNotifiedCategory || activation.pinCategory} (${formatDate(activation.pinNotificationSentAt, true)})`
+                          : 'Not Sent'}
+                      </strong>
+                    </span>
+                    {activation.sheetsVerificationError && (
+                      <span className="text-red-600 font-medium">
+                        Verification Error: {activation.sheetsVerificationError}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1234,7 +1293,15 @@ export default function AdminLearnerDetail() {
               <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/70 p-3.5 text-xs text-sky-950 flex items-start gap-2.5">
                 <ShieldCheck className="h-4 w-4 shrink-0 text-sky-600 mt-0.5" />
                 <p>
-                  <strong>Admin Payment Notice:</strong> Submitting a receipt link does not automatically grant course authorization. After verifying the bank/UPI transaction proof, open the <strong>Device Activation &amp; PIN</strong> tab to select Category A, B, or C and authorize course access.
+                  {activation?.authorizationSource === 'google_sheets' ? (
+                    <>
+                      <strong>Automated Google Sheets Verification Active:</strong> This learner was verified via Google Sheets ({activation.sheetsVerifiedTab || 'Onboarding Automation'}) and automatically authorized for <strong>{activation.packageName || `Category ${activation.pinCategory}`}</strong>. Manual controls remain available in <strong>Device Activation &amp; PIN</strong> only if an explicit override is needed.
+                    </>
+                  ) : (
+                    <>
+                      <strong>Verification Notice:</strong> Learners matched via Google Sheets onboarding automation are verified and sent their category PIN automatically. For manual/receipt-based learners, inspect the proof and open <strong>Device Activation &amp; PIN</strong> to authorize Category A, B, or C.
+                    </>
+                  )}
                 </p>
               </div>
             </Panel>

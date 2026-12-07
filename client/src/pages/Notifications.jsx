@@ -208,7 +208,7 @@ export default function Notifications() {
                               {notification.title}
                             </p>
                           </div>
-                          <p className="mt-1 text-[13px] leading-relaxed text-ink-600">
+                          <p className="mt-1 whitespace-pre-line text-[13px] leading-relaxed text-ink-600">
                             {notification.message}
                           </p>
                           <p className="mt-1.5 text-[11px] text-ink-400">

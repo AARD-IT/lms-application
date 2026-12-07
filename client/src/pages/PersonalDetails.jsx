@@ -300,7 +300,7 @@ export default function PersonalDetails() {
                 <Clock className="h-4 w-4" />
               </div>
               <div className="text-xs">
-                <span className="font-bold text-slate-900 block">2. Payment Verification</span>
+                <span className="font-bold text-slate-900 block">2. Verification &amp; Authorization</span>
                 <span
                   className={
                     activationData?.paymentStatus === 'verified'
@@ -308,7 +308,13 @@ export default function PersonalDetails() {
                       : 'text-slate-500'
                   }
                 >
-                  {activationData?.paymentStatus === 'verified' ? 'Payment Verified' : 'Awaiting Admin Review'}
+                  {activationData?.paymentStatus === 'verified'
+                    ? activationData?.authorizationSource === 'google_sheets'
+                      ? `Verified via Sheets${activationData?.packageName ? ` (${activationData.packageName})` : ''}`
+                      : 'Package Verified'
+                    : activationData?.sheetsVerificationStatus === 'failed'
+                    ? 'Sheets Verification Attention Needed'
+                    : 'Awaiting Sheets / Admin Verification'}
                 </span>
               </div>
             </div>
@@ -330,7 +336,11 @@ export default function PersonalDetails() {
               <div className="text-xs">
                 <span className="font-bold text-slate-900 block">3. Package Activation</span>
                 <span className={activationData?.isActivated ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
-                  {activationData?.isActivated ? 'Courses Unlocked' : 'Single-use 4-Digit PIN'}
+                  {activationData?.isActivated
+                    ? 'Courses Unlocked'
+                    : activationData?.hasPinNotification
+                    ? 'Check Notifications for Category PIN'
+                    : 'Single-use 4-Digit PIN'}
                 </span>
               </div>
             </div>
@@ -348,12 +358,16 @@ export default function PersonalDetails() {
                 <h2 className="text-xl font-bold text-slate-900">
                   {activationData?.isActivated
                     ? 'Course Package Activated!'
+                    : activationData?.paymentStatus === 'verified'
+                    ? 'Onboarding Verified & Category Authorized!'
                     : 'Onboarding Profile Submitted Successfully!'}
                 </h2>
                 <p className="text-sm text-slate-600 leading-relaxed">
                   {activationData?.isActivated
                     ? 'Your device is authenticated and your course package is unlocked. You can start learning immediately.'
-                    : 'Your onboarding information has been recorded. You can now explore packages, enroll directly, or activate your account with your assigned category PIN.'}
+                    : activationData?.paymentStatus === 'verified'
+                    ? `Your account is verified for ${activationData?.packageName || 'your assigned package'}. Open your Notifications inbox for your Category Activation PIN, then open Browse Courses and click "Activate Package with PIN".`
+                    : 'Your onboarding information has been recorded and synced with Google Sheets. Once verified, you will receive an activation PIN notification in your LMS inbox.'}
                 </p>
               </div>
             </div>

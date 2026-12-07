@@ -79,6 +79,40 @@ const deviceActivationSchema = new mongoose.Schema(
     },
     onboardingDetailsSubmittedAt: { type: Date },
 
+    // Automated Google Sheets authorization & PIN notification tracking
+    authorizationSource: {
+      type: String,
+      enum: ['manual', 'google_sheets', 'payment', ''],
+      default: '',
+      index: true,
+    },
+    sheetsVerificationStatus: {
+      type: String,
+      enum: ['pending', 'verified', 'not_matched', 'failed'],
+      default: 'pending',
+      index: true,
+    },
+    sheetsVerifiedAt: { type: Date, default: null },
+    sheetsVerifiedCategory: {
+      type: String,
+      enum: ['A', 'B', 'C', ''],
+      default: '',
+    },
+    sheetsVerifiedTab: { type: String, default: '', trim: true },
+    sheetsVerificationError: { type: String, default: '' },
+    sheetsOverrideByAdmin: { type: Boolean, default: false },
+    lastPinNotifiedCategory: {
+      type: String,
+      enum: ['A', 'B', 'C', ''],
+      default: '',
+    },
+    pinNotificationSentAt: { type: Date, default: null },
+    pinNotificationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Notification',
+      default: null,
+    },
+
     // Course authorization
     authorizedCourses: [
       {

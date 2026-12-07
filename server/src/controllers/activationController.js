@@ -16,6 +16,10 @@ const {
   verifyStudentClassEligibility,
   syncLearnerProfileToSheets,
 } = require('../services/learnerSheetsSyncService');
+const { applyCategoryAuthorization } = require('../services/packageAuthorizationService');
+
+const activationStatusSyncCooldown = new Map();
+const STATUS_SYNC_COOLDOWN_MS = 30 * 1000;
 
 /**
  * Safely triggers a non-fatal onboarding Google Sheets sync after backend
@@ -500,6 +504,7 @@ async function authorizeCategory(req, res, next) {
       paymentReference,
       paymentNotes,
       verified = true,
+      overrideSheetsAssignment = false,
     } = req.body || {};
 
     if (!studentId || !mongoose.isValidObjectId(studentId)) {
@@ -545,128 +550,45 @@ async function authorizeCategory(req, res, next) {
       return res.status(404).json({ error: 'Configured package for selected category not found', code: 'PACKAGE_NOT_FOUND' });
     }
 
-    // Dynamically resolve courses from DB for the selected category
-    const categoryCourses = await packageService.resolveCoursesForCategory(catConfig.category);
-    if (!categoryCourses || categoryCourses.length === 0) {
-      return res.status(400).json({ error: 'No published courses resolved for this category', code: 'NO_COURSES_IN_CATEGORY' });
-    }
-
-    const courseIds = categoryCourses.map((c) => c._id);
-    const courseTitles = categoryCourses.map((c) => c.title);
-
-    let activation = await DeviceActivation.findOne({ studentId: student._id });
-    if (!activation) {
-      activation = new DeviceActivation({
-        studentId: student._id,
-        email: student.email,
+    const existingActivation = await DeviceActivation.findOne({ studentId: student._id }).lean();
+    if (
+      existingActivation?.authorizationSource === 'google_sheets' &&
+      existingActivation?.sheetsVerificationStatus === 'verified' &&
+      existingActivation?.pinCategory &&
+      existingActivation.pinCategory !== catConfig.category &&
+      !overrideSheetsAssignment
+    ) {
+      return res.status(409).json({
+        error: `Learner was already verified via Google Sheets for Category ${existingActivation.pinCategory} (${existingActivation.sheetsVerifiedTab || 'Google Sheets'}). Confirm override to change their category manually.`,
+        code: 'SHEETS_OVERRIDE_REQUIRED',
+        sheetsVerifiedCategory: existingActivation.pinCategory,
+        sheetsVerifiedTab: existingActivation.sheetsVerifiedTab || '',
       });
     }
 
     const isVerified = Boolean(verified);
-
-    activation.packageId = pkg._id;
-    activation.packageIdentifier = catConfig.packageIdentifier;
-    activation.packageName = pkg.name;
-    activation.pinCategory = catConfig.category;
-    activation.authorizedCourses = courseIds;
-
-    activation.paymentStatus = isVerified ? 'verified' : 'pending';
-    activation.paymentVerifiedAt = isVerified ? new Date() : null;
-    activation.paymentVerifiedBy = isVerified ? req.user._id : null;
-    if (paymentAmount !== undefined && paymentAmount !== '') {
-      const amt = Number(paymentAmount);
-      if (Number.isNaN(amt) || amt < 0) {
-        return res.status(400).json({ error: 'Payment amount must be a valid non-negative number', code: 'INVALID_AMOUNT' });
-      }
-      activation.paymentAmount = amt;
-    } else if (!activation.paymentAmount) {
-      activation.paymentAmount = pkg.price || 0;
-    }
-    if (paymentReference !== undefined) activation.paymentReference = String(paymentReference).trim();
-    if (paymentNotes !== undefined) activation.paymentNotes = String(paymentNotes).trim();
-
-    // Clear any legacy per-learner generated PIN hashes
-    activation.pinHash = null;
-    activation.pinSalt = null;
-    activation.failedPinAttempts = 0;
-    activation.lockedUntil = null;
-
-    if (!activation.isActivated) {
-      activation.status = isVerified ? 'course_authorized' : 'payment_pending';
-    }
-
-    activation.auditLog.push({
-      action: 'category_authorized',
-      performedBy: req.user._id,
-      performedAt: new Date(),
-      details: {
-        pinCategory: catConfig.category,
-        packageId: pkg._id,
-        packageIdentifier: catConfig.packageIdentifier,
-        packageName: pkg.name,
-        coursesCount: courseIds.length,
-        courseTitles,
-        paymentStatus: activation.paymentStatus,
-        paymentReference: activation.paymentReference,
-        paymentAmount: activation.paymentAmount,
-      },
-    });
-
-    await activation.save();
-
-    // Remove any stale package-sourced grants outside the newly selected category,
-    // while preserving individual Razorpay / manual / complimentary course grants.
-    await CourseAccess.deleteMany({
-      studentId: student._id,
-      source: 'package',
-      courseId: { $nin: courseIds },
-    });
-
-    // If the learner's device is already activated and payment is verified, immediately reconcile
-    // package CourseAccess grants and fullAccess flag to match the newly authorized category.
-    if (activation.isActivated && isVerified) {
-      for (const cId of courseIds) {
-        await CourseAccess.findOneAndUpdate(
-          { studentId: student._id, courseId: cId },
-          {
-            $set: {
-              active: true,
-              suspended: false,
-              suspensionReason: '',
-              source: 'package',
-              packageId: pkg._id,
-            },
-            $setOnInsert: {
-              studentId: student._id,
-              courseId: cId,
-            },
-          },
-          { upsert: true, new: true }
-        );
-      }
-
-      if (catConfig.category === 'C' || catConfig.isFullAccess) {
-        student.fullAccess = true;
-        await student.save();
-      } else if (!student.fullAccessGrantedBy) {
-        // Downgraded from Category C to Category A/B where Full Access was only via package
-        student.fullAccess = false;
-        await student.save();
-      }
-    }
-
-    if (isVerified) {
-      try {
-        await Notification.create({
-          userId: student._id,
-          type: 'access_granted',
-          title: `${catConfig.name} Authorized`,
-          message: activation.isActivated
-            ? `Your payment has been verified and your access for "${pkg.name}" (Category ${catConfig.category}) is active. Included courses: ${courseTitles.join(', ')}.`
-            : `Your payment has been verified and your account is authorized for "${pkg.name}" (Category ${catConfig.category}). Visit /activate to unlock your courses with your category activation PIN.`,
-          link: activation.isActivated ? '/my-courses' : '/activate',
-        });
-      } catch {}
+    let authResult;
+    try {
+      authResult = await applyCategoryAuthorization({
+        student,
+        catConfig,
+        pkg,
+        verified: isVerified,
+        source: 'manual',
+        performedBy: req.user._id,
+        auditAction: overrideSheetsAssignment ? 'category_override_authorized' : 'category_authorized',
+        auditNotes: overrideSheetsAssignment ? 'Manual admin override of Google Sheets assignment.' : '',
+        paymentAmount,
+        paymentReference,
+        paymentNotes,
+        markSheetsOverride: Boolean(overrideSheetsAssignment),
+        notify: isVerified,
+      });
+    } catch (authErr) {
+      return res.status(authErr.status || 400).json({
+        error: authErr.message,
+        code: authErr.code || 'CATEGORY_AUTHORIZATION_FAILED',
+      });
     }
 
     await activity.log(
@@ -682,15 +604,10 @@ async function authorizeCategory(req, res, next) {
 
     await syncStudentSheetsSafely(student, req);
 
-    const populated = await DeviceActivation.findById(activation._id)
-      .populate('authorizedCourses', 'title thumbnail accent price category slug')
-      .populate('packageId', 'name identifier slug tier description price features')
-      .populate('paymentVerifiedBy', 'name email');
-
     res.json({
       message: `Payment ${isVerified ? 'verified' : 'recorded'} and Category ${catConfig.category} (${pkg.name}) authorized for ${student.name}.`,
       category: catConfig.category,
-      activation: populated,
+      activation: authResult.activation,
     });
   } catch (err) {
     next(err);
@@ -1157,28 +1074,36 @@ async function activateDevice(req, res, next) {
       });
     }
 
-    // 7b. Enforce Class Roster / Full LMS Eligibility (PIN alone is never sufficient;
+    // 7b. Enforce Class Roster / Verified Google Sheets Onboarding / Full LMS Eligibility (PIN alone is never sufficient;
     // existing legacy individual-PIN records honor their already-issued pre-cutoff authorization)
-    if (!usedLegacyIndividualPin && assignedCategory && (assignedCategory.category === 'A' || assignedCategory.category === 'B')) {
-      try {
-        eligibilityCheckResult = await verifyStudentClassEligibility({
-          email: student.email,
-          categoryConfig: assignedCategory,
-          sheetsClient: req.app?.get?.('sheetsClient') || undefined,
-        });
-      } catch (rosterErr) {
-        return res.status(rosterErr.status || 503).json({
-          error: 'Unable to verify class eligibility from Google Sheets right now. Please contact administrator.',
-          detail: rosterErr.message,
-          code: rosterErr.code || 'CLASS_ROSTER_UNAVAILABLE',
-        });
-      }
+    const isVerifiedViaSheetsOnboarding =
+      activation.authorizationSource === 'google_sheets' &&
+      activation.sheetsVerificationStatus === 'verified' &&
+      activation.paymentStatus === 'verified' &&
+      activation.pinCategory === assignedCategory?.category;
 
-      if (!eligibilityCheckResult?.eligible) {
-        return res.status(403).json({
-          error: `Your account email (${student.email}) is not eligible for ${assignedCategory.className} (Tier ${assignedCategory.tier}) activation with this PIN.`,
-          code: 'CLASS_NOT_ELIGIBLE',
-        });
+    if (!usedLegacyIndividualPin && assignedCategory && (assignedCategory.category === 'A' || assignedCategory.category === 'B')) {
+      if (!isVerifiedViaSheetsOnboarding) {
+        try {
+          eligibilityCheckResult = await verifyStudentClassEligibility({
+            email: student.email,
+            categoryConfig: assignedCategory,
+            sheetsClient: req.app?.get?.('sheetsClient') || undefined,
+          });
+        } catch (rosterErr) {
+          return res.status(rosterErr.status || 503).json({
+            error: 'Unable to verify class eligibility from Google Sheets right now. Please contact administrator.',
+            detail: rosterErr.message,
+            code: rosterErr.code || 'CLASS_ROSTER_UNAVAILABLE',
+          });
+        }
+
+        if (!eligibilityCheckResult?.eligible) {
+          return res.status(403).json({
+            error: `Your account email (${student.email}) is not eligible for ${assignedCategory.className} (Tier ${assignedCategory.tier}) activation with this PIN.`,
+            code: 'CLASS_NOT_ELIGIBLE',
+          });
+        }
       }
     } else if (!usedLegacyIndividualPin && assignedCategory && (assignedCategory.category === 'C' || assignedCategory.isFullAccess)) {
       const hasVerifiedFullLmsAuth =
@@ -1423,9 +1348,30 @@ async function getActivationStatus(req, res, next) {
     }
 
     const student = req.user;
-    const activation = await DeviceActivation.findOne({ studentId: student._id })
+    let activation = await DeviceActivation.findOne({ studentId: student._id })
       .populate('packageId', 'name slug identifier tier price description')
       .populate('authorizedCourses', 'title thumbnail accent price category slug');
+
+    // If profile is completed and learner is still awaiting verification, run cooldown-guarded
+    // Google Sheets onboarding verification so newly added roster/sheet learners authorize automatically.
+    const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+    const studentKey = String(student._id);
+    const lastSyncAttempt = activationStatusSyncCooldown.get(studentKey) || 0;
+    const shouldAutoVerifyViaSheets =
+      student.role === 'student' &&
+      student.profileCompleted &&
+      !activation?.isActivated &&
+      activation?.paymentStatus !== 'verified' &&
+      activation?.authorizationSource !== 'manual' &&
+      (forceRefresh || Date.now() - lastSyncAttempt > STATUS_SYNC_COOLDOWN_MS);
+
+    if (shouldAutoVerifyViaSheets) {
+      activationStatusSyncCooldown.set(studentKey, Date.now());
+      await syncStudentSheetsSafely(student, req);
+      activation = await DeviceActivation.findOne({ studentId: student._id })
+        .populate('packageId', 'name slug identifier tier price description')
+        .populate('authorizedCourses', 'title thumbnail accent price category slug');
+    }
 
     const clientDeviceId = req.headers['x-device-id'];
     const isCurrentDevice = Boolean(
@@ -1477,6 +1423,15 @@ async function getActivationStatus(req, res, next) {
       package: activation?.packageId || null,
       authorizedCourses: activation?.authorizedCourses || [],
       onboardingDetailsSubmittedAt: activation?.onboardingDetailsSubmittedAt || student.onboardingSubmittedAt || null,
+      authorizationSource: activation?.authorizationSource || '',
+      sheetsVerificationStatus: activation?.sheetsVerificationStatus || 'pending',
+      sheetsVerifiedAt: activation?.sheetsVerifiedAt || null,
+      sheetsVerifiedCategory: activation?.sheetsVerifiedCategory || '',
+      sheetsVerifiedTab: activation?.sheetsVerifiedTab || '',
+      sheetsVerificationError: activation?.sheetsVerificationError || '',
+      hasPinNotification: Boolean(activation?.pinNotificationSentAt),
+      lastPinNotifiedCategory: activation?.lastPinNotifiedCategory || '',
+      pinNotificationSentAt: activation?.pinNotificationSentAt || null,
     });
   } catch (err) {
     next(err);

@@ -23,6 +23,11 @@ const DeviceActivation = require('../models/DeviceActivation');
 const Package = require('../models/Package');
 const settingsService = require('./settingsService');
 const {
+  FIXED_PIN_CATEGORIES,
+  resolveCategoryByInput,
+} = require('../constants');
+const { applyCategoryAuthorization } = require('./packageAuthorizationService');
+const {
   prepareLearnerSpreadsheetRow,
   resolveAssignedPinCategory,
   SPREADSHEET_COLUMNS,
@@ -418,6 +423,327 @@ async function selectAppropriateSheet(sheetsApi, spreadsheetId, preferredTab = '
   }
 }
 
+const PLACEHOLDER_SHEET_VALUES = new Set([
+  '',
+  '-',
+  '--',
+  'none',
+  'none assigned',
+  'n/a',
+  'na',
+  'pending',
+  'pending admin verification',
+  'unassigned',
+]);
+
+function isMeaningfulSheetCell(value) {
+  const clean = String(value || '').trim().toLowerCase();
+  return clean.length > 0 && !PLACEHOLDER_SHEET_VALUES.has(clean);
+}
+
+/**
+ * Extracts explicit Category (A/B/C) or Package assignment from an existing
+ * 'LMS Onboarding Profile' row, failing closed on unrecognized non-empty strings.
+ */
+function extractOnboardingSheetCategory(existingRowData = [], columnMap = []) {
+  if (!Array.isArray(existingRowData) || !existingRowData.length) {
+    return { categoryConfig: null, invalidValue: null };
+  }
+  const catColIdx = columnMap.findIndex((k) => k === 'Assigned PIN Category');
+  const pkgColIdx = columnMap.findIndex((k) => k === 'Assigned Package');
+
+  const rawCategory = catColIdx !== -1 ? String(existingRowData[catColIdx] || '').trim() : '';
+  const rawPackage = pkgColIdx !== -1 ? String(existingRowData[pkgColIdx] || '').trim() : '';
+
+  if (isMeaningfulSheetCell(rawCategory)) {
+    const resolved = resolveCategoryByInput(rawCategory);
+    if (resolved) return { categoryConfig: resolved, invalidValue: null };
+    return { categoryConfig: null, invalidValue: rawCategory };
+  }
+
+  if (isMeaningfulSheetCell(rawPackage)) {
+    const resolved = resolveCategoryByInput(rawPackage);
+    if (resolved) return { categoryConfig: resolved, invalidValue: null };
+    return { categoryConfig: null, invalidValue: rawPackage };
+  }
+
+  return { categoryConfig: null, invalidValue: null };
+}
+
+/**
+ * Matches a normalized learner email inside raw spreadsheet rows.
+ */
+function findEmailMatchInSheetRows(rows = [], normalizedEmail) {
+  if (!rows.length || !normalizedEmail) {
+    return { matchedRowIndex: null, checkedRows: 0 };
+  }
+
+  const headerRow = rows[0] || [];
+  const emailColIndexes = [];
+  headerRow.forEach((cell, idx) => {
+    const norm = normalizeKey(cell);
+    if (
+      norm === 'email' ||
+      norm === 'emailaddress' ||
+      norm === 'studentemail' ||
+      norm === 'learneremail' ||
+      norm === 'emailid' ||
+      norm === 'mail' ||
+      norm.includes('email')
+    ) {
+      emailColIndexes.push(idx);
+    }
+  });
+
+  const hasExplicitEmailHeader = emailColIndexes.length > 0;
+  const dataRows = hasExplicitEmailHeader ? rows.slice(1) : rows;
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  let matchedRowIndex = null;
+  for (let i = 0; i < dataRows.length; i++) {
+    const row = dataRows[i] || [];
+    const candidateCols = hasExplicitEmailHeader ? emailColIndexes : row.map((_, idx) => idx);
+
+    for (const colIdx of candidateCols) {
+      const rawCell = row[colIdx];
+      if (!rawCell) continue;
+      const cleanCell = String(rawCell).trim().toLowerCase();
+      if (!emailPattern.test(cleanCell)) continue;
+      if (cleanCell === normalizedEmail) {
+        matchedRowIndex = hasExplicitEmailHeader ? i + 2 : i + 1;
+        break;
+      }
+    }
+    if (matchedRowIndex !== null) break;
+  }
+
+  return { matchedRowIndex, checkedRows: dataRows.length };
+}
+
+/**
+ * Loads Class C (optional), Class A, and Class B roster tabs from the roster
+ * workbook once so batch syncs can check many learners without repeated API reads.
+ */
+async function fetchRosterSnapshot({ spreadsheetId, sheetsClient }) {
+  if (!spreadsheetId) return null;
+
+  const sheets = sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
+  const meta = await sheets.spreadsheets.get({ spreadsheetId });
+  const tabs = meta.data?.sheets || [];
+  if (!tabs.length) {
+    const err = new Error('Student class spreadsheet contains no worksheet tabs.');
+    err.status = 503;
+    err.code = 'CLASS_ROSTER_UNAVAILABLE';
+    throw err;
+  }
+
+  const findTab = (names, fallbackIdx = null) => {
+    for (const name of names) {
+      if (!name) continue;
+      const found = tabs.find(
+        (t) => String(t.properties?.title || '').trim().toLowerCase() === String(name).trim().toLowerCase()
+      );
+      if (found) return found;
+    }
+    if (Number.isInteger(fallbackIdx) && tabs[fallbackIdx]) {
+      return tabs[fallbackIdx];
+    }
+    return null;
+  };
+
+  const candidates = [
+    {
+      catConfig: FIXED_PIN_CATEGORIES.C,
+      tab: findTab([process.env.LMS_CLASS_C_TAB, 'Full LMS', 'Class C', 'Category C', 'Tier 3'], null),
+    },
+    {
+      catConfig: FIXED_PIN_CATEGORIES.A,
+      tab: findTab([FIXED_PIN_CATEGORIES.A.sheetTabName, 'Class A', 'Category A'], FIXED_PIN_CATEGORIES.A.sheetTabIndex),
+    },
+    {
+      catConfig: FIXED_PIN_CATEGORIES.B,
+      tab: findTab([FIXED_PIN_CATEGORIES.B.sheetTabName, 'Class B', 'Category B'], FIXED_PIN_CATEGORIES.B.sheetTabIndex),
+    },
+  ];
+
+  const entries = [];
+  for (const item of candidates) {
+    if (!item.tab) continue;
+    const tabTitle = item.tab.properties.title;
+    const valuesRes = await sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: `'${tabTitle}'!A:Z`,
+    });
+    entries.push({
+      catConfig: item.catConfig,
+      tabTitle,
+      rows: valuesRes.data?.values || [],
+    });
+  }
+
+  return { spreadsheetId, entries };
+}
+
+async function verifyStudentRosterCategories({ email, spreadsheetId, sheetsClient, snapshot = null }) {
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  if (!normalizedEmail || !spreadsheetId) {
+    return { matched: false, categoryConfig: null, tabTitle: '' };
+  }
+
+  const resolvedSnapshot = snapshot || (await fetchRosterSnapshot({ spreadsheetId, sheetsClient }));
+  if (!resolvedSnapshot) {
+    return { matched: false, categoryConfig: null, tabTitle: '' };
+  }
+
+  for (const entry of resolvedSnapshot.entries) {
+    const match = findEmailMatchInSheetRows(entry.rows, normalizedEmail);
+    if (match.matchedRowIndex !== null) {
+      return {
+        matched: true,
+        categoryConfig: entry.catConfig,
+        tabTitle: entry.tabTitle,
+        matchedRowIndex: match.matchedRowIndex,
+      };
+    }
+  }
+
+  return { matched: false, categoryConfig: null, tabTitle: '' };
+}
+
+async function recordSheetsVerificationState(studentId, email, fields) {
+  if (!studentId) return null;
+  return DeviceActivation.findOneAndUpdate(
+    { studentId },
+    {
+      $set: fields,
+      $setOnInsert: {
+        studentId,
+        email: String(email || '').trim().toLowerCase(),
+        status: 'payment_pending',
+        paymentStatus: 'pending',
+      },
+    },
+    { upsert: true, new: true }
+  );
+}
+
+/**
+ * Resolves package/category eligibility from Google Sheets ('lms onboarding profile'
+ * and the Class A/B/C roster workbook) and automatically authorizes + sends a
+ * deduplicated activation PIN notification without overwriting explicit Admin overrides.
+ */
+async function resolveAndAutoAuthorizeFromSheets({
+  user,
+  activation,
+  existingRowData = null,
+  columnMap = [],
+  sheets,
+  options = {},
+  rosterSnapshot = null,
+}) {
+  if (!user || user.role !== 'student' || user.status === 'deleted' || !user.profileCompleted) {
+    return { status: 'skipped', activation };
+  }
+
+  if (
+    activation &&
+    (activation.authorizationSource === 'manual' ||
+      activation.sheetsOverrideByAdmin ||
+      (activation.paymentStatus === 'verified' && !activation.authorizationSource && activation.paymentVerifiedBy))
+  ) {
+    return { status: 'manual_preserved', activation };
+  }
+
+  const onboardingInfo = extractOnboardingSheetCategory(existingRowData || [], columnMap);
+  const onboardingCat = onboardingInfo.categoryConfig;
+  const rosterSpreadsheetId =
+    options.rosterSpreadsheetId !== undefined
+      ? options.rosterSpreadsheetId
+      : process.env.LMS_STUDENT_SPREADSHEET_ID || '';
+
+  let rosterMatch = { matched: false, categoryConfig: null, tabTitle: '' };
+  if (rosterSpreadsheetId && !options.skipRosterCheck) {
+    try {
+      rosterMatch = await verifyStudentRosterCategories({
+        email: user.email,
+        spreadsheetId: rosterSpreadsheetId,
+        sheetsClient: options.rosterSheetsClient || sheets,
+        snapshot: rosterSnapshot,
+      });
+    } catch (rosterErr) {
+      const formatted = formatSyncError(rosterErr, rosterSpreadsheetId, getServiceAccountEmail());
+      const failedAct = await recordSheetsVerificationState(user._id, user.email, {
+        sheetsVerificationStatus: 'failed',
+        sheetsVerificationError: formatted,
+      });
+      return { status: 'failed', error: formatted, activation: failedAct };
+    }
+  }
+
+  let matchedCat = null;
+  let matchedTab = '';
+
+  if (rosterMatch.matched && rosterMatch.categoryConfig?.category === 'C') {
+    matchedCat = rosterMatch.categoryConfig;
+    matchedTab = `Roster: ${rosterMatch.tabTitle}`;
+  } else if (onboardingCat?.category === 'C') {
+    matchedCat = onboardingCat;
+    matchedTab = 'Onboarding Sheet';
+  } else if (rosterMatch.matched && rosterMatch.categoryConfig) {
+    matchedCat = rosterMatch.categoryConfig;
+    matchedTab = `Roster: ${rosterMatch.tabTitle}`;
+  } else if (onboardingCat && !onboardingInfo.invalidValue) {
+    matchedCat = onboardingCat;
+    matchedTab = 'Onboarding Sheet';
+  }
+
+  if (!matchedCat) {
+    if (onboardingInfo.invalidValue) {
+      const errMsg = `Unrecognized package/category in Google Sheets: "${onboardingInfo.invalidValue}"`;
+      const failedAct = await recordSheetsVerificationState(user._id, user.email, {
+        sheetsVerificationStatus: 'failed',
+        sheetsVerificationError: errMsg,
+      });
+      return { status: 'failed', error: errMsg, activation: failedAct };
+    }
+
+    const notMatchedAct = await recordSheetsVerificationState(user._id, user.email, {
+      sheetsVerificationStatus: 'not_matched',
+      sheetsVerificationError: '',
+    });
+    return { status: 'not_matched', activation: notMatchedAct };
+  }
+
+  try {
+    const authResult = await applyCategoryAuthorization({
+      student: user,
+      catConfig: matchedCat,
+      verified: true,
+      source: 'google_sheets',
+      auditAction: 'sheets_auto_authorized',
+      auditNotes: `Automatically verified & authorized via Google Sheets (${matchedTab}).`,
+      sheetsTab: matchedTab,
+      notify: true,
+    });
+
+    return {
+      status: 'verified',
+      category: matchedCat.category,
+      sheetsTab: matchedTab,
+      activation: authResult.activation,
+      notificationSentNow: authResult.notificationSentNow,
+      notification: authResult.notification,
+    };
+  } catch (authErr) {
+    const msg = authErr?.message || 'Failed to auto-authorize verified Google Sheets package.';
+    const failedAct = await recordSheetsVerificationState(user._id, user.email, {
+      sheetsVerificationStatus: 'failed',
+      sheetsVerificationError: msg,
+    });
+    return { status: 'failed', error: msg, activation: failedAct };
+  }
+}
+
 /**
  * Synchronizes a single learner's complete onboarding profile to the Google Sheets workbook.
  *
@@ -445,12 +771,9 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
       options.sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
 
     // Fetch related activation data if available
-    const activation = await DeviceActivation.findOne({ studentId: user._id })
+    let activation = await DeviceActivation.findOne({ studentId: user._id })
       .populate('packageId', 'name identifier slug tier')
       .lean();
-
-    // Prepare standard dictionary of all onboarding fields
-    const rowDict = prepareLearnerSpreadsheetRow(user, activation);
 
     // Identify the appropriate sheet from the workbook
     let configuredTab = '';
@@ -496,11 +819,32 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
       }
     }
 
+    const existingRowData = targetRowIndex > 0 ? existingRows[targetRowIndex - 2] || [] : [];
+
+    // Automatically verify eligibility / assigned package from Google Sheets
+    // BEFORE composing the updated row dictionary written back to the sheet.
+    const autoAuth = await resolveAndAutoAuthorizeFromSheets({
+      user,
+      activation,
+      existingRowData,
+      columnMap,
+      sheets,
+      options,
+    });
+    if (autoAuth?.activation) {
+      activation =
+        typeof autoAuth.activation.toObject === 'function'
+          ? autoAuth.activation.toObject()
+          : autoAuth.activation;
+    }
+
+    // Prepare standard dictionary of all onboarding fields using the resolved activation
+    const rowDict = prepareLearnerSpreadsheetRow(user, activation);
+
     let action = 'appended';
 
     if (targetRowIndex > 0) {
       // UPDATE EXISTING ROW in-place (preserves any unmapped/manual columns)
-      const existingRowData = existingRows[targetRowIndex - 2] || [];
       const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
 
       await sheets.spreadsheets.values.update({
@@ -558,6 +902,13 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
       sheet: targetSheet,
       rowIndex: targetRowIndex,
       spreadsheetId,
+      autoVerification: {
+        status: autoAuth?.status || 'skipped',
+        category: autoAuth?.category || '',
+        sheetsTab: autoAuth?.sheetsTab || '',
+        notificationSent: Boolean(autoAuth?.notificationSentNow),
+        error: autoAuth?.error || '',
+      },
     };
   } catch (err) {
     const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
@@ -573,6 +924,12 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
         await User.findByIdAndUpdate(user._id, {
           googleSheetsSyncStatus: 'failed',
           googleSheetsSyncError: errorMsg,
+        });
+      }
+      if (user.role === 'student' && user.profileCompleted) {
+        await recordSheetsVerificationState(user._id, user.email, {
+          sheetsVerificationStatus: 'failed',
+          sheetsVerificationError: errorMsg,
         });
       }
     } catch (saveErr) {
@@ -752,6 +1109,24 @@ async function migrateHistoricalLearners(options = {}) {
     const updateLearnerMeta = [];
     const errors = [];
 
+    // Fetch class roster workbook snapshot once for batch auto-verification
+    let rosterSnapshot = null;
+    let rosterSnapshotError = null;
+    const rosterSpreadsheetId =
+      options.rosterSpreadsheetId !== undefined
+        ? options.rosterSpreadsheetId
+        : process.env.LMS_STUDENT_SPREADSHEET_ID || '';
+    if (rosterSpreadsheetId && !options.skipRosterCheck) {
+      try {
+        rosterSnapshot = await fetchRosterSnapshot({
+          spreadsheetId: rosterSpreadsheetId,
+          sheetsClient: options.rosterSheetsClient || sheets,
+        });
+      } catch (snapErr) {
+        rosterSnapshotError = formatSyncError(snapErr, rosterSpreadsheetId, serviceEmail);
+      }
+    }
+
     for (const learner of learners) {
       const learnerIdStr = String(learner._id).trim();
       const learnerEmailStr = String(learner.email || '').trim().toLowerCase();
@@ -761,12 +1136,38 @@ async function migrateHistoricalLearners(options = {}) {
         (learnerEmailStr && rowMapByEmail.get(learnerEmailStr)) ||
         null;
 
-      const activation = activationMap.get(learnerIdStr) || null;
+      const existingRowData = existingRowIdx ? existingRows[existingRowIdx - 2] || [] : [];
+      let activation = activationMap.get(learnerIdStr) || null;
+
+      if (learner.profileCompleted && !options.skipAutoAuthorization) {
+        if (rosterSnapshotError) {
+          await recordSheetsVerificationState(learner._id, learner.email, {
+            sheetsVerificationStatus: 'failed',
+            sheetsVerificationError: rosterSnapshotError,
+          });
+        } else {
+          const autoAuth = await resolveAndAutoAuthorizeFromSheets({
+            user: learner,
+            activation,
+            existingRowData,
+            columnMap,
+            sheets,
+            options: { ...options, skipRosterCheck: Boolean(!rosterSpreadsheetId || options.skipRosterCheck) },
+            rosterSnapshot,
+          });
+          if (autoAuth?.activation) {
+            activation =
+              typeof autoAuth.activation.toObject === 'function'
+                ? autoAuth.activation.toObject()
+                : autoAuth.activation;
+          }
+        }
+      }
+
       const rowDict = prepareLearnerSpreadsheetRow(learner, activation);
 
       if (existingRowIdx) {
         // UPDATE existing row
-        const existingRowData = existingRows[existingRowIdx - 2] || [];
         const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
 
         batchUpdates.push({
@@ -950,45 +1351,14 @@ async function verifyStudentClassEligibility({ email, categoryConfig, spreadshee
       return { eligible: false, tabTitle, spreadsheetId, checkedRows: 0 };
     }
 
-    const headerRow = rows[0] || [];
-    const emailColIndexes = [];
-    headerRow.forEach((cell, idx) => {
-      const norm = normalizeKey(cell);
-      if (norm === 'email' || norm === 'emailaddress' || norm === 'studentemail' || norm === 'learneremail' || norm === 'emailid' || norm === 'mail' || norm.includes('email')) {
-        emailColIndexes.push(idx);
-      }
-    });
-
-    const hasExplicitEmailHeader = emailColIndexes.length > 0;
-    const dataRows = hasExplicitEmailHeader ? rows.slice(1) : rows;
-    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-    let matchedRowIndex = null;
-    for (let i = 0; i < dataRows.length; i++) {
-      const row = dataRows[i] || [];
-      const candidateCols = hasExplicitEmailHeader
-        ? emailColIndexes
-        : row.map((_, idx) => idx);
-
-      for (const colIdx of candidateCols) {
-        const rawCell = row[colIdx];
-        if (!rawCell) continue;
-        const cleanCell = String(rawCell).trim().toLowerCase();
-        if (!emailPattern.test(cleanCell)) continue;
-        if (cleanCell === normalizedEmail) {
-          matchedRowIndex = hasExplicitEmailHeader ? i + 2 : i + 1;
-          break;
-        }
-      }
-      if (matchedRowIndex !== null) break;
-    }
+    const { matchedRowIndex, checkedRows } = findEmailMatchInSheetRows(rows, normalizedEmail);
 
     return {
       eligible: matchedRowIndex !== null,
       tabTitle,
       spreadsheetId,
       matchedRowIndex,
-      checkedRows: dataRows.length,
+      checkedRows,
     };
   } catch (err) {
     if (err.code === 'CLASS_ROSTER_UNAVAILABLE') throw err;
@@ -1044,6 +1414,8 @@ module.exports = {
   backfillHistoricalAssignedPinCategories,
   ensureSheetHeaders,
   verifyStudentClassEligibility,
+  verifyStudentRosterCategories,
+  resolveAndAutoAuthorizeFromSheets,
   testWorkbookConnection,
   getTargetSpreadsheetId,
   getServiceAccountEmail,

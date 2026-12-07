@@ -452,14 +452,33 @@ async function completeProfile(req, res, next) {
       { setting: 'admin.learnerRegistered' }
     );
 
-    // Synchronize complete onboarding profile to Google Sheets (non-blocking)
-    syncLearnerProfileToSheets(req.user).catch((err) => {
+    // Attempt timely Google Sheets onboarding sync + auto-authorization (fail-closed, non-fatal)
+    const sheetsClient = req.app?.get?.('onboardingSheetsClient') || undefined;
+    const rosterSheetsClient = req.app?.get?.('sheetsClient') || undefined;
+    const syncOptions = {
+      ...(sheetsClient ? { sheetsClient } : {}),
+      ...(rosterSheetsClient ? { rosterSheetsClient } : {}),
+    };
+    let sheetsSyncResult = null;
+    try {
+      const syncPromise = syncLearnerProfileToSheets(req.user, syncOptions);
+      sheetsSyncResult = await Promise.race([
+        syncPromise,
+        new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+      ]);
+      if (sheetsSyncResult?.timedOut) {
+        syncPromise.catch((err) => {
+          console.error('[sheets-sync] completeProfile background error:', err.message);
+        });
+      }
+    } catch (err) {
       console.error('[sheets-sync] completeProfile error:', err.message);
-    });
+    }
 
     res.json({
       message: 'Comprehensive profile saved successfully. You can now activate your eligible course category or enroll in a package.',
       student: req.user,
+      sheetsVerification: sheetsSyncResult?.autoVerification || null,
     });
   } catch (err) {
     next(err);
