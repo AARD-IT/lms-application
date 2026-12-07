@@ -529,14 +529,12 @@ export default function CourseLearning() {
                       <ul className="mt-4 space-y-2">
                         {resources.map((resource) => {
                           const Icon = RESOURCE_ICON[resource.type] || FileText;
-                          const href = safeExternalUrl(resource.url);
+                          const maskedPath = resource.resourcePath || null;
                           return (
                             <li key={resource.id}>
-                              <a
-                                href={href || undefined}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                aria-disabled={!href}
+                              <Link
+                                to={maskedPath || '#'}
+                                aria-disabled={!maskedPath}
                                 className="group flex items-center gap-3 rounded-xl border border-ink-100 bg-white p-3.5 transition hover:border-primary-200 hover:shadow-sm"
                               >
                                 <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-primary-50 text-primary-600">
@@ -552,7 +550,7 @@ export default function CourseLearning() {
                                 <span className="inline-flex shrink-0 items-center gap-1 text-[13px] font-semibold text-primary-700 group-hover:text-primary-800">
                                   Open <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                                 </span>
-                              </a>
+                              </Link>
                             </li>
                           );
                         })}

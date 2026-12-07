@@ -224,11 +224,38 @@ router.post('/admin/lessons', ...superAdmin, adminController.addLesson);
 router.put('/admin/lessons/:id', ...superAdmin, adminController.updateLesson);
 router.delete('/admin/lessons/:id', ...superAdmin, adminController.deleteLesson);
 
-// --- resources (study materials / PDFs) ---
-// Strictly course-authorized: only learners with valid course access can list or view resources.
+// --- resources (study materials / PDFs / videos) ---
+// Strictly course-authorized & UUID-mapped: every folder & nested subfolder uses UUID paths.
 router.get('/courses/:courseId/resources', requireAuth, resourceController.listResourcesForCourse);
 router.get('/resources/mine', requireAuth, resourceController.listMine);
+router.get('/resources/:id/view', requireAuth, resourceController.getResourceViewer);
+router.get('/resources/:id/tree/*', requireAuth, resourceController.getResourceTreeViewer);
+router.post('/resources/:id/playback-session', requireAuth, resourceController.createResourcePlaybackSession);
+router.post(
+  '/resources/:id/files/:fileUuid/playback-session',
+  requireAuth,
+  resourceController.createResourcePlaybackSession
+);
+router.post('/resources/:id/colab', requireAuth, resourceController.launchResourceColab);
+router.post('/resources/:id/files/:fileUuid/colab', requireAuth, resourceController.launchResourceColab);
+router.get(
+  '/resources/:id/files/:fileUuid/content',
+  resourceController.requireResourceStreamAuth,
+  resourceController.streamResourceContent
+);
+router.get(
+  '/resources/:id/content',
+  resourceController.requireResourceStreamAuth,
+  resourceController.streamResourceContent
+);
 router.get('/resources/:id', requireAuth, resourceController.getResourceById);
+router.post('/resource/:token/colab', requireAuth, resourceController.launchMaskedResourceColab);
+router.get(
+  '/resource/:token/content',
+  resourceController.requireResourceStreamAuth,
+  resourceController.streamMaskedResourceContent
+);
+router.get('/resource/:token', requireAuth, resourceController.getMaskedResourceView);
 
 // --- course reviews ---
 router.get('/courses/:courseId/reviews', optionalAuth, reviewController.listForCourse);

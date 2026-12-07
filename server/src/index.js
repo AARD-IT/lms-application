@@ -8,6 +8,7 @@ const { connectDB } = require('./config/db');
 const User = require('./models/User');
 const Enrollment = require('./models/Enrollment');
 const DeviceActivation = require('./models/DeviceActivation');
+const Resource = require('./models/Resource');
 const packageService = require('./services/packageService');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const driveService = require('./services/googleDriveService');
@@ -45,6 +46,7 @@ const app = express();
 app.use(
   cors({
     origin: (origin, callback) => callback(null, isOriginAllowed(origin)),
+    credentials: true,
     exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length'],
   })
 );
@@ -127,6 +129,7 @@ async function start() {
     await DeviceActivation.ensureWorkflowCompatibility();
     await User.recoverStaleSessions();
     await packageService.ensureDefaultPackages();
+    await Resource.ensureResourceUuids();
   } catch (err) {
     console.error('[server] Application initialization failed:', err.message);
     if (!IS_PRODUCTION && err.stack) {

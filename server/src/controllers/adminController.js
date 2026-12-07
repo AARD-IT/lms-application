@@ -1026,6 +1026,9 @@ function buildResourceFields(body = {}, { partial = false } = {}) {
   if (body.isPlacementChecklist !== undefined) {
     fields.isPlacementChecklist = Boolean(body.isPlacementChecklist);
   }
+  if (body.isActive !== undefined) {
+    fields.isActive = Boolean(body.isActive);
+  }
   return { fields };
 }
 
@@ -1140,7 +1143,12 @@ async function updateResource(req, res, next) {
       }
     }
 
+    // Keep existing resource UUID stable across metadata and Drive mapping updates
+    const existingUuid = resource.uuid;
     Object.assign(resource, fields);
+    if (existingUuid) {
+      resource.uuid = existingUuid;
+    }
     await resource.save();
 
     await activity.log(req, {

@@ -34,7 +34,11 @@ async function explainFailure(src, showDetails) {
   let res;
   const controller = new AbortController();
   try {
-    res = await fetch(src, { headers: { Range: 'bytes=0-0' }, signal: controller.signal });
+    res = await fetch(src, {
+      credentials: 'include',
+      headers: { Range: 'bytes=0-0' },
+      signal: controller.signal,
+    });
   } catch {
     return { title: 'Could not reach the server.', detail: 'Check your internet connection and reload the page.' };
   }
@@ -268,6 +272,7 @@ export default function VideoPlayer({
         preload="metadata"
         playsInline
         // Basic protection: no native menu, no download entry, no PiP handoff.
+        crossOrigin={/^https?:\/\//i.test(src || '') ? 'use-credentials' : undefined}
         onContextMenu={(e) => e.preventDefault()}
         controlsList="nodownload noplaybackrate noremoteplayback"
         disablePictureInPicture

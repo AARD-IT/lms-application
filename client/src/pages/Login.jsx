@@ -28,19 +28,24 @@ export default function Login() {
   const [submitting, setSubmitting] = useState(false);
 
   /**
-   * Where to land after signing in, in order of preference: the page a
-   * ProtectedRoute bounced the student away from, then an explicit ?next=
-   * (used by the enrol flow), then the dashboard. The parameter is
-   * restricted to in-app paths so it cannot redirect off-site.
+   * Where to land after signing in, in order of preference: an explicit safe
+   * ?redirect= or ?next= query param, the page a ProtectedRoute bounced the
+   * student away from, or the dashboard. Restricted to safe internal LMS paths.
    */
-  const requestedNext = params.get('next') || '';
-  const destination =
-    location.state?.from?.pathname ||
-    (requestedNext.startsWith('/') && !requestedNext.startsWith('//') ? requestedNext : '') ||
-    '/dashboard';
+  const sanitizeRedirect = (raw) =>
+    typeof raw === 'string' && raw.startsWith('/') && !raw.startsWith('//') && !/^\/\\/.test(raw)
+      ? raw
+      : '';
+
+  const fromLocation = location.state?.from
+    ? `${location.state.from.pathname || ''}${location.state.from.search || ''}`
+    : '';
+  const requestedRedirect = params.get('redirect') || params.get('next') || '';
+  const safeRedirect = sanitizeRedirect(requestedRedirect) || sanitizeRedirect(fromLocation);
+  const destination = safeRedirect || '/dashboard';
 
   // Passed along when switching to the sign-up form.
-  const nextQuery = requestedNext ? `?next=${encodeURIComponent(requestedNext)}` : '';
+  const nextQuery = safeRedirect ? `?redirect=${encodeURIComponent(safeRedirect)}` : '';
 
   // Staff land in the admin panel; learners who haven't finished onboarding land on /complete-profile.
   const landingFor = (user) => {

@@ -43,14 +43,17 @@ export default function Register() {
    * continues. Restricted to in-app paths so the parameter cannot be used
    * to bounce someone off-site.
    */
-  const requestedNext = params.get('next') || '';
-  const destination =
-    requestedNext.startsWith('/') && !requestedNext.startsWith('//')
-      ? requestedNext
-      : '/dashboard';
+  const sanitizeRedirect = (raw) =>
+    typeof raw === 'string' && raw.startsWith('/') && !raw.startsWith('//') && !/^\/\\/.test(raw)
+      ? raw
+      : '';
+
+  const requestedRedirect = params.get('redirect') || params.get('next') || '';
+  const safeRedirect = sanitizeRedirect(requestedRedirect);
+  const destination = safeRedirect || '/dashboard';
 
   // Passed along when switching to the sign-in form.
-  const nextQuery = requestedNext ? `?next=${encodeURIComponent(requestedNext)}` : '';
+  const nextQuery = safeRedirect ? `?redirect=${encodeURIComponent(safeRedirect)}` : '';
 
   if (isAuthenticated) return <Navigate to={destination} replace />;
 
