@@ -786,6 +786,15 @@ export default function AdminLearners() {
                                 <span>Sync Failed</span>
                               </p>
                             ) : null}
+                            {learner.activation?.sheetsVerificationStatus === 'verified' ? (
+                              <p className="mt-0.5 text-[10.5px] font-medium text-emerald-700">
+                                Sheets Verified · {learner.activation?.pinNotificationSentAt ? 'PIN Sent' : 'Authorized'}
+                              </p>
+                            ) : learner.activation?.sheetsVerificationStatus === 'failed' ? (
+                              <p className="mt-0.5 text-[10.5px] font-medium text-red-600" title={learner.activation?.sheetsVerificationError}>
+                                Verification Failed
+                              </p>
+                            ) : null}
                           </div>
                         </td>
 

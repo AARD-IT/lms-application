@@ -120,22 +120,42 @@ function resolveCategoryByPin(pin) {
 
 function resolveCategoryByInput(value) {
   const clean = String(value || '').trim().toUpperCase();
+  if (!clean) return null;
   if (FIXED_PIN_CATEGORIES[clean]) return FIXED_PIN_CATEGORIES[clean];
   const lower = clean.toLowerCase();
-  return (
-    FIXED_PIN_LIST.find(
-      (c) =>
-        c.packageIdentifier === lower ||
-        c.pin === lower ||
-        c.className.toLowerCase() === lower ||
-        `tier ${c.tier}` === lower ||
-        `tier_${c.tier}` === lower ||
-        `category_${c.category.toLowerCase()}` === lower ||
-        `category ${c.category.toLowerCase()}` === lower ||
-        `class_${c.category.toLowerCase()}` === lower ||
-        `class ${c.category.toLowerCase()}` === lower
-    ) || null
+  const normalized = lower
+    .replace(/[–—-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const exactMatch = FIXED_PIN_LIST.find(
+    (c) =>
+      c.packageIdentifier === lower ||
+      c.pin === lower ||
+      c.className.toLowerCase() === lower ||
+      c.name.toLowerCase().replace(/[–—-]/g, ' ').replace(/\s+/g, ' ').trim() === normalized ||
+      c.packageName.toLowerCase().replace(/[–—-]/g, ' ').replace(/\s+/g, ' ').trim() === normalized ||
+      `tier ${c.tier}` === normalized ||
+      `tier_${c.tier}` === lower ||
+      `category_${c.category.toLowerCase()}` === lower ||
+      `category ${c.category.toLowerCase()}` === normalized ||
+      `class_${c.category.toLowerCase()}` === lower ||
+      `class ${c.category.toLowerCase()}` === normalized ||
+      (c.sheetTabName && c.sheetTabName.toLowerCase() === lower)
   );
+  if (exactMatch) return exactMatch;
+
+  // Match package name prefixes/substrings when onboarding sheet specifies tier/package descriptions
+  if (normalized.includes('full lms') || normalized.includes('tier 3') || normalized === 'category c' || normalized === 'class c') {
+    return FIXED_PIN_CATEGORIES.C;
+  }
+  if (normalized.includes('advanced skills') || normalized.includes('tier 2')) {
+    return FIXED_PIN_CATEGORIES.A;
+  }
+  if (normalized.includes('core skills') || normalized.includes('tier 1')) {
+    return FIXED_PIN_CATEGORIES.B;
+  }
+  return null;
 }
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;

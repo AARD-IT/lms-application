@@ -99,7 +99,9 @@ async function listLearners(req, res, next) {
         { $match: { studentId: { $in: ids } } },
         { $group: { _id: '$studentId', count: { $sum: 1 } } },
       ]),
-      DeviceActivation.find({ studentId: { $in: ids } }).select('studentId status paymentStatus packageName packageIdentifier isActivated'),
+      DeviceActivation.find({ studentId: { $in: ids } }).select(
+        'studentId status paymentStatus packageName packageIdentifier pinCategory isActivated authorizationSource sheetsVerificationStatus sheetsVerifiedAt sheetsVerifiedCategory sheetsVerifiedTab sheetsVerificationError lastPinNotifiedCategory pinNotificationSentAt'
+      ),
     ]);
 
     const lessonsIn = new Map(lessonCounts.map((r) => [String(r._id), r.count]));
@@ -207,7 +209,16 @@ async function listLearners(req, res, next) {
               paymentStatus: act.paymentStatus,
               packageName: act.packageName,
               packageIdentifier: act.packageIdentifier,
+              pinCategory: act.pinCategory || '',
               isActivated: act.isActivated,
+              authorizationSource: act.authorizationSource || '',
+              sheetsVerificationStatus: act.sheetsVerificationStatus || 'pending',
+              sheetsVerifiedAt: act.sheetsVerifiedAt || null,
+              sheetsVerifiedCategory: act.sheetsVerifiedCategory || '',
+              sheetsVerifiedTab: act.sheetsVerifiedTab || '',
+              sheetsVerificationError: act.sheetsVerificationError || '',
+              lastPinNotifiedCategory: act.lastPinNotifiedCategory || '',
+              pinNotificationSentAt: act.pinNotificationSentAt || null,
             }
           : null,
         courseCount: granted.size,
