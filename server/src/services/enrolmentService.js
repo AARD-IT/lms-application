@@ -31,6 +31,30 @@ function isGrantLive(grant) {
 }
 
 /**
+ * Resolves live package course IDs for a verified DeviceActivation record using the
+ * centralized Package / Category configuration in addition to stored authorizedCourses.
+ */
+async function resolvePackageCourseIdsForActivation(activation) {
+  const ids = new Set((activation?.authorizedCourses || []).map((id) => String(id)));
+  const categoryInput = activation?.packageCategory || activation?.packageIdentifier;
+  if (categoryInput) {
+    const resolved = await packageService.resolveCoursesForCategory(categoryInput);
+    for (const c of resolved) {
+      if (c?._id) ids.add(String(c._id));
+    }
+  } else if (activation?.packageId) {
+    const pkg = await packageService.getPackageByIdOrIdentifier(String(activation.packageId));
+    if (pkg) {
+      const resolved = await packageService.resolveCoursesForPackage(pkg);
+      for (const c of resolved) {
+        if (c?._id) ids.add(String(c._id));
+      }
+    }
+  }
+  return Array.from(ids);
+}
+
+/**
  * Whether `user` may open a course's lessons, videos and materials.
  * Returns { allowed, via: 'staff' | 'full' | 'grant' | 'enrollment' | 'activation', reason?: 'none' | 'expired' | 'suspended', suspensionReason?: string }.
  * Valid access sources include:
@@ -93,8 +117,9 @@ async function courseAccessFor(user, courseId) {
       activation.status === ACTIVATION_STATUS.ACTIVATED &&
       activation.paymentStatus === PAYMENT_STATUS.VERIFIED
     ) {
+      const packageCourseIds = await resolvePackageCourseIdsForActivation(activation);
       const isIncluded =
-        (activation.authorizedCourses || []).some((cId) => String(cId) === String(courseId)) ||
+        packageCourseIds.includes(String(courseId)) ||
         (grant && grant.source === 'package' && isGrantLive(grant));
       if (isIncluded) {
         return { allowed: true, via: 'activation', activation };
@@ -170,7 +195,8 @@ async function grantedCourseIds(studentId) {
     activation.status === ACTIVATION_STATUS.ACTIVATED &&
     activation.paymentStatus === PAYMENT_STATUS.VERIFIED
   ) {
-    for (const cId of activation.authorizedCourses || []) {
+    const packageCourseIds = await resolvePackageCourseIdsForActivation(activation);
+    for (const cId of packageCourseIds) {
       courseIdSet.add(String(cId));
     }
     for (const g of grants.filter((item) => isGrantLive(item) && item.source === 'package')) {

@@ -25,6 +25,7 @@ import NotFound from './pages/NotFound.jsx';
 const Dashboard = lazy(() => import('./pages/Dashboard.jsx'));
 const MyCourses = lazy(() => import('./pages/MyCourses.jsx'));
 const Resources = lazy(() => import('./pages/Resources.jsx'));
+const ResourceViewPage = lazy(() => import('./pages/ResourceViewPage.jsx'));
 const CourseLearning = lazy(() => import('./pages/CourseLearning.jsx'));
 const ProgressPage = lazy(() => import('./pages/ProgressPage.jsx'));
 const Certificates = lazy(() => import('./pages/Certificates.jsx'));
@@ -144,6 +145,9 @@ export default function App() {
             <Route path="/onboarding" element={<PersonalDetails />} />
             <Route path="/activate" element={<StudentActivation />} />
             <Route path="/student/activate" element={<StudentActivation />} />
+            <Route path="/resources/:resourceUuid/*" element={<ResourceViewPage />} />
+            <Route path="/resources/:resourceUuid" element={<ResourceViewPage />} />
+            <Route path="/resource/:resourceToken" element={<ResourceViewPage />} />
 
             <Route element={<DashboardLayout />}>
               <Route path="/dashboard" element={<Dashboard />} />

@@ -1,14 +1,40 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
+const { extractDriveInfo } = require('../services/googleDriveService');
+
+const resourceNodeSchema = new mongoose.Schema(
+  {
+    uuid: { type: String, required: true, trim: true },
+    parentUuid: { type: String, required: true, trim: true },
+    driveId: { type: String, required: true, trim: true },
+    title: { type: String, required: true, trim: true },
+    isFolder: { type: Boolean, default: false },
+    mimeType: { type: String, default: 'application/octet-stream' },
+  },
+  { _id: false }
+);
 
 const resourceSchema = new mongoose.Schema(
   {
+    // Public, cryptographically random LMS identifier for browser URLs (`/resources/:uuid`)
+    uuid: {
+      type: String,
+      required: true,
+      unique: true,
+      index: true,
+      default: () => crypto.randomUUID(),
+    },
+    // Private Google Drive folder or file ID derived from `url` (never exposed to learners)
+    driveFolderId: { type: String, default: null, trim: true, index: true },
+    // Persistent UUID -> Drive ID hierarchy for subfolders & nested files (private, stripped from toJSON)
+    nodes: { type: [resourceNodeSchema], default: [] },
     // Optional course association: null for Global Resources, or ObjectId for course-specific
     courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', default: null, index: true },
     isGlobal: { type: Boolean, default: false, index: true },
     isPlacementChecklist: { type: Boolean, default: false, index: true },
     title: { type: String, required: true, trim: true },
     description: { type: String, default: '', trim: true },
-    // A shareable link (Google Drive "anyone with the link", a hosted PDF, slides, video, etc).
+    // A shareable or private Drive/resource link managed by Admin (omitted from learner payloads)
     url: { type: String, required: true, trim: true },
     type: {
       type: String,
@@ -23,6 +49,7 @@ const resourceSchema = new mongoose.Schema(
       default: 'all_learners',
       index: true,
     },
+    isActive: { type: Boolean, default: true, index: true },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   },
   { timestamps: true }
@@ -30,12 +57,151 @@ const resourceSchema = new mongoose.Schema(
 
 resourceSchema.index({ courseId: 1, createdAt: 1 });
 resourceSchema.index({ isGlobal: 1, visibility: 1 });
+resourceSchema.index({ 'nodes.uuid': 1 });
+
+resourceSchema.pre('validate', function (next) {
+  if (!this.uuid || typeof this.uuid !== 'string' || !this.uuid.trim()) {
+    this.uuid = crypto.randomUUID();
+  }
+  if (this.isModified('url') || !this.driveFolderId) {
+    const info = extractDriveInfo(this.url);
+    if (info.isDrive && info.driveId) {
+      this.driveFolderId = info.driveId;
+    } else if (this.isModified('url')) {
+      this.driveFolderId = null;
+    }
+  }
+  next();
+});
+
+resourceSchema.statics.ensureResourceUuids = async function ensureResourceUuids() {
+  const missing = await this.find({
+    $or: [
+      { uuid: { $exists: false } },
+      { uuid: null },
+      { uuid: '' },
+      { isActive: { $exists: false } },
+      { driveFolderId: { $exists: false } },
+    ],
+  });
+
+  let updated = 0;
+  for (const doc of missing) {
+    let changed = false;
+    if (!doc.uuid || !String(doc.uuid).trim()) {
+      doc.uuid = crypto.randomUUID();
+      changed = true;
+    }
+    if (doc.isActive === undefined || doc.isActive === null) {
+      doc.isActive = true;
+      changed = true;
+    }
+    const info = extractDriveInfo(doc.url);
+    const derivedDriveId = info.isDrive && info.driveId ? info.driveId : null;
+    if (doc.driveFolderId !== derivedDriveId) {
+      doc.driveFolderId = derivedDriveId;
+      changed = true;
+    }
+    if (changed) {
+      await doc.save();
+      updated++;
+    }
+  }
+  return updated;
+};
+
+/**
+ * Registers or updates child Drive items under `parentUuid` on the Resource document,
+ * preserving existing valid node UUIDs across refreshes and metadata syncs.
+ */
+resourceSchema.statics.syncFolderNodes = async function syncFolderNodes(
+  resourceId,
+  parentUuid,
+  driveItems
+) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const doc = await this.findById(resourceId);
+    if (!doc) return [];
+
+    const existingNodes = Array.isArray(doc.nodes) ? doc.nodes : [];
+    const byParentAndDrive = new Map();
+    const byDriveFallback = new Map();
+    for (const node of existingNodes) {
+      byParentAndDrive.set(`${node.parentUuid}:${node.driveId}`, node);
+      if (!byDriveFallback.has(node.driveId)) {
+        byDriveFallback.set(node.driveId, node);
+      }
+    }
+
+    let dirty = false;
+    const synced = [];
+
+    for (const item of driveItems || []) {
+      const driveId = String(item.id);
+      const exactKey = `${String(parentUuid)}:${driveId}`;
+      let node = byParentAndDrive.get(exactKey);
+
+      if (!node) {
+        node = {
+          uuid: crypto.randomUUID(),
+          parentUuid: String(parentUuid),
+          driveId,
+          title: String(item.name || 'Untitled Item').trim(),
+          isFolder: Boolean(item.isFolder),
+          mimeType: String(item.mimeType || 'application/octet-stream'),
+        };
+        doc.nodes.push(node);
+        byParentAndDrive.set(exactKey, node);
+        dirty = true;
+      } else {
+        const nextTitle = String(item.name || 'Untitled Item').trim();
+        const nextMime = String(item.mimeType || 'application/octet-stream');
+        if (
+          node.title !== nextTitle ||
+          node.isFolder !== Boolean(item.isFolder) ||
+          node.mimeType !== nextMime
+        ) {
+          node.title = nextTitle;
+          node.isFolder = Boolean(item.isFolder);
+          node.mimeType = nextMime;
+          dirty = true;
+        }
+      }
+      synced.push({
+        uuid: node.uuid,
+        parentUuid: node.parentUuid,
+        driveId: node.driveId,
+        title: node.title,
+        isFolder: node.isFolder,
+        mimeType: node.mimeType,
+        size: item.size || null,
+      });
+    }
+
+    if (!dirty) {
+      return synced;
+    }
+
+    try {
+      await doc.save();
+      return synced;
+    } catch (err) {
+      if (err?.name === 'VersionError' && attempt === 0) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  return [];
+};
 
 resourceSchema.set('toJSON', {
   transform(_doc, ret) {
     ret.id = ret._id;
     delete ret._id;
     delete ret.__v;
+    // Never serialize internal Drive folder/file node tree automatically
+    delete ret.nodes;
     return ret;
   },
 });

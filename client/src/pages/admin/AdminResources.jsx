@@ -69,6 +69,7 @@ const EMPTY_FORM = {
   category: 'General',
   visibility: 'all_learners',
   description: '',
+  isActive: true,
 };
 
 export default function AdminResources() {
@@ -199,6 +200,7 @@ export default function AdminResources() {
       category: res.category || (isChecklist ? 'Placement Preparation Checklist' : 'General'),
       visibility: res.visibility || 'all_learners',
       description: res.description || '',
+      isActive: res.isActive !== false,
     });
     setAddModalOpen(true);
   };
@@ -234,6 +236,7 @@ export default function AdminResources() {
         isGlobal,
         isPlacementChecklist: isChecklist,
         courseId: isGlobal ? null : formData.courseId,
+        isActive: formData.isActive !== false,
       };
 
       if (editingResource) {
@@ -485,7 +488,19 @@ export default function AdminResources() {
                             {isChecklist ? <Briefcase className="h-4 w-4" /> : <TypeIcon className="h-4 w-4" />}
                           </div>
                           <div className="min-w-0 max-w-md">
-                            <div className="font-medium text-ink-900 line-clamp-1">{res.title}</div>
+                            <div className="flex flex-wrap items-center gap-2 font-medium text-ink-900">
+                              <span className="line-clamp-1">{res.title}</span>
+                              {res.isActive === false && (
+                                <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 ring-1 ring-inset ring-rose-200">
+                                  Inactive
+                                </span>
+                              )}
+                            </div>
+                            {res.uuid && (
+                              <div className="mt-0.5 font-mono text-[11px] text-ink-400 truncate">
+                                /resources/{res.uuid}
+                              </div>
+                            )}
                             {res.description && (
                               <div className="mt-0.5 text-xs text-ink-500 line-clamp-2">
                                 {res.description}
@@ -817,6 +832,16 @@ export default function AdminResources() {
               onChange={(e) => setFormData((p) => ({ ...p, description: e.target.value }))}
             />
           </div>
+
+          <label className="flex items-center gap-2.5 text-xs font-medium text-ink-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              className="h-4 w-4 rounded border-ink-300 text-primary-600 focus:ring-primary-500"
+              checked={formData.isActive !== false}
+              onChange={(e) => setFormData((p) => ({ ...p, isActive: e.target.checked }))}
+            />
+            <span>Active resource (enabled for authorized learners)</span>
+          </label>
 
           {/* Footer Actions */}
           <div className="flex justify-end gap-2 pt-3">

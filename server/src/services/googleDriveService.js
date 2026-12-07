@@ -411,6 +411,265 @@ async function getVideoStream(fileId, range) {
   };
 }
 
+const DRIVE_HOSTS = /^(drive|docs|colab\.research)\.google\.com$/i;
+const FOLDER_CACHE_TTL_MS = 5 * 60 * 1000;
+const folderChildrenCache = new Map();
+
+function recordFolderChildrenCache(folderId, directIds, childFolderIds) {
+  folderChildrenCache.set(String(folderId), {
+    expiresAt: Date.now() + FOLDER_CACHE_TTL_MS,
+    directIds,
+    childFolderIds,
+  });
+}
+
+function extractDriveInfo(rawUrl) {
+  if (!rawUrl) return { isDrive: false, driveId: null, isFolderHint: false };
+  try {
+    const parsed = new URL(String(rawUrl).trim());
+    const host = parsed.hostname.replace(/^www\./i, '');
+    if (!DRIVE_HOSTS.test(host)) {
+      return { isDrive: false, driveId: null, isFolderHint: false };
+    }
+    const driveId = normaliseFolderId(rawUrl);
+    return {
+      isDrive: Boolean(driveId),
+      driveId: driveId || null,
+      isFolderHint: /\/folders\//i.test(parsed.pathname),
+    };
+  } catch {
+    return { isDrive: false, driveId: null, isFolderHint: false };
+  }
+}
+
+async function getDriveItemMetadata(fileId) {
+  const drive = getDriveClient();
+  const { data } = await drive.files.get({
+    fileId,
+    fields:
+      'id, name, mimeType, size, parents, capabilities(canDownload), shortcutDetails(targetId, targetMimeType)',
+    supportsAllDrives: true,
+  });
+
+  if (data.shortcutDetails?.targetId) {
+    const { data: target } = await drive.files.get({
+      fileId: data.shortcutDetails.targetId,
+      fields: 'id, name, mimeType, size, parents, capabilities(canDownload)',
+      supportsAllDrives: true,
+    });
+    return {
+      id: target.id,
+      name: data.name || target.name,
+      mimeType: target.mimeType || 'application/octet-stream',
+      size: target.size ? Number(target.size) : null,
+      parents: data.parents || target.parents || [],
+      canDownload: target.capabilities?.canDownload !== false,
+    };
+  }
+
+  return {
+    id: data.id,
+    name: data.name,
+    mimeType: data.mimeType || 'application/octet-stream',
+    size: data.size ? Number(data.size) : null,
+    parents: data.parents || [],
+    canDownload: data.capabilities?.canDownload !== false,
+  };
+}
+
+async function getFolderDirectIndex(folderId) {
+  const key = String(folderId);
+  const cached = folderChildrenCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached;
+  }
+
+  const drive = getDriveClient();
+  const directIds = new Set();
+  const childFolderIds = [];
+  let pageToken;
+
+  do {
+    const { data } = await drive.files.list({
+      q: `'${key}' in parents and trashed = false`,
+      fields: 'nextPageToken, files(id, mimeType, shortcutDetails(targetId, targetMimeType))',
+      pageSize: 200,
+      pageToken,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    });
+
+    for (const file of data.files || []) {
+      directIds.add(String(file.id));
+      if (file.shortcutDetails?.targetId) {
+        const targetId = String(file.shortcutDetails.targetId);
+        directIds.add(targetId);
+        if (file.shortcutDetails.targetMimeType === 'application/vnd.google-apps.folder') {
+          childFolderIds.push(targetId);
+        }
+      } else if (file.mimeType === 'application/vnd.google-apps.folder') {
+        childFolderIds.push(String(file.id));
+      }
+    }
+
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+
+  recordFolderChildrenCache(key, directIds, childFolderIds);
+  return folderChildrenCache.get(key);
+}
+
+async function isDriveDescendantOrSelf(rootId, targetId, maxDepth = 10) {
+  if (!rootId || !targetId) return false;
+  const cleanRoot = String(rootId);
+  const cleanTarget = String(targetId);
+  if (cleanRoot === cleanTarget) return true;
+
+  const drive = getDriveClient();
+  const upQueue = [{ id: cleanTarget, depth: 0 }];
+  const upVisited = new Set([cleanTarget]);
+
+  while (upQueue.length > 0) {
+    const current = upQueue.shift();
+    if (current.depth >= maxDepth) continue;
+    try {
+      const { data } = await drive.files.get({
+        fileId: current.id,
+        fields: 'id, parents',
+        supportsAllDrives: true,
+      });
+      const parents = (data.parents || []).map(String);
+      if (parents.includes(cleanRoot)) return true;
+      for (const p of parents) {
+        if (!upVisited.has(p)) {
+          upVisited.add(p);
+          upQueue.push({ id: p, depth: current.depth + 1 });
+        }
+      }
+    } catch {
+      break;
+    }
+  }
+
+  const downQueue = [{ id: cleanRoot, depth: 0 }];
+  const downVisited = new Set([cleanRoot]);
+  const MAX_FOLDERS_SCANNED = 250;
+  let scanned = 0;
+
+  while (downQueue.length > 0 && scanned < MAX_FOLDERS_SCANNED) {
+    const current = downQueue.shift();
+    if (current.depth >= maxDepth) continue;
+    scanned++;
+
+    let index;
+    try {
+      index = await getFolderDirectIndex(current.id);
+    } catch {
+      continue;
+    }
+
+    if (index.directIds.has(cleanTarget)) return true;
+
+    for (const subId of index.childFolderIds) {
+      if (!downVisited.has(subId)) {
+        downVisited.add(subId);
+        downQueue.push({ id: subId, depth: current.depth + 1 });
+      }
+    }
+  }
+
+  return false;
+}
+
+async function listDriveFolderItems(folderId) {
+  const key = String(folderId);
+  const drive = getDriveClient();
+  const rawFiles = [];
+  const directIds = new Set();
+  const childFolderIds = [];
+  let pageToken;
+
+  do {
+    const { data } = await drive.files.list({
+      q: `'${key}' in parents and trashed = false`,
+      fields:
+        'nextPageToken, files(id, name, mimeType, size, modifiedTime, capabilities(canDownload), shortcutDetails(targetId, targetMimeType))',
+      pageSize: 200,
+      pageToken,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    });
+
+    for (const file of data.files || []) {
+      rawFiles.push(file);
+      directIds.add(String(file.id));
+      if (file.shortcutDetails?.targetId) {
+        const targetId = String(file.shortcutDetails.targetId);
+        directIds.add(targetId);
+        if (file.shortcutDetails.targetMimeType === 'application/vnd.google-apps.folder') {
+          childFolderIds.push(targetId);
+        }
+      } else if (file.mimeType === 'application/vnd.google-apps.folder') {
+        childFolderIds.push(String(file.id));
+      }
+    }
+
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+
+  recordFolderChildrenCache(key, directIds, childFolderIds);
+
+  return rawFiles
+    .map((file) => {
+      const targetId = file.shortcutDetails?.targetId || file.id;
+      const effectiveMime = file.shortcutDetails?.targetMimeType || file.mimeType || 'application/octet-stream';
+      const isFolder = effectiveMime === 'application/vnd.google-apps.folder';
+      return {
+        id: String(targetId),
+        name: file.name || 'Untitled Item',
+        mimeType: effectiveMime,
+        isFolder,
+        size: file.size ? Number(file.size) : null,
+        modifiedTime: file.modifiedTime || null,
+        canDownload: file.capabilities?.canDownload !== false,
+      };
+    })
+    .sort((a, b) => {
+      if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { numeric: true });
+    });
+}
+
+async function getDriveResourceContent(fileId, { range, exportMime } = {}) {
+  const drive = getDriveClient();
+  const headers = {};
+  if (range) headers.Range = range;
+
+  let response;
+  try {
+    if (exportMime) {
+      response = await drive.files.export(
+        { fileId, mimeType: exportMime },
+        { responseType: 'stream' }
+      );
+    } else {
+      response = await drive.files.get(
+        { fileId, alt: 'media', supportsAllDrives: true },
+        { responseType: 'stream', headers }
+      );
+    }
+  } catch (err) {
+    await readStreamedError(err);
+    throw err;
+  }
+
+  return {
+    status: response.status,
+    headers: response.headers,
+    stream: response.data,
+  };
+}
+
 module.exports = {
   getCredentials,
   isConfigured,
@@ -425,4 +684,9 @@ module.exports = {
   listSubFolders,
   listSharedFolders,
   getVideoStream,
+  extractDriveInfo,
+  getDriveItemMetadata,
+  isDriveDescendantOrSelf,
+  listDriveFolderItems,
+  getDriveResourceContent,
 };

@@ -196,6 +196,37 @@ export const getCourseResources = (courseId) =>
   api.get(`/courses/${courseId}/resources`).then((r) => r.data);
 export const getResourceById = (resourceId) =>
   api.get(`/resources/${resourceId}`).then((r) => r.data);
+export const getResourceViewerByUuid = (identifier, hierarchySubpath = '', legacyItemToken = '') => {
+  const cleanSub = String(hierarchySubpath || '').replace(/^\/+|\/+$/g, '');
+  const base = `/resources/${encodeURIComponent(identifier)}`;
+  if (cleanSub) {
+    return api.get(`${base}/tree/${cleanSub}`).then((r) => r.data);
+  }
+  return api
+    .get(`${base}/view`, {
+      params: legacyItemToken ? { item: legacyItemToken } : undefined,
+    })
+    .then((r) => r.data);
+};
+export const getMaskedResourceView = (resourceToken) =>
+  api.get(`/resource/${encodeURIComponent(resourceToken)}`).then((r) => r.data);
+export const createResourcePlaybackSession = (playbackSessionPath) =>
+  api.post(playbackSessionPath, {}, { withCredentials: true }).then((r) => r.data);
+export const launchResourceColab = (colabPath) =>
+  api.post(colabPath).then((r) => r.data);
+export const launchMaskedResourceColab = (resourceToken) =>
+  api.post(`/resource/${encodeURIComponent(resourceToken)}/colab`).then((r) => r.data);
+export const fetchMaskedResourceNotebook = (contentPath) =>
+  api.get(contentPath).then((r) => r.data);
+export const fetchMaskedResourceText = (contentPath) =>
+  api.get(contentPath, { responseType: 'text', transformResponse: [(v) => v] }).then((r) => r.data);
+export const fetchMaskedResourceContentBlob = (contentPath) =>
+  api.get(contentPath, { responseType: 'blob' }).then((r) => r.data);
+export function resolveMaskedStreamUrl(streamUrl) {
+  if (!streamUrl) return '';
+  if (/^https?:\/\//i.test(streamUrl)) return streamUrl;
+  return `${API_ORIGIN}${streamUrl}`;
+}
 
 // --- admin ----------------------------------------------------------------
 export const createCourse = (payload) => api.post('/admin/courses', payload).then((r) => r.data);

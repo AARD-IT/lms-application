@@ -19,7 +19,9 @@ export default function ProtectedRoute() {
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace state={{ from: location }} />;
+    const target = `${location.pathname}${location.search || ''}`;
+    const redirectParam = target && target !== '/' ? `?redirect=${encodeURIComponent(target)}` : '';
+    return <Navigate to={`/login${redirectParam}`} replace state={{ from: location }} />;
   }
 
   // Allowed paths for learners who are completing onboarding, checking activation notifications, or activating

@@ -214,13 +214,14 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
               {filteredResources.map((resource) => {
                 const conf = TYPE_CONFIG[resource.type] || TYPE_CONFIG.pdf;
                 const Icon = conf.icon;
-                const href = isAuthorized ? safeExternalUrl(resource.url) : null;
+                const itemAuthorized = Boolean(resource.resourcePath) && !resource.restricted;
+                const maskedPath = itemAuthorized ? resource.resourcePath : null;
 
                 return (
                   <div
                     key={resource.id || resource._id}
                     className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 rounded-xl border p-4 transition ${
-                      isAuthorized
+                      itemAuthorized
                         ? 'border-ink-200/80 bg-white hover:border-primary-300 hover:shadow-xs'
                         : 'border-ink-200/60 bg-white/70 opacity-90'
                     }`}
@@ -253,17 +254,15 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
 
                     {/* Right: Open Link Button (Authorized) or Locked Status (Unauthorized) */}
                     <div className="flex items-center gap-2 shrink-0 sm:self-center">
-                      {isAuthorized && href ? (
-                        <a
-                          href={href}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                      {itemAuthorized && maskedPath ? (
+                        <Link
+                          to={maskedPath}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700 active:bg-primary-800"
                         >
                           <span>Open {conf.label}</span>
-                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                        </a>
-                      ) : isAuthorized ? (
+                          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        </Link>
+                      ) : itemAuthorized ? (
                         <span className="text-xs text-ink-400 italic">No link available</span>
                       ) : (
                         <span
@@ -369,16 +368,14 @@ export default function Resources() {
               </div>
             </div>
 
-            {placementChecklist.url && (
-              <a
-                href={safeExternalUrl(placementChecklist.url)}
-                target="_blank"
-                rel="noopener noreferrer"
+            {placementChecklist.resourcePath && (
+              <Link
+                to={placementChecklist.resourcePath}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-white px-4 py-2.5 text-xs font-bold text-primary-900 shadow-sm transition hover:bg-primary-50 active:scale-[0.98] shrink-0"
               >
                 <span>Open Placement Checklist</span>
-                <ExternalLink className="h-4 w-4 text-primary-700" />
-              </a>
+                <ArrowRight className="h-4 w-4 text-primary-700" />
+              </Link>
             )}
           </div>
         </div>
