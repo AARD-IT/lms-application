@@ -38,6 +38,11 @@ import { usePageMeta } from '../components/layout/DashboardLayout.jsx';
 import Badge from '../components/common/Badge.jsx';
 import Button from '../components/common/Button.jsx';
 import CourseThumbnail from '../components/courses/CourseThumbnail.jsx';
+import {
+  FULL_LMS_BENEFITS,
+  FullLmsIllustration,
+  benefitToneClass,
+} from '../components/courses/FullLmsHighlights.jsx';
 import { ErrorState, LoadingState } from '../components/States.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { formatHours, formatPrice } from '../utils/course.js';
@@ -225,10 +230,15 @@ export default function Checkout() {
   if (status === 'loading') return <LoadingState label="Loading package…" />;
   if (status === 'error') return <ErrorState message={error} />;
 
+  const programDetails = appliedCoupon?.programDetails || null;
+  const displayedPkgCourses =
+    programDetails?.grantCourses?.length > 0 ? programDetails.grantCourses : pkgCourses;
   const basePrice = isPackage ? Number(fullLmsPkg?.price) || 0 : Number(course?.price) || 0;
+  const displayBasePrice =
+    appliedCoupon?.originalAmount != null ? Number(appliedCoupon.originalAmount) : basePrice;
   const price = appliedCoupon ? Number(appliedCoupon.finalAmount) : basePrice;
   const isFree = price <= 0;
-  const originalPrice = isPackage ? basePrice : Number(course?.originalPrice) || basePrice;
+  const originalPrice = isPackage ? displayBasePrice : Number(course?.originalPrice) || displayBasePrice;
   const totalSavings = appliedCoupon
     ? Number(appliedCoupon.discountAmount) || 0
     : originalPrice > basePrice
@@ -460,39 +470,116 @@ export default function Checkout() {
 
       <div className="grid gap-6 lg:grid-cols-[1fr_24rem] lg:items-start">
         <div className="min-w-0 space-y-6">
-          <section className="card overflow-hidden">
+          <section className="card overflow-hidden border-[#E2E8F0] bg-[#FFFFFF]">
             {isPackage ? (
-              <div className="p-6 space-y-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone="primary">Tier {fullLmsPkg?.tier || (isFullLms ? 3 : 1)} Package</Badge>
-                  <Badge tone="success">
-                    {fullLmsPkg?.tier === 1
-                      ? 'Class B'
-                      : fullLmsPkg?.tier === 2
-                      ? 'Class A'
-                      : 'Full LMS'}
-                  </Badge>
-                </div>
-                <h2 className="text-xl font-bold text-ink-900">{fullLmsPkg?.name || 'Programme Package'}</h2>
-                <p className="text-sm leading-relaxed text-ink-600">{fullLmsPkg?.description}</p>
-                {pkgCourses.length > 0 && (
-                  <div className="pt-2">
-                    <p className="text-xs font-semibold uppercase tracking-wider text-ink-500 mb-2">
-                      Included Courses ({pkgCourses.length})
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      {pkgCourses.map((c) => (
-                        <span
-                          key={c._id}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface-muted px-2.5 py-1 text-xs font-medium text-ink-800"
-                        >
-                          <Sparkles className="h-3 w-3 text-primary-600" />
-                          {c.title}
-                        </span>
-                      ))}
+              <div>
+                {isFullLms && (
+                  <div
+                    className="h-1.5 w-full"
+                    style={{
+                      background: 'linear-gradient(90deg, #4361EE 0%, #7C3AED 55%, #06B6D4 100%)',
+                    }}
+                  />
+                )}
+                <div className="p-6 space-y-5">
+                  <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
+                    {isFullLms && (
+                      <div className="shrink-0">
+                        <FullLmsIllustration className="sm:mx-0" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge tone="primary">Tier {fullLmsPkg?.tier || (isFullLms ? 3 : 1)} Package</Badge>
+                        <Badge tone="success">
+                          {fullLmsPkg?.tier === 1
+                            ? 'Class B'
+                            : fullLmsPkg?.tier === 2
+                            ? 'Class A'
+                            : 'Full LMS'}
+                        </Badge>
+                        {isFullLms && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-[#06B6D4]/12 px-2.5 py-0.5 text-[11px] font-semibold text-[#0891B2]">
+                            <Sparkles className="h-3 w-3" aria-hidden="true" />
+                            Complete Career Program
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <h1 className="text-xl font-extrabold tracking-tight text-[#101827] sm:text-2xl">
+                          {programDetails?.programName ||
+                            (isFullLms ? 'Full LMS System' : fullLmsPkg?.name || 'Programme Package')}
+                        </h1>
+                        {(programDetails?.programName || (isFullLms && fullLmsPkg?.name)) && (
+                          <p className="mt-0.5 text-xs font-semibold text-[#4361EE]">
+                            {programDetails?.programDomains?.length
+                              ? programDetails.programDomains.join(' · ')
+                              : fullLmsPkg?.name}
+                          </p>
+                        )}
+                      </div>
+                      <p className="text-sm leading-relaxed text-[#475569]">
+                        {programDetails && appliedCoupon?.description
+                          ? appliedCoupon.description
+                          : fullLmsPkg?.description ||
+                            'Complete data & analytics learning experience combining structured curriculum, sectorwise industrial projects, live mentoring, placement drives, and AI job & project portals.'}
+                      </p>
                     </div>
                   </div>
-                )}
+
+                  {programDetails ? (
+                    <div className="rounded-xl border border-[#4361EE]/20 bg-[#4361EE]/[0.05] p-3.5 text-xs leading-relaxed text-[#1E293B] space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <strong className="font-bold text-[#101827]">
+                          Program Configured via Coupon {appliedCoupon.code}
+                        </strong>
+                        <div className="flex flex-wrap gap-1.5">
+                          {programDetails.hasInternship && (
+                            <span className="rounded-md bg-[#06B6D4]/15 px-2 py-0.5 font-semibold text-[#0E7490]">
+                              {programDetails.internshipDurationDays
+                                ? `${programDetails.internshipDurationDays}-Day Internship`
+                                : 'Internship Opportunity'}
+                            </span>
+                          )}
+                          {programDetails.hasPlacementSupport && (
+                            <span className="rounded-md bg-[#7C3AED]/12 px-2 py-0.5 font-semibold text-[#7C3AED]">
+                              Placement Opportunities
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {programDetails.hasPlacementSupport && (
+                        <p className="text-[11.5px] text-[#475569]">
+                          Placement opportunities are offered according to the existing LMS placement policy based on program completion and partner openings (no guaranteed job placement).
+                        </p>
+                      )}
+                    </div>
+                  ) : isFullLms ? (
+                    <div className="rounded-xl border border-[#E2E8F0] bg-[#F1F5F9]/80 p-3.5 text-xs leading-relaxed text-[#1E293B]">
+                      <strong className="font-semibold text-[#101827]">Program Summary:</strong>{' '}
+                      Enrolling unlocks all {pkgCourses.length > 0 ? `${pkgCourses.length} included` : 'published'} analytics courses, study materials, hands-on industrial projects, placement drives, and career portal access under one complete plan.
+                    </div>
+                  ) : null}
+
+                  {displayedPkgCourses.length > 0 && (
+                    <div className="pt-1">
+                      <p className="text-xs font-bold uppercase tracking-wider text-[#64748B] mb-2.5">
+                        Included Courses ({displayedPkgCourses.length})
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        {displayedPkgCourses.map((c) => (
+                          <span
+                            key={c._id}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F1F5F9] px-2.5 py-1 text-xs font-medium text-[#1E293B]"
+                          >
+                            <Sparkles className="h-3 w-3 text-[#4361EE]" aria-hidden="true" />
+                            {c.title}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="flex flex-col gap-5 p-5 sm:flex-row">
@@ -533,16 +620,128 @@ export default function Checkout() {
             )}
           </section>
 
-          <section className="card p-6">
-            <h2 className="text-base font-semibold text-ink-900">What you get</h2>
-            <ul className="mt-4 grid gap-3 sm:grid-cols-2">
-              {features.map((feature) => (
-                <li key={feature} className="flex gap-2.5 text-sm leading-relaxed text-ink-700">
-                  <Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
-                  {feature}
-                </li>
-              ))}
-            </ul>
+          <section className="card p-6 border-[#E2E8F0] bg-[#FFFFFF]">
+            {programDetails ? (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-[#101827]">
+                      {programDetails.programName || 'Included Program Benefits'}
+                    </h2>
+                    <p className="mt-0.5 text-xs text-[#64748B]">
+                      Configured benefits &amp; access unlocked upon verified enrollment
+                    </p>
+                  </div>
+                  <span className="inline-flex items-center rounded-full bg-[#4361EE]/10 px-2.5 py-0.5 text-[11px] font-bold text-[#4361EE]">
+                    {appliedCoupon?.code}
+                  </span>
+                </div>
+
+                {programDetails.programBenefits?.length > 0 && (
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    {programDetails.programBenefits.map((benefit) => (
+                      <div
+                        key={benefit}
+                        className="flex items-start gap-2.5 rounded-xl border border-[#E2E8F0] bg-[#F1F5F9]/60 p-3 text-xs font-medium text-[#101827]"
+                      >
+                        <Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+                        <span>{benefit}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2 text-xs">
+                  {programDetails.hasDoubtSupport && (
+                    <span className="rounded-lg border border-[#E2E8F0] bg-[#F1F5F9] px-2.5 py-1 font-semibold text-[#1E293B]">
+                      Doubt Clarification Support Included
+                    </span>
+                  )}
+                  {programDetails.hasCertificates && (
+                    <span className="rounded-lg border border-[#E2E8F0] bg-[#F1F5F9] px-2.5 py-1 font-semibold text-[#1E293B]">
+                      Certificates Included
+                    </span>
+                  )}
+                  {programDetails.hasInternship && (
+                    <span className="rounded-lg border border-[#06B6D4]/30 bg-[#06B6D4]/10 px-2.5 py-1 font-semibold text-[#0E7490]">
+                      {programDetails.internshipDurationDays
+                        ? `Internship Opportunity: ${programDetails.internshipDurationDays} Days`
+                        : 'Internship Opportunity Included'}
+                    </span>
+                  )}
+                  {programDetails.hasPlacementSupport && (
+                    <span className="rounded-lg border border-[#7C3AED]/25 bg-[#7C3AED]/10 px-2.5 py-1 font-semibold text-[#7C3AED]">
+                      Placement Opportunities (LMS Placement Policy)
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : isFullLms ? (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-[#101827]">Program Benefits</h2>
+                    <p className="mt-0.5 text-xs text-[#64748B]">
+                      Everything included with your Full LMS System enrollment
+                    </p>
+                  </div>
+                  <span className="inline-flex items-center rounded-full bg-[#4361EE]/10 px-2.5 py-0.5 text-[11px] font-bold text-[#4361EE]">
+                    {FULL_LMS_BENEFITS.length} Key Benefits
+                  </span>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {FULL_LMS_BENEFITS.map(({ label, description, icon: Icon, tone }) => (
+                    <div
+                      key={label}
+                      className="flex items-start gap-3 rounded-xl border border-[#E2E8F0] bg-[#F1F5F9]/55 p-3.5 transition hover:border-[#4361EE]/30 hover:bg-[#F1F5F9]"
+                    >
+                      <span
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ring-1 ${benefitToneClass(
+                          tone
+                        )}`}
+                      >
+                        <Icon className="h-4 w-4" aria-hidden="true" />
+                      </span>
+                      <div className="min-w-0">
+                        <h3 className="text-[13px] font-bold text-[#101827]">{label}</h3>
+                        <p className="mt-0.5 text-xs leading-relaxed text-[#475569]">
+                          {description}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {features.length > 0 && (
+                  <div className="border-t border-[#E2E8F0] pt-4">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-[#64748B]">
+                      Curriculum &amp; Platform Coverage
+                    </h3>
+                    <ul className="mt-3 grid gap-2.5 sm:grid-cols-2">
+                      {features.map((feature) => (
+                        <li key={feature} className="flex gap-2 text-xs leading-relaxed text-[#1E293B]">
+                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
+                          <span>{feature}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <h2 className="text-base font-semibold text-ink-900">What you get</h2>
+                <ul className="mt-4 grid gap-3 sm:grid-cols-2">
+                  {features.map((feature) => (
+                    <li key={feature} className="flex gap-2.5 text-sm leading-relaxed text-ink-700">
+                      <Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+                      {feature}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
           </section>
 
           {!isFree && (
@@ -590,134 +789,161 @@ export default function Checkout() {
         </div>
 
         <aside className="lg:sticky lg:top-20">
-          <form onSubmit={handleSubmit} className="card p-5 space-y-4">
-            <h2 className="text-sm font-semibold text-ink-900">Order summary</h2>
-
-            {/* Coupon Code Box */}
-            <div className="rounded-xl border border-ink-100 bg-surface-muted p-3 space-y-2">
-              <label className="text-xs font-semibold text-ink-700 flex items-center gap-1.5">
-                <Tag className="h-3.5 w-3.5 text-primary-600" />
-                Apply Coupon Code
-              </label>
-              {appliedCoupon ? (
-                <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs">
-                  <div>
-                    <span className="font-mono font-bold text-emerald-800">{appliedCoupon.code}</span>
-                    <span className="ml-1.5 text-emerald-700">
-                      (−{formatPrice(appliedCoupon.discountAmount)})
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAppliedCoupon(null);
-                      setCouponInput('');
-                      setCouponError('');
-                    }}
-                    className="text-emerald-700 hover:text-emerald-900"
-                    aria-label="Remove coupon"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-              ) : (
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={couponInput}
-                    onChange={(e) => {
-                      setCouponInput(e.target.value.toUpperCase());
-                      if (couponError) setCouponError('');
-                    }}
-                    placeholder="Enter coupon code"
-                    className="min-w-0 flex-1 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs uppercase text-ink-900 placeholder:normal-case placeholder:text-ink-400 focus:border-primary-500 focus:outline-none"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={handleApplyCoupon}
-                    loading={couponBusy}
-                    disabled={couponBusy}
-                  >
-                    Apply
-                  </Button>
-                </div>
+          <form onSubmit={handleSubmit} className="overflow-hidden rounded-2xl border border-[#E2E8F0] bg-[#FFFFFF] shadow-card">
+            <div className="flex items-center justify-between bg-[#101827] px-5 py-3.5 text-white">
+              <h2 className="text-sm font-bold tracking-wide">Order Summary</h2>
+              {isPackage && (
+                <span className="inline-flex items-center rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#06B6D4]">
+                  {isFullLms ? 'Full LMS System' : `Tier ${fullLmsPkg?.tier || 1}`}
+                </span>
               )}
-              {couponError && <p className="text-[11px] font-medium text-red-600">{couponError}</p>}
             </div>
 
-            <dl className="space-y-2.5 text-sm">
-              <div className="flex items-baseline justify-between gap-3">
-                <dt className="text-ink-600">Original Price</dt>
-                <dd
-                  className={`font-semibold tabular-nums ${
-                    totalSavings > 0 ? 'text-ink-400 line-through' : 'text-ink-900'
-                  }`}
-                >
-                  {formatPrice(basePrice)}
-                </dd>
+            <div className="p-5 space-y-4">
+              {/* Highlighted Pricing Card */}
+              <div className="rounded-xl border border-[#E2E8F0] bg-[#F1F5F9]/85 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-medium text-[#64748B]">Original Program Price</span>
+                  <span
+                    className={`text-xs font-semibold tabular-nums ${
+                      totalSavings > 0 ? 'text-[#64748B] line-through' : 'text-[#1E293B]'
+                    }`}
+                  >
+                    {formatPrice(displayBasePrice)}
+                  </span>
+                </div>
+
+                {totalSavings > 0 && (
+                  <>
+                    <div className="flex items-center justify-between gap-3 text-xs">
+                      <span className="font-medium text-emerald-700">
+                        Coupon Discount {appliedCoupon ? `(${appliedCoupon.code})` : ''}
+                      </span>
+                      <span className="font-bold tabular-nums text-emerald-700">
+                        −{formatPrice(totalSavings)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">
+                      <span>Amount Saved</span>
+                      <span className="tabular-nums">{formatPrice(totalSavings)}</span>
+                    </div>
+                  </>
+                )}
+
+                <div className="border-t border-[#CBD5E1] pt-3 flex items-baseline justify-between gap-3">
+                  <div>
+                    <span className="block text-xs font-bold uppercase tracking-wider text-[#1E293B]">
+                      Final Payable
+                    </span>
+                    <span className="text-[11px] text-[#64748B]">
+                      {isFree ? 'Zero payment required' : 'One-time enrollment fee'}
+                    </span>
+                  </div>
+                  <span className="text-2xl font-extrabold tracking-tight tabular-nums text-[#101827]">
+                    {formatPrice(price)}
+                  </span>
+                </div>
               </div>
 
-              {totalSavings > 0 && (
-                <>
-                  <div className="flex items-baseline justify-between gap-3">
-                    <dt className="text-emerald-700">
-                      Coupon Discount {appliedCoupon ? `(${appliedCoupon.code})` : ''}
-                    </dt>
-                    <dd className="font-semibold tabular-nums text-emerald-700">
-                      −{formatPrice(totalSavings)}
-                    </dd>
+              {/* Coupon Code Box */}
+              <div className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-3 space-y-2">
+                <label className="text-xs font-bold text-[#1E293B] flex items-center gap-1.5">
+                  <Tag className="h-3.5 w-3.5 text-[#4361EE]" />
+                  Apply Coupon Code
+                </label>
+                {appliedCoupon ? (
+                  <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs">
+                    <div>
+                      <span className="font-mono font-bold text-emerald-800">{appliedCoupon.code}</span>
+                      <span className="ml-1.5 text-emerald-700">
+                        (−{formatPrice(appliedCoupon.discountAmount)})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppliedCoupon(null);
+                        setCouponInput('');
+                        setCouponError('');
+                      }}
+                      className="text-emerald-700 hover:text-emerald-900"
+                      aria-label="Remove coupon"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
                   </div>
-                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-center text-xs font-bold text-emerald-800">
-                    You Saved {formatPrice(totalSavings)}!
+                ) : (
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={couponInput}
+                      onChange={(e) => {
+                        setCouponInput(e.target.value.toUpperCase());
+                        if (couponError) setCouponError('');
+                      }}
+                      placeholder="Enter coupon code"
+                      className="min-w-0 flex-1 rounded-lg border border-[#CBD5E1] bg-[#F1F5F9]/60 px-2.5 py-1.5 text-xs uppercase text-[#101827] placeholder:normal-case placeholder:text-[#64748B] focus:border-[#4361EE] focus:bg-white focus:outline-none"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={handleApplyCoupon}
+                      loading={couponBusy}
+                      disabled={couponBusy}
+                    >
+                      Apply
+                    </Button>
                   </div>
-                </>
+                )}
+                {couponError && <p className="text-[11px] font-medium text-red-600">{couponError}</p>}
+              </div>
+
+              <p className="text-xs leading-relaxed text-[#475569]">
+                Enrolling as <strong className="font-semibold text-[#101827]">{student?.name}</strong>{' '}
+                ({student?.email}).
+              </p>
+
+              <Button
+                type="submit"
+                size="lg"
+                fullWidth
+                loading={submitting}
+                disabled={submitting}
+                className="bg-[#4361EE] font-bold text-white shadow-sm hover:bg-[#3651D4]"
+              >
+                {isFree
+                  ? 'Enrol for Free'
+                  : method === 'razorpay'
+                  ? `Pay ${formatPrice(price)} securely`
+                  : `Confirm & pay ${formatPrice(price)}`}
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </Button>
+
+              <p className="flex items-start gap-2 text-xs leading-relaxed text-[#64748B]">
+                <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {isFree
+                  ? 'Access is granted immediately.'
+                  : method === 'razorpay'
+                  ? `Payments are processed by Razorpay for ${branding.platformName}. You'll be enrolled automatically.`
+                  : 'Your enrolment is recorded now and access unlocks as soon as payment is confirmed.'}
+              </p>
+
+              {!isFree && method === 'razorpay' && payments.razorpayKeyId?.startsWith('rzp_test_') && (
+                <p
+                  role="note"
+                  className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-800"
+                >
+                  Online payment is in test mode, so no real money can be taken yet — a UPI app will not accept
+                  this checkout&apos;s QR code.
+                </p>
               )}
 
-              <div className="flex items-baseline justify-between gap-3 border-t border-ink-100 pt-3">
-                <dt className="font-semibold text-ink-900">Final Payable Amount</dt>
-                <dd className="text-xl font-extrabold tabular-nums text-primary-700">{formatPrice(price)}</dd>
+              <div className="flex items-start gap-2 border-t border-[#E2E8F0] pt-4 text-xs leading-relaxed text-[#64748B]">
+                <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
+                Lessons stream from private storage through our own API — no shareable video link ever
+                reaches the browser.
               </div>
-            </dl>
-
-            <p className="text-xs leading-relaxed text-ink-500">
-              Enrolling as <strong className="font-semibold text-ink-700">{student?.name}</strong>{' '}
-              ({student?.email}).
-            </p>
-
-            <Button type="submit" size="lg" fullWidth loading={submitting} disabled={submitting}>
-              {isFree
-                ? 'Enrol for Free'
-                : method === 'razorpay'
-                ? `Pay ${formatPrice(price)} securely`
-                : `Confirm & pay ${formatPrice(price)}`}
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
-            </Button>
-
-            <p className="flex items-start gap-2 text-xs leading-relaxed text-ink-500">
-              <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {isFree
-                ? 'Access is granted immediately.'
-                : method === 'razorpay'
-                ? `Payments are processed by Razorpay for ${branding.platformName}. You'll be enrolled automatically.`
-                : 'Your enrolment is recorded now and access unlocks as soon as payment is confirmed.'}
-            </p>
-
-            {!isFree && method === 'razorpay' && payments.razorpayKeyId?.startsWith('rzp_test_') && (
-              <p
-                role="note"
-                className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-800"
-              >
-                Online payment is in test mode, so no real money can be taken yet — a UPI app will not accept
-                this checkout&apos;s QR code.
-              </p>
-            )}
-
-            <div className="flex items-start gap-2 border-t border-ink-100 pt-4 text-xs leading-relaxed text-ink-500">
-              <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
-              Lessons stream from private storage through our own API — no shareable video link ever
-              reaches the browser.
             </div>
           </form>
         </aside>

@@ -19,6 +19,74 @@ function computeCouponStatus(coupon, now = new Date()) {
   return 'active';
 }
 
+function hasProgramConfiguration(coupon) {
+  if (!coupon) return false;
+  return Boolean(
+    coupon.pricingMode === 'fixed_price' ||
+      coupon.programName ||
+      (Array.isArray(coupon.programDomains) && coupon.programDomains.length > 0) ||
+      (Array.isArray(coupon.programBenefits) && coupon.programBenefits.length > 0) ||
+      (Array.isArray(coupon.grantCourseIds) && coupon.grantCourseIds.length > 0) ||
+      coupon.hasInternship ||
+      coupon.hasPlacementSupport
+  );
+}
+
+/**
+ * Formats database-configured program details from a Coupon document for API responses.
+ */
+function buildProgramDetails(coupon) {
+  if (!hasProgramConfiguration(coupon)) return null;
+  const rawCourses = Array.isArray(coupon.grantCourseIds) ? coupon.grantCourseIds : [];
+  const grantCourses = rawCourses
+    .filter((c) => c && typeof c === 'object' && c._id && c.published !== false)
+    .map((c) => ({
+      _id: c._id,
+      title: c.title,
+      slug: c.slug,
+      price: c.price,
+    }));
+
+  return {
+    programName: coupon.programName || '',
+    pricingMode: coupon.pricingMode || 'discount',
+    fixedFinalPrice: coupon.fixedFinalPrice ?? null,
+    programOriginalPrice: coupon.programOriginalPrice ?? null,
+    programDomains: Array.isArray(coupon.programDomains) ? coupon.programDomains : [],
+    programBenefits: Array.isArray(coupon.programBenefits) ? coupon.programBenefits : [],
+    grantCourses,
+    grantsFullAccess: Boolean(coupon.grantsFullAccess),
+    hasInternship: Boolean(coupon.hasInternship),
+    internshipDurationDays: coupon.internshipDurationDays ?? null,
+    hasPlacementSupport: Boolean(coupon.hasPlacementSupport),
+    hasCertificates: coupon.hasCertificates !== false,
+    hasDoubtSupport: coupon.hasDoubtSupport !== false,
+  };
+}
+
+/**
+ * Captures a durable snapshot saved onto Enrollment at checkout time.
+ */
+function extractProgramSnapshot(coupon) {
+  if (!hasProgramConfiguration(coupon)) return undefined;
+  const grantCourseIds = (Array.isArray(coupon.grantCourseIds) ? coupon.grantCourseIds : [])
+    .map((c) => (c && typeof c === 'object' ? c._id : c))
+    .filter(Boolean);
+
+  return {
+    programName: coupon.programName || '',
+    programDomains: Array.isArray(coupon.programDomains) ? [...coupon.programDomains] : [],
+    programBenefits: Array.isArray(coupon.programBenefits) ? [...coupon.programBenefits] : [],
+    grantCourseIds,
+    grantsFullAccess: Boolean(coupon.grantsFullAccess),
+    hasInternship: Boolean(coupon.hasInternship),
+    internshipDurationDays: coupon.internshipDurationDays ?? null,
+    hasPlacementSupport: Boolean(coupon.hasPlacementSupport),
+    hasCertificates: coupon.hasCertificates !== false,
+    hasDoubtSupport: coupon.hasDoubtSupport !== false,
+  };
+}
+
 /**
  * Validates a coupon code against MongoDB and computes the discounted price.
  * Never trusts prices or discounts supplied by the client.
@@ -36,7 +104,10 @@ async function validateAndCalculateDiscount({
     throw badRequest('Please enter a coupon code.');
   }
 
-  const coupon = await Coupon.findOne({ code: normalizedCode });
+  const coupon = await Coupon.findOne({ code: normalizedCode }).populate(
+    'grantCourseIds',
+    'title slug price published'
+  );
   if (!coupon) {
     throw badRequest('Invalid coupon code. Please check and try again.');
   }
@@ -133,18 +204,39 @@ async function validateAndCalculateDiscount({
     }
   }
 
+  if (
+    targetType === 'course' &&
+    coupon.pricingMode === 'fixed_price' &&
+    Array.isArray(coupon.grantCourseIds) &&
+    coupon.grantCourseIds.length > 0
+  ) {
+    throw badRequest('This program coupon must be applied to Programme / Full LMS enrollment.');
+  }
+
+  let originalAmount = price;
   let discountAmount = 0;
-  if (coupon.discountType === 'percent') {
+  let finalAmount = price;
+
+  if (coupon.pricingMode === 'fixed_price' && coupon.fixedFinalPrice != null) {
+    originalAmount =
+      coupon.programOriginalPrice != null && Number(coupon.programOriginalPrice) > 0
+        ? Number(coupon.programOriginalPrice)
+        : price;
+    finalAmount = Math.max(0, Math.round(Number(coupon.fixedFinalPrice)));
+    discountAmount = Math.max(0, originalAmount - finalAmount);
+  } else if (coupon.discountType === 'percent') {
     discountAmount = Math.round((price * Math.min(100, Math.max(0, coupon.discountValue))) / 100);
     if (coupon.maxDiscountAmount != null && coupon.maxDiscountAmount > 0) {
       discountAmount = Math.min(discountAmount, coupon.maxDiscountAmount);
     }
     discountAmount = Math.min(discountAmount, price);
+    finalAmount = Math.max(0, price - discountAmount);
   } else {
     discountAmount = Math.min(price, Math.max(0, Math.round(coupon.discountValue)));
+    finalAmount = Math.max(0, price - discountAmount);
   }
 
-  const finalAmount = Math.max(0, price - discountAmount);
+  const programDetails = buildProgramDetails(coupon);
 
   return {
     valid: true,
@@ -154,9 +246,11 @@ async function validateAndCalculateDiscount({
     discountType: coupon.discountType,
     discountValue: coupon.discountValue,
     maxDiscountAmount: coupon.maxDiscountAmount,
-    originalAmount: price,
+    pricingMode: coupon.pricingMode || 'discount',
+    originalAmount,
     discountAmount,
     finalAmount,
+    programDetails,
   };
 }
 
@@ -245,6 +339,9 @@ async function incrementCouponUsage(codeOrId) {
 
 module.exports = {
   computeCouponStatus,
+  hasProgramConfiguration,
+  buildProgramDetails,
+  extractProgramSnapshot,
   validateAndCalculateDiscount,
   redeemCouponForEnrollment,
   incrementCouponUsage,

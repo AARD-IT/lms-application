@@ -511,10 +511,12 @@ async function createRazorpayOrder(req, res, next) {
         return res.status(400).json({ error: 'You already have Full LMS access' });
       }
 
-      const originalAmount = Number(pkg.price) || 0;
+      let originalAmount = Number(pkg.price) || 0;
       let amount = originalAmount;
       let discountAmount = 0;
       let appliedCoupon = '';
+      let programSnapshot = undefined;
+      let resolvedPackageName = pkg.name;
 
       if (couponCode && String(couponCode).trim()) {
         try {
@@ -525,9 +527,14 @@ async function createRazorpayOrder(req, res, next) {
             packageIdentifier: pkg.identifier,
             user: req.user,
           });
+          originalAmount = disc.originalAmount;
           amount = disc.finalAmount;
           discountAmount = disc.discountAmount;
           appliedCoupon = disc.code;
+          programSnapshot = couponService.extractProgramSnapshot(disc.coupon);
+          if (programSnapshot?.programName) {
+            resolvedPackageName = programSnapshot.programName;
+          }
         } catch (couponErr) {
           return res.status(400).json({ error: couponErr.message, code: couponErr.code || 'INVALID_COUPON' });
         }
@@ -548,7 +555,7 @@ async function createRazorpayOrder(req, res, next) {
           courseId: null,
           packageId: pkg._id,
           packageIdentifier: pkg.identifier,
-          packageName: pkg.name,
+          packageName: resolvedPackageName,
           transactionId: Enrollment.generateTransactionId(),
           history: [{ status: 'pending', note: 'Online package checkout started' }],
         });
@@ -562,13 +569,14 @@ async function createRazorpayOrder(req, res, next) {
       Object.assign(enrollment, {
         packageId: pkg._id,
         packageIdentifier: pkg.identifier,
-        packageName: pkg.name,
+        packageName: resolvedPackageName,
         status: 'pending',
         originalAmount,
         discountAmount,
         couponCode: appliedCoupon,
         couponId: null,
         couponRedeemed: false,
+        programSnapshot: programSnapshot || undefined,
         amount,
         currency: payments.currency || 'INR',
         method: 'razorpay',
@@ -603,7 +611,7 @@ async function createRazorpayOrder(req, res, next) {
         currency: order.currency,
         transactionId: enrollment.transactionId,
         name: branding.platformName,
-        description: pkg.name,
+        description: resolvedPackageName,
         prefill: { name: req.user.name, email: req.user.email, contact: req.user.phone || '' },
       });
     }

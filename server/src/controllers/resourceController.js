@@ -9,6 +9,42 @@ const User = require('../models/User');
 const activityService = require('../services/activityService');
 const { courseAccessFor, grantedCourseIds } = require('../services/enrolmentService');
 const driveService = require('../services/googleDriveService');
+const { parseCsv, buildXlsxWorkbookBuffer, sanitizeDownloadFilename } = require('../utils/csvWorkbook');
+
+const CSV_PARSE_MAX_BYTES = 100 * 1024 * 1024;
+const CSV_CACHE_TTL_MS = 5 * 60 * 1000;
+const CSV_CACHE_MAX_ENTRIES = 8;
+const parsedCsvCache = new Map();
+
+function getCachedCsvDataset(cacheKey) {
+  const entry = parsedCsvCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > CSV_CACHE_TTL_MS) {
+    parsedCsvCache.delete(cacheKey);
+    return null;
+  }
+  return entry.parsed;
+}
+
+function setCachedCsvDataset(cacheKey, parsed) {
+  if (parsedCsvCache.size >= CSV_CACHE_MAX_ENTRIES) {
+    const oldestKey = parsedCsvCache.keys().next().value;
+    if (oldestKey) parsedCsvCache.delete(oldestKey);
+  }
+  parsedCsvCache.set(cacheKey, { cachedAt: Date.now(), parsed });
+}
+
+async function loadParsedCsvDataset(driveId, itemMeta) {
+  const cacheKey = `${driveId}:${itemMeta?.modifiedTime || ''}:${itemMeta?.size || ''}`;
+  const cached = getCachedCsvDataset(cacheKey);
+  if (cached) return cached;
+
+  const result = await driveService.getDriveResourceContent(driveId);
+  const rawBuffer = await streamToBuffer(result.stream, CSV_PARSE_MAX_BYTES);
+  const parsed = parseCsv(rawBuffer.toString('utf8'));
+  setCachedCsvDataset(cacheKey, parsed);
+  return parsed;
+}
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback-dev-secret-key-change-in-prod';
 const TOKEN_CIPHER_KEY = crypto.createHash('sha256').update(JWT_SECRET).digest();
@@ -411,6 +447,22 @@ function cleanDisplayName(rawName, { isRoot = false, fallbackTitle = 'Study Mate
   return cleaned || raw;
 }
 
+const CSV_MIME_TYPES = new Set([
+  'text/csv',
+  'application/csv',
+  'application/x-csv',
+  'text/x-csv',
+  'text/comma-separated-values',
+]);
+
+function isCsvResourceItem(mime, nameLower) {
+  return (
+    nameLower.endsWith('.csv') ||
+    CSV_MIME_TYPES.has(mime) ||
+    (mime === 'application/vnd.ms-excel' && nameLower.endsWith('.csv'))
+  );
+}
+
 function classifyDriveItem(itemMeta, resource) {
   const mime = String(itemMeta?.mimeType || '').toLowerCase();
   const nameLower = String(itemMeta?.name || '').toLowerCase();
@@ -449,10 +501,13 @@ function classifyDriveItem(itemMeta, resource) {
   if (mime.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv)$/i.test(nameLower)) {
     return { viewMode: 'video', kind: 'video', label: 'Video' };
   }
+  if (isCsvResourceItem(mime, nameLower)) {
+    return { viewMode: 'csv', kind: 'csv', label: 'CSV Dataset' };
+  }
   if (
     mime.startsWith('text/') ||
     mime === 'application/json' ||
-    /\.(csv|txt|md|py|sql|json|yaml|yml)$/i.test(nameLower)
+    /\.(txt|md|py|sql|json|yaml|yml)$/i.test(nameLower)
   ) {
     return { viewMode: 'text', kind: 'text', label: 'Text / Code' };
   }
@@ -471,10 +526,11 @@ function classifyFolderChildKind(child) {
   if (mime === 'application/pdf' || nameLower.endsWith('.pdf')) return 'pdf';
   if (/^image\/(png|jpeg|jpg|gif|webp)$/i.test(mime)) return 'image';
   if (mime.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv)$/i.test(nameLower)) return 'video';
+  if (isCsvResourceItem(mime, nameLower)) return 'csv';
   if (
     mime.startsWith('text/') ||
     mime === 'application/json' ||
-    /\.(csv|txt|md|py|sql|json)$/i.test(nameLower)
+    /\.(txt|md|py|sql|json)$/i.test(nameLower)
   ) {
     return 'text';
   }
@@ -1205,6 +1261,8 @@ async function buildViewerMetadataResponse(req, ctx) {
   const contentPath =
     classified.viewMode === 'notebook'
       ? `${apiBase}/content?format=notebook`
+      : classified.viewMode === 'csv'
+      ? `${apiBase}/content?format=csv_table`
       : `${apiBase}/content`;
 
   return {
@@ -1221,6 +1279,12 @@ async function buildViewerMetadataResponse(req, ctx) {
       courseTitle,
       breadcrumbs,
       contentPath,
+      ...(classified.viewMode === 'csv'
+        ? {
+            downloadCsvPath: `${apiBase}/content?download=csv`,
+            downloadExcelPath: `${apiBase}/content?download=xlsx`,
+          }
+        : {}),
       ...(classified.viewMode === 'video'
         ? { playbackSessionPath: `${apiBase}/playback-session` }
         : {}),
@@ -1231,7 +1295,7 @@ async function buildViewerMetadataResponse(req, ctx) {
           }
         : {}),
       size: itemMeta.size || null,
-      downloadable: false,
+      downloadable: classified.viewMode === 'csv',
     },
   };
 }
@@ -1428,6 +1492,91 @@ async function handleContentStream(req, res, next, ctx) {
         });
       }
       return res.json(normalizeNotebookPayload(parsedNb));
+    }
+
+    if (classified.viewMode === 'csv') {
+      const isRootItem = String(ctx.targetDriveId) === String(ctx.rootDriveId);
+      const displayTitle = cleanDisplayName(itemMeta.name, {
+        isRoot: isRootItem,
+        fallbackTitle: ctx.resource?.title || 'dataset',
+      });
+      const downloadFmt = String(req.query?.download || '').toLowerCase();
+
+      if (downloadFmt === 'csv') {
+        const driveRes = await driveService.getDriveResourceContent(ctx.targetDriveId);
+        const filename = sanitizeDownloadFilename(itemMeta.name || displayTitle, 'csv');
+        const headers = {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, no-store',
+        };
+        if (driveRes.headers?.['content-length']) {
+          headers['Content-Length'] = driveRes.headers['content-length'];
+        }
+        res.writeHead(driveRes.status || 200, headers);
+        driveRes.stream.on('error', (streamErr) => res.destroy(streamErr));
+        res.on('close', () => {
+          if (typeof driveRes.stream.destroy === 'function') driveRes.stream.destroy();
+        });
+        return driveRes.stream.pipe(res);
+      }
+
+      const parsed = await loadParsedCsvDataset(ctx.targetDriveId, itemMeta);
+
+      if (downloadFmt === 'xlsx') {
+        const xlsxBuffer = buildXlsxWorkbookBuffer({
+          headers: parsed.headers,
+          rows: parsed.rows,
+          sheetName: displayTitle,
+        });
+        const filename = sanitizeDownloadFilename(itemMeta.name || displayTitle, 'xlsx');
+        res.writeHead(200, {
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Length': String(xlsxBuffer.length),
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, no-store',
+        });
+        return res.end(xlsxBuffer);
+      }
+
+      if (req.query?.format === 'csv_table') {
+        const needle = String(req.query?.q || '').trim().toLowerCase();
+        const requestedSize = parseInt(req.query?.pageSize, 10);
+        const pageSize = Number.isFinite(requestedSize)
+          ? Math.min(500, Math.max(25, requestedSize))
+          : 100;
+
+        const indexedRows = [];
+        for (let i = 0; i < parsed.rows.length; i += 1) {
+          const rowCells = parsed.rows[i];
+          if (needle) {
+            const matched = rowCells.some((cell) => String(cell ?? '').toLowerCase().includes(needle));
+            if (!matched) continue;
+          }
+          indexedRows.push({ rowNumber: i + 1, cells: rowCells });
+        }
+
+        const totalPages = Math.max(1, Math.ceil(indexedRows.length / pageSize));
+        const requestedPage = parseInt(req.query?.page, 10);
+        const page = Number.isFinite(requestedPage)
+          ? Math.min(totalPages, Math.max(1, requestedPage))
+          : 1;
+        const startIdx = (page - 1) * pageSize;
+
+        return res.json({
+          title: displayTitle,
+          headers: parsed.headers,
+          totalRows: parsed.totalRows,
+          filteredRows: indexedRows.length,
+          totalColumns: parsed.totalColumns,
+          page,
+          pageSize,
+          totalPages,
+          rows: indexedRows.slice(startIdx, startIdx + pageSize),
+        });
+      }
     }
 
     const range = classified.viewMode === 'video' ? req.headers.range : undefined;

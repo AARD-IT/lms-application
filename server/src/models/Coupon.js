@@ -47,8 +47,71 @@ const couponSchema = new mongoose.Schema(
     },
     discountValue: {
       type: Number,
-      required: true,
+      default: 0,
       min: 0,
+    },
+    pricingMode: {
+      type: String,
+      enum: ['discount', 'fixed_price'],
+      default: 'discount',
+    },
+    fixedFinalPrice: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    programOriginalPrice: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    programName: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    programDomains: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
+    programBenefits: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
+    grantCourseIds: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Course',
+      },
+    ],
+    grantsFullAccess: {
+      type: Boolean,
+      default: false,
+    },
+    hasInternship: {
+      type: Boolean,
+      default: false,
+    },
+    internshipDurationDays: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    hasPlacementSupport: {
+      type: Boolean,
+      default: false,
+    },
+    hasCertificates: {
+      type: Boolean,
+      default: true,
+    },
+    hasDoubtSupport: {
+      type: Boolean,
+      default: true,
     },
     maxDiscountAmount: {
       type: Number,

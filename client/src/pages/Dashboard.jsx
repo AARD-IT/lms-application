@@ -286,6 +286,68 @@ export default function Dashboard() {
                   </div>
                 </div>
               )}
+
+              {activationStatus.enrolledProgram && (
+                <div className="rounded-xl border border-[#E2E8F0] bg-white p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                        Enrolled Program &amp; Benefits
+                      </p>
+                      <h3 className="text-sm font-bold text-[#101827]">
+                        {activationStatus.enrolledProgram.programName}
+                      </h3>
+                    </div>
+                    {activationStatus.enrolledProgram.couponCode && (
+                      <span className="rounded-md bg-[#4361EE]/10 px-2 py-0.5 font-mono text-[11px] font-bold text-[#4361EE]">
+                        {activationStatus.enrolledProgram.couponCode}
+                      </span>
+                    )}
+                  </div>
+
+                  {activationStatus.enrolledProgram.programDomains?.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {activationStatus.enrolledProgram.programDomains.map((d) => (
+                        <span
+                          key={d}
+                          className="rounded-md bg-[#F1F5F9] px-2 py-0.5 text-[11px] font-semibold text-[#1E293B]"
+                        >
+                          {d}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {activationStatus.enrolledProgram.programBenefits?.length > 0 && (
+                    <ul className="grid gap-1.5 text-xs text-[#1E293B] sm:grid-cols-2">
+                      {activationStatus.enrolledProgram.programBenefits.map((b) => (
+                        <li key={b} className="flex items-start gap-1.5">
+                          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
+                          <span>{b}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {(activationStatus.enrolledProgram.hasInternship ||
+                    activationStatus.enrolledProgram.hasPlacementSupport) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+                      {activationStatus.enrolledProgram.hasInternship && (
+                        <span className="rounded-md bg-[#06B6D4]/12 px-2.5 py-1 font-semibold text-[#0E7490]">
+                          {activationStatus.enrolledProgram.internshipDurationDays
+                            ? `Internship Benefit: ${activationStatus.enrolledProgram.internshipDurationDays} Days`
+                            : 'Internship Opportunities Included'}
+                        </span>
+                      )}
+                      {activationStatus.enrolledProgram.hasPlacementSupport && (
+                        <span className="rounded-md bg-[#7C3AED]/10 px-2.5 py-1 font-semibold text-[#7C3AED]">
+                          Placement Opportunities (Subject to LMS Placement Policy)
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="grid gap-6 p-5 sm:p-6 lg:grid-cols-[1.35fr_1fr] lg:items-center">

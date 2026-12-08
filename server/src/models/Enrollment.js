@@ -50,6 +50,18 @@ const enrollmentSchema = new mongoose.Schema(
     couponCode: { type: String, default: '', uppercase: true, trim: true },
     couponId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon', default: null },
     couponRedeemed: { type: Boolean, default: false },
+    programSnapshot: {
+      programName: { type: String, default: '' },
+      programDomains: { type: [String], default: [] },
+      programBenefits: { type: [String], default: [] },
+      grantCourseIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Course' }],
+      grantsFullAccess: { type: Boolean, default: false },
+      hasInternship: { type: Boolean, default: false },
+      internshipDurationDays: { type: Number, default: null },
+      hasPlacementSupport: { type: Boolean, default: false },
+      hasCertificates: { type: Boolean, default: true },
+      hasDoubtSupport: { type: Boolean, default: true },
+    },
     amount: { type: Number, default: 0 },
     currency: { type: String, default: 'INR' },
     method: { type: String, default: '' }, // 'free' | 'upi' | 'card' | 'netbanking' | 'bank-transfer' | 'razorpay'

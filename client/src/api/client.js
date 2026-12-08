@@ -220,8 +220,37 @@ export const fetchMaskedResourceNotebook = (contentPath) =>
   api.get(contentPath).then((r) => r.data);
 export const fetchMaskedResourceText = (contentPath) =>
   api.get(contentPath, { responseType: 'text', transformResponse: [(v) => v] }).then((r) => r.data);
+export const fetchMaskedResourceCsvTable = (contentPath, params = {}) =>
+  api.get(contentPath, { params }).then((r) => r.data);
 export const fetchMaskedResourceContentBlob = (contentPath) =>
   api.get(contentPath, { responseType: 'blob' }).then((r) => r.data);
+
+/** Downloads an authorized CSV / Excel resource file via authenticated API blob without exposing Drive URLs. */
+export async function downloadProtectedResourceFile(downloadPath, fallbackFilename = 'dataset') {
+  const response = await api.get(downloadPath, { responseType: 'blob', timeout: 120000 });
+  let filename = fallbackFilename;
+  const disposition = response.headers?.['content-disposition'] || '';
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+  if (utf8Match?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8Match[1]);
+    } catch {
+      filename = utf8Match[1];
+    }
+  } else if (plainMatch?.[1]) {
+    filename = plainMatch[1];
+  }
+
+  const url = URL.createObjectURL(response.data);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 export function resolveMaskedStreamUrl(streamUrl) {
   if (!streamUrl) return '';
   if (/^https?:\/\//i.test(streamUrl)) return streamUrl;
