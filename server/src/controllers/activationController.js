@@ -1402,6 +1402,33 @@ async function getActivationStatus(req, res, next) {
       currentStatus = 'payment_pending';
     }
 
+    let enrolledProgram = null;
+    if (activation?.programBenefitsSnapshot?.couponCode || activation?.programBenefitsSnapshot?.programName) {
+      enrolledProgram = activation.programBenefitsSnapshot;
+    } else {
+      const latestCompletedPkg = await Enrollment.findOne({
+        studentId: student._id,
+        status: 'completed',
+        packageIdentifier: { $gt: '' },
+      })
+        .sort({ confirmedAt: -1, updatedAt: -1 })
+        .select('packageName couponCode programSnapshot')
+        .lean();
+      if (latestCompletedPkg?.programSnapshot?.programName || latestCompletedPkg?.programSnapshot?.programBenefits?.length) {
+        enrolledProgram = {
+          programName: latestCompletedPkg.programSnapshot.programName || latestCompletedPkg.packageName || '',
+          couponCode: latestCompletedPkg.couponCode || '',
+          programDomains: latestCompletedPkg.programSnapshot.programDomains || [],
+          programBenefits: latestCompletedPkg.programSnapshot.programBenefits || [],
+          hasInternship: Boolean(latestCompletedPkg.programSnapshot.hasInternship),
+          internshipDurationDays: latestCompletedPkg.programSnapshot.internshipDurationDays ?? null,
+          hasPlacementSupport: Boolean(latestCompletedPkg.programSnapshot.hasPlacementSupport),
+          hasCertificates: latestCompletedPkg.programSnapshot.hasCertificates !== false,
+          hasDoubtSupport: latestCompletedPkg.programSnapshot.hasDoubtSupport !== false,
+        };
+      }
+    }
+
     res.json({
       hasActivation: Boolean(activation),
       status: currentStatus,
@@ -1421,6 +1448,7 @@ async function getActivationStatus(req, res, next) {
       packageName: activation?.packageName || activation?.packageId?.name || null,
       packageIdentifier: activation?.packageIdentifier || activation?.packageId?.identifier || null,
       package: activation?.packageId || null,
+      enrolledProgram,
       authorizedCourses: activation?.authorizedCourses || [],
       onboardingDetailsSubmittedAt: activation?.onboardingDetailsSubmittedAt || student.onboardingSubmittedAt || null,
       authorizationSource: activation?.authorizationSource || '',

@@ -88,9 +88,11 @@ async function validateCoupon(req, res, next) {
       discountType: result.discountType,
       discountValue: result.discountValue,
       maxDiscountAmount: result.maxDiscountAmount,
+      pricingMode: result.pricingMode || 'discount',
       originalAmount: result.originalAmount,
       discountAmount: result.discountAmount,
       finalAmount: result.finalAmount,
+      programDetails: result.programDetails || null,
     });
   } catch (err) {
     if (err.status === 400) {
@@ -116,6 +118,7 @@ async function listCoupons(req, res, next) {
 
     const coupons = await Coupon.find(query)
       .populate('courseIds', 'title slug')
+      .populate('grantCourseIds', 'title slug price')
       .populate('createdBy', 'name email')
       .sort({ createdAt: -1 });
 
@@ -138,6 +141,7 @@ async function getCoupon(req, res, next) {
     }
     const coupon = await Coupon.findById(req.params.id)
       .populate('courseIds', 'title slug price')
+      .populate('grantCourseIds', 'title slug price')
       .populate('createdBy', 'name email')
       .populate('updatedBy', 'name email')
       .populate('redemptions.studentId', 'name email')
@@ -155,14 +159,33 @@ async function getCoupon(req, res, next) {
   }
 }
 
+function parseStringList(input) {
+  if (!input) return [];
+  const raw = Array.isArray(input) ? input : String(input).split(/\r?\n|,/);
+  return Array.from(new Set(raw.map((s) => String(s || '').trim()).filter(Boolean)));
+}
+
 function buildCouponPayload(body, isUpdate = false) {
   const {
     code,
     description = '',
     discountType = 'percent',
-    discountValue,
+    discountValue = 0,
     maxDiscountAmount = null,
     minPurchaseAmount = 0,
+    pricingMode = 'discount',
+    fixedFinalPrice = null,
+    programOriginalPrice = null,
+    programName = '',
+    programDomains = [],
+    programBenefits = [],
+    grantCourseIds = [],
+    grantsFullAccess = false,
+    hasInternship = false,
+    internshipDurationDays = null,
+    hasPlacementSupport = false,
+    hasCertificates = true,
+    hasDoubtSupport = true,
     applicableTo = 'all',
     packageIdentifiers = [],
     courseIds = [],
@@ -188,28 +211,77 @@ function buildCouponPayload(body, isUpdate = false) {
 
   payload.description = String(description || '').trim();
   const normalizedType = discountType === 'flat' ? 'flat' : 'percent';
+  const normalizedPricingMode = pricingMode === 'fixed_price' ? 'fixed_price' : 'discount';
   payload.discountType = normalizedType;
+  payload.pricingMode = normalizedPricingMode;
 
-  const valueNum = Number(discountValue);
-  if (!Number.isFinite(valueNum) || valueNum <= 0) {
-    const err = new Error('Discount value must be greater than 0');
-    err.status = 400;
-    throw err;
-  }
-  if (normalizedType === 'percent' && valueNum > 100) {
-    const err = new Error('Percentage discount cannot exceed 100%');
-    err.status = 400;
-    throw err;
-  }
-  payload.discountValue = valueNum;
+  if (normalizedPricingMode === 'fixed_price') {
+    const fixedNum = Number(fixedFinalPrice);
+    if (fixedFinalPrice === null || fixedFinalPrice === '' || !Number.isFinite(fixedNum) || fixedNum < 0) {
+      const err = new Error('Fixed final program price must be 0 or greater');
+      err.status = 400;
+      throw err;
+    }
+    payload.fixedFinalPrice = Math.round(fixedNum);
+    const origNum =
+      programOriginalPrice !== null && programOriginalPrice !== '' ? Number(programOriginalPrice) : null;
+    if (origNum !== null && (!Number.isFinite(origNum) || origNum < 0)) {
+      const err = new Error('Original program price must be 0 or greater');
+      err.status = 400;
+      throw err;
+    }
+    payload.programOriginalPrice = origNum !== null ? Math.round(origNum) : null;
+    const rawDisc = Number(discountValue);
+    payload.discountValue = Number.isFinite(rawDisc) && rawDisc >= 0 ? rawDisc : 0;
+    payload.maxDiscountAmount = null;
+  } else {
+    const valueNum = Number(discountValue);
+    if (!Number.isFinite(valueNum) || valueNum <= 0) {
+      const err = new Error('Discount value must be greater than 0');
+      err.status = 400;
+      throw err;
+    }
+    if (normalizedType === 'percent' && valueNum > 100) {
+      const err = new Error('Percentage discount cannot exceed 100%');
+      err.status = 400;
+      throw err;
+    }
+    payload.discountValue = valueNum;
+    payload.fixedFinalPrice = null;
+    const origNum =
+      programOriginalPrice !== null && programOriginalPrice !== '' ? Number(programOriginalPrice) : null;
+    payload.programOriginalPrice = origNum !== null && Number.isFinite(origNum) && origNum >= 0 ? Math.round(origNum) : null;
 
-  const maxDiscNum = maxDiscountAmount !== null && maxDiscountAmount !== '' ? Number(maxDiscountAmount) : null;
-  if (maxDiscNum !== null && (!Number.isFinite(maxDiscNum) || maxDiscNum < 0)) {
-    const err = new Error('Maximum discount amount must be 0 or greater');
+    const maxDiscNum = maxDiscountAmount !== null && maxDiscountAmount !== '' ? Number(maxDiscountAmount) : null;
+    if (maxDiscNum !== null && (!Number.isFinite(maxDiscNum) || maxDiscNum < 0)) {
+      const err = new Error('Maximum discount amount must be 0 or greater');
+      err.status = 400;
+      throw err;
+    }
+    payload.maxDiscountAmount = normalizedType === 'percent' && maxDiscNum > 0 ? maxDiscNum : null;
+  }
+
+  payload.programName = String(programName || '').trim();
+  payload.programDomains = parseStringList(programDomains);
+  payload.programBenefits = parseStringList(programBenefits);
+  payload.grantCourseIds = Array.isArray(grantCourseIds)
+    ? Array.from(new Set(grantCourseIds.filter((id) => mongoose.isValidObjectId(id)).map((id) => String(id))))
+    : [];
+  payload.grantsFullAccess = Boolean(grantsFullAccess);
+  payload.hasInternship = Boolean(hasInternship);
+  const internDays =
+    hasInternship && internshipDurationDays !== null && internshipDurationDays !== ''
+      ? Number(internshipDurationDays)
+      : null;
+  if (internDays !== null && (!Number.isFinite(internDays) || internDays < 1)) {
+    const err = new Error('Internship duration (days) must be a positive number');
     err.status = 400;
     throw err;
   }
-  payload.maxDiscountAmount = normalizedType === 'percent' && maxDiscNum > 0 ? maxDiscNum : null;
+  payload.internshipDurationDays = hasInternship ? (internDays !== null ? Math.round(internDays) : null) : null;
+  payload.hasPlacementSupport = Boolean(hasPlacementSupport);
+  payload.hasCertificates = hasCertificates !== false;
+  payload.hasDoubtSupport = hasDoubtSupport !== false;
 
   const minPurchNum = Number(minPurchaseAmount) || 0;
   if (minPurchNum < 0) {
@@ -276,15 +348,25 @@ async function createCoupon(req, res, next) {
       return res.status(409).json({ error: `Coupon "${payload.code}" already exists` });
     }
 
-    const coupon = await Coupon.create({
+    const created = await Coupon.create({
       ...payload,
       createdBy: req.user._id,
     });
+    const coupon = await Coupon.findById(created._id)
+      .populate('courseIds', 'title slug price')
+      .populate('grantCourseIds', 'title slug price')
+      .populate('createdBy', 'name email');
 
     await activity.log(req, {
       category: 'payment',
       action: 'coupon.created',
-      summary: `Created coupon ${coupon.code} (${coupon.discountType === 'percent' ? `${coupon.discountValue}%` : `₹${coupon.discountValue}`})`,
+      summary: `Created coupon ${coupon.code} (${
+        coupon.pricingMode === 'fixed_price'
+          ? `Fixed ₹${coupon.fixedFinalPrice}`
+          : coupon.discountType === 'percent'
+          ? `${coupon.discountValue}%`
+          : `₹${coupon.discountValue}`
+      })`,
       entityType: 'coupon',
       entityId: coupon._id,
     });
@@ -326,23 +408,17 @@ async function updateCoupon(req, res, next) {
       });
     }
 
-    coupon.description = payload.description;
-    coupon.discountType = payload.discountType;
-    coupon.discountValue = payload.discountValue;
-    coupon.maxDiscountAmount = payload.maxDiscountAmount;
-    coupon.minPurchaseAmount = payload.minPurchaseAmount;
-    coupon.applicableTo = payload.applicableTo;
-    coupon.packageIdentifiers = payload.packageIdentifiers;
-    coupon.courseIds = payload.courseIds;
-    coupon.eligibleEmails = payload.eligibleEmails;
-    coupon.startsAt = payload.startsAt;
-    coupon.expiresAt = payload.expiresAt;
-    coupon.maxUses = payload.maxUses;
-    coupon.perUserLimit = payload.perUserLimit;
-    coupon.active = payload.active;
+    const { code: _skipCode, ...rest } = payload;
+    Object.assign(coupon, rest);
     coupon.updatedBy = req.user._id;
 
     await coupon.save();
+
+    const populated = await Coupon.findById(coupon._id)
+      .populate('courseIds', 'title slug price')
+      .populate('grantCourseIds', 'title slug price')
+      .populate('createdBy', 'name email')
+      .populate('updatedBy', 'name email');
 
     await activity.log(req, {
       category: 'payment',
@@ -352,7 +428,7 @@ async function updateCoupon(req, res, next) {
       entityId: coupon._id,
     });
 
-    res.json(decorateCoupon(coupon));
+    res.json(decorateCoupon(populated || coupon));
   } catch (err) {
     if (err.status === 400) return res.status(400).json({ error: err.message });
     next(err);

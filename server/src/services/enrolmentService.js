@@ -36,6 +36,9 @@ function isGrantLive(grant) {
  */
 async function resolvePackageCourseIdsForActivation(activation) {
   const ids = new Set((activation?.authorizedCourses || []).map((id) => String(id)));
+  if (activation?.programBenefitsSnapshot?.couponCode && !activation?.pinCategory) {
+    return Array.from(ids);
+  }
   const categoryInput = activation?.packageCategory || activation?.packageIdentifier;
   if (categoryInput) {
     const resolved = await packageService.resolveCoursesForCategory(categoryInput);
@@ -440,6 +443,107 @@ async function loadParties(enrollment) {
 }
 
 /**
+ * Grants scoped course & program benefit access configured by a database-driven
+ * program coupon upon verified payment. Never grants Full Access or extra
+ * unconfigured courses unless explicitly enabled on the enrollment's programSnapshot.
+ */
+async function grantCustomProgramAccess(student, enrollment, { by, source = 'razorpay' } = {}) {
+  const snapshot = enrollment?.programSnapshot || {};
+  const configuredIds = (snapshot.grantCourseIds || []).map((id) => String(id)).filter(Boolean);
+  if (!configuredIds.length) return false;
+
+  const courses = await Course.find({
+    _id: { $in: configuredIds },
+    published: { $ne: false },
+  }).select('_id title');
+  const courseIds = courses.map((c) => c._id);
+
+  let activation = await DeviceActivation.findOne({ studentId: student._id });
+  if (!activation) {
+    activation = new DeviceActivation({
+      studentId: student._id,
+      email: student.email,
+    });
+  }
+
+  // Combine previously authorized courses if already activated with another grant, keeping access strictly scoped
+  const mergedCourseIdSet = new Set([
+    ...((activation.authorizedCourses || []).map((id) => String(id))),
+    ...courseIds.map((id) => String(id)),
+  ]);
+
+  activation.packageId = enrollment.packageId || activation.packageId || null;
+  activation.packageIdentifier = '';
+  activation.packageName = snapshot.programName || enrollment.packageName || activation.packageName;
+  activation.authorizedCourses = Array.from(mergedCourseIdSet);
+  activation.paymentStatus = 'verified';
+  activation.paymentVerifiedAt = new Date();
+  if (by) activation.paymentVerifiedBy = by;
+  if (enrollment?.amount != null) activation.paymentAmount = enrollment.amount;
+  if (enrollment?.reference || enrollment?.transactionId) {
+    activation.paymentReference = enrollment.reference || enrollment.transactionId;
+  }
+  activation.status = 'activated';
+  activation.isActivated = true;
+  activation.activatedAt = activation.activatedAt || new Date();
+  activation.programBenefitsSnapshot = {
+    programName: snapshot.programName || enrollment.packageName || '',
+    couponCode: enrollment.couponCode || '',
+    programDomains: Array.isArray(snapshot.programDomains) ? snapshot.programDomains : [],
+    programBenefits: Array.isArray(snapshot.programBenefits) ? snapshot.programBenefits : [],
+    hasInternship: Boolean(snapshot.hasInternship),
+    internshipDurationDays: snapshot.internshipDurationDays ?? null,
+    hasPlacementSupport: Boolean(snapshot.hasPlacementSupport),
+    hasCertificates: snapshot.hasCertificates !== false,
+    hasDoubtSupport: snapshot.hasDoubtSupport !== false,
+  };
+
+  activation.auditLog.push({
+    action: 'program_coupon_payment_activated',
+    performedBy: by || student._id,
+    performedAt: new Date(),
+    details: {
+      couponCode: enrollment.couponCode,
+      programName: activation.packageName,
+      coursesCount: courseIds.length,
+      source,
+      transactionId: enrollment?.transactionId,
+    },
+  });
+  await activation.save();
+
+  const grantSource = source === 'razorpay' ? 'razorpay' : 'payment';
+  for (const cId of courseIds) {
+    await CourseAccess.findOneAndUpdate(
+      { studentId: student._id, courseId: cId },
+      {
+        $set: {
+          active: true,
+          suspended: false,
+          suspensionReason: '',
+          source: grantSource,
+        },
+        $setOnInsert: { studentId: student._id, courseId: cId },
+      },
+      { upsert: true, new: true }
+    );
+  }
+
+  if (snapshot.grantsFullAccess === true) {
+    student.fullAccess = true;
+    await student.save();
+  }
+
+  try {
+    await syncLearnerProfileToSheets(student);
+  } catch (syncErr) {
+    console.error('[sheets-sync] custom program enrollment sync error:', syncErr?.message || syncErr);
+  }
+
+  return true;
+}
+
+/**
  * Grants package/category access (e.g., Full LMS Category C) upon verified payment.
  */
 async function grantPackageAccess(student, pkgOrIdentifier, { by, enrollment, source = 'razorpay' } = {}) {
@@ -577,20 +681,30 @@ async function markPaymentSuccessful(enrollment, { reference = '', by, note = ''
 
   if (!course && enrollment.packageIdentifier) {
     let granted = false;
+    const hasScopedProgramCoupon = Boolean(enrollment.programSnapshot?.grantCourseIds?.length);
     if (shouldEnrol) {
-      granted = await grantPackageAccess(student, enrollment.packageIdentifier, {
-        by,
-        enrollment,
-        source: enrollment.gateway === 'razorpay' ? 'razorpay' : 'payment',
-      });
+      granted = hasScopedProgramCoupon
+        ? await grantCustomProgramAccess(student, enrollment, {
+            by,
+            source: enrollment.gateway === 'razorpay' ? 'razorpay' : 'payment',
+          })
+        : await grantPackageAccess(student, enrollment.packageIdentifier, {
+            by,
+            enrollment,
+            source: enrollment.gateway === 'razorpay' ? 'razorpay' : 'payment',
+          });
       if (granted) {
-        const isFull = enrollment.packageIdentifier === 'full-lms';
+        const isFull =
+          Boolean(enrollment.programSnapshot?.grantsFullAccess) ||
+          (!hasScopedProgramCoupon && enrollment.packageIdentifier === 'full-lms');
+        const displayName =
+          enrollment.programSnapshot?.programName || enrollment.packageName || 'Full LMS Package';
         await notifyUser(
           student._id,
           {
             type: 'access_granted',
-            title: isFull ? 'Full LMS Access Unlocked' : `${enrollment.packageName || 'Package'} Unlocked`,
-            message: `Your payment of ${rupees(enrollment.amount)} is confirmed and "${enrollment.packageName || 'Full LMS Package'}" is now unlocked!`,
+            title: isFull ? 'Full LMS Access Unlocked' : `${displayName} Unlocked`,
+            message: `Your payment of ${rupees(enrollment.amount)} is confirmed and "${displayName}" is now unlocked!`,
             link: '/my-courses',
           },
           { setting: 'learner.paymentConfirmed' }

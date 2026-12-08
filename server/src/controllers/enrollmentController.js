@@ -28,10 +28,12 @@ async function enrol(req, res, next) {
         });
       }
 
-      const originalAmount = Math.max(0, Number(pkg.price) || 0);
+      let originalAmount = Math.max(0, Number(pkg.price) || 0);
       let finalAmount = originalAmount;
       let discountAmount = 0;
       let appliedCoupon = '';
+      let programSnapshot = undefined;
+      let resolvedPackageName = pkg.name;
 
       if (couponCode && String(couponCode).trim()) {
         try {
@@ -42,9 +44,14 @@ async function enrol(req, res, next) {
             packageIdentifier: pkg.identifier,
             user: req.user,
           });
+          originalAmount = disc.originalAmount;
           finalAmount = disc.finalAmount;
           discountAmount = disc.discountAmount;
           appliedCoupon = disc.code;
+          programSnapshot = couponService.extractProgramSnapshot(disc.coupon);
+          if (programSnapshot?.programName) {
+            resolvedPackageName = programSnapshot.programName;
+          }
         } catch (couponErr) {
           return res.status(400).json({ error: couponErr.message, code: couponErr.code || 'INVALID_COUPON' });
         }
@@ -58,7 +65,7 @@ async function enrol(req, res, next) {
         return res.status(200).json({
           status: 'completed',
           alreadyEnrolled: true,
-          message: `You already own "${pkg.name}".`,
+          message: `You already own "${enrollment.packageName || pkg.name}".`,
         });
       }
       if (!enrollment) {
@@ -67,7 +74,7 @@ async function enrol(req, res, next) {
           courseId: null,
           packageId: pkg._id,
           packageIdentifier: pkg.identifier,
-          packageName: pkg.name,
+          packageName: resolvedPackageName,
           transactionId: Enrollment.generateTransactionId(),
           history: [],
         });
@@ -79,12 +86,13 @@ async function enrol(req, res, next) {
       Object.assign(enrollment, {
         packageId: pkg._id,
         packageIdentifier: pkg.identifier,
-        packageName: pkg.name,
+        packageName: resolvedPackageName,
         originalAmount,
         discountAmount,
         couponCode: appliedCoupon,
         couponId: null,
         couponRedeemed: false,
+        programSnapshot: programSnapshot || undefined,
         amount: finalAmount,
         currency: 'INR',
         method: resolvedMethod,
@@ -109,7 +117,7 @@ async function enrol(req, res, next) {
       await notifyUser(studentId, {
         type: 'payment',
         title: 'Payment pending',
-        message: `We have your enrolment for "${pkg.name}" (${rupees(finalAmount)}). Access opens as soon as your payment is confirmed.`,
+        message: `We have your enrolment for "${resolvedPackageName}" (${rupees(finalAmount)}). Access opens as soon as your payment is confirmed.`,
         link: '/my-courses',
       });
 
@@ -117,7 +125,7 @@ async function enrol(req, res, next) {
         {
           type: 'payment',
           title: 'Package payment pending',
-          message: `${req.user.name} enrolled in "${pkg.name}" (${rupees(finalAmount)} by ${resolvedMethod}).`,
+          message: `${req.user.name} enrolled in "${resolvedPackageName}" (${rupees(finalAmount)} by ${resolvedMethod}).`,
           link: '/admin/payments',
         },
         { setting: 'admin.paymentPending' }

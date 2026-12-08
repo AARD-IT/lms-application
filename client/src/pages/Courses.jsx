@@ -3,14 +3,8 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
-  Award,
-  BookOpen,
-  Briefcase,
   CheckCircle2,
-  ClipboardCheck,
-  FileText,
   GraduationCap,
-  Headphones,
   KeyRound,
   Layers,
   Search,
@@ -31,6 +25,8 @@ import useWishlist from '../hooks/useWishlist.js';
 import { getActivationStatus, getOrCreateDeviceId, getPackages, toErrorMessage, validateCoupon } from '../api/client.js';
 import { formatPrice } from '../utils/course.js';
 import Modal from '../components/common/Modal.jsx';
+import CouponSuccessModal from '../components/courses/CouponSuccessModal.jsx';
+import { FULL_LMS_BENEFITS, FullLmsIllustration } from '../components/courses/FullLmsHighlights.jsx';
 
 const LEVELS = ['Beginner', 'Intermediate', 'Advanced'];
 
@@ -39,50 +35,6 @@ const TABS = [
   { id: 'packages', label: 'Programme Packages' },
   { id: 'individual', label: 'Individual Courses' },
 ];
-
-const FULL_LMS_BENEFITS = [
-  { label: 'All Courses', icon: BookOpen },
-  { label: 'Study Materials', icon: FileText },
-  { label: 'Practical Assessments', icon: ClipboardCheck },
-  { label: 'Certificates', icon: Award },
-  { label: 'Placement Guidance', icon: Briefcase },
-  { label: 'Live Mentor Assist', icon: Headphones },
-];
-
-/** Clean vector illustration of laptop, books, and graduation cap. */
-function LearningBannerIllustration() {
-  return (
-    <div className="relative flex h-36 w-full max-w-[180px] items-center justify-center rounded-2xl bg-gradient-to-br from-primary-50 via-white to-primary-100/70 p-4 ring-1 ring-primary-100 shadow-xs mx-auto lg:mx-0">
-      <svg
-        viewBox="0 0 160 120"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        className="h-full w-full"
-        aria-hidden="true"
-      >
-        {/* Background soft glow */}
-        <circle cx="80" cy="60" r="46" fill="#DBE8FE" fillOpacity="0.6" />
-        {/* Stacked books */}
-        <rect x="20" y="76" width="44" height="10" rx="3" fill="#1D3ED8" />
-        <rect x="24" y="65" width="38" height="10" rx="3" fill="#3B6DF6" />
-        <rect x="28" y="68" width="26" height="4" rx="1.5" fill="#DBE8FE" />
-        {/* Laptop base & screen */}
-        <rect x="52" y="34" width="76" height="48" rx="6" fill="#0F1B33" />
-        <rect x="57" y="39" width="66" height="38" rx="3" fill="#EFF5FF" />
-        <rect x="64" y="47" width="32" height="5" rx="2.5" fill="#2450EB" />
-        <rect x="64" y="56" width="50" height="4" rx="2" fill="#93B8FD" />
-        <rect x="64" y="64" width="38" height="4" rx="2" fill="#BFD6FE" />
-        <path d="M44 82H136L142 90H38L44 82Z" fill="#364865" />
-        <rect x="78" y="84" width="24" height="3" rx="1.5" fill="#A6B6CE" />
-        {/* Graduation cap */}
-        <path d="M114 20L140 31L114 42L88 31L114 20Z" fill="#2450EB" />
-        <path d="M98 36V47C98 50.5 105.2 54 114 54C122.8 54 130 50.5 130 47V36L114 42.5L98 36Z" fill="#1E35AF" />
-        <line x1="138" y1="32" x2="138" y2="48" stroke="#F59E0B" strokeWidth="2.5" strokeLinecap="round" />
-        <circle cx="138" cy="49" r="3" fill="#F59E0B" />
-      </svg>
-    </div>
-  );
-}
 
 export default function Courses() {
   const { student, isAuthenticated, activateWithPin } = useAuth();
@@ -107,6 +59,15 @@ export default function Courses() {
   const [pkgAppliedCoupon, setPkgAppliedCoupon] = useState({});
   const [pkgCouponLoading, setPkgCouponLoading] = useState({});
   const [pkgCouponError, setPkgCouponError] = useState({});
+
+  // Coupon applied celebration modal state
+  const [couponSuccessModal, setCouponSuccessModal] = useState({
+    open: false,
+    coupon: null,
+    packageName: '',
+    enrolHref: '',
+  });
+  const lastCouponPopupKeyRef = useRef('');
 
   // Option 2: 4-Digit PIN Activation state
   const [pinDigits, setPinDigits] = useState(['', '', '', '']);
@@ -209,6 +170,19 @@ export default function Courses() {
     );
   }, [packages, query]);
 
+  const openCouponSuccessModal = ({ coupon, targetKey, packageName, enrolHref }) => {
+    if (!coupon?.valid || !coupon?.code) return;
+    const signature = `${targetKey}:${coupon.code}:${coupon.originalAmount}:${coupon.discountAmount}:${coupon.finalAmount}`;
+    if (lastCouponPopupKeyRef.current === signature) return;
+    lastCouponPopupKeyRef.current = signature;
+    setCouponSuccessModal({
+      open: true,
+      coupon,
+      packageName: packageName || '',
+      enrolHref: enrolHref || '',
+    });
+  };
+
   const handleApplyPkgCoupon = async (pkg, e) => {
     e.preventDefault();
     const id = pkg.identifier;
@@ -225,8 +199,18 @@ export default function Courses() {
         packageIdentifier: id,
         targetType: id === 'full-lms' ? 'full_lms' : 'package',
       });
-      setPkgAppliedCoupon((prev) => ({ ...prev, [id]: res }));
-      setPkgCouponOpen((prev) => ({ ...prev, [id]: false }));
+      if (res?.valid && res?.code) {
+        setPkgAppliedCoupon((prev) => ({ ...prev, [id]: res }));
+        setPkgCouponOpen((prev) => ({ ...prev, [id]: false }));
+        const path = `/enrol/package/${id}?coupon=${encodeURIComponent(res.code)}`;
+        const href = isAuthenticated ? path : `/register?next=${encodeURIComponent(path)}`;
+        openCouponSuccessModal({
+          coupon: res,
+          targetKey: id,
+          packageName: res.programDetails?.programName || pkg.name,
+          enrolHref: href,
+        });
+      }
     } catch (err) {
       setPkgAppliedCoupon((prev) => ({ ...prev, [id]: null }));
       setPkgCouponError((prev) => ({
@@ -239,6 +223,7 @@ export default function Courses() {
   };
 
   const handleRemovePkgCoupon = (identifier) => {
+    lastCouponPopupKeyRef.current = '';
     setPkgAppliedCoupon((prev) => ({ ...prev, [identifier]: null }));
     setPkgCouponInput((prev) => ({ ...prev, [identifier]: '' }));
     setPkgCouponError((prev) => ({ ...prev, [identifier]: '' }));
@@ -260,7 +245,17 @@ export default function Courses() {
         packageIdentifier: 'full-lms',
         targetType: 'full_lms',
       });
-      setAppliedCoupon(res);
+      if (res?.valid && res?.code) {
+        setAppliedCoupon(res);
+        const path = `/enrol/full-lms?coupon=${encodeURIComponent(res.code)}`;
+        const href = isAuthenticated ? path : `/register?next=${encodeURIComponent(path)}`;
+        openCouponSuccessModal({
+          coupon: res,
+          targetKey: 'full-lms',
+          packageName: res.programDetails?.programName || fullLmsPackage?.name || '',
+          enrolHref: href,
+        });
+      }
     } catch (err) {
       setAppliedCoupon(null);
       setCouponError(toErrorMessage(err, 'Invalid or expired coupon code.'));
@@ -424,7 +419,7 @@ export default function Courses() {
   }
 
   return (
-    <div className="space-y-8">
+    <div className="mx-auto w-full max-w-[1152px] space-y-7">
       {/* Header Section */}
       <section className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
@@ -470,116 +465,143 @@ export default function Courses() {
         </div>
       </section>
 
-      {/* Prominent Full LMS Important Note Banner */}
+      {/* Compact Centered Full LMS Important Note Banner */}
       <section
         aria-label="Full LMS Access and Enrollment Options"
-        className="overflow-hidden rounded-2xl border border-[#E2E8F0] bg-[#FFFFFF] shadow-card"
+        className="mx-auto w-full max-w-[1152px] overflow-hidden rounded-2xl border border-[#E2E8F0] bg-[#FFFFFF] shadow-card"
       >
         <div
-          className="h-1.5 w-full"
+          className="h-1 w-full"
           style={{ background: 'linear-gradient(90deg, #4361EE 0%, #7C3AED 55%, #06B6D4 100%)' }}
         />
-        <div className="grid gap-6 p-5 sm:p-6 lg:grid-cols-[auto_1.2fr_1fr] lg:items-center">
-          {/* Left: Illustration */}
-          <div className="hidden sm:block lg:block">
-            <LearningBannerIllustration />
+        <div className="grid gap-5 p-4 sm:p-5 lg:grid-cols-[144px_minmax(0,1fr)_348px] lg:items-center lg:gap-6 lg:p-6">
+          {/* Left: Proportionate Program Illustration */}
+          <div className="flex justify-center lg:block">
+            <FullLmsIllustration />
           </div>
 
-          {/* Center: Important Note & Benefits */}
-          <div className="min-w-0 space-y-3">
+          {/* Center: Program Overview & Compact Benefits */}
+          <div className="min-w-0 space-y-2.5">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex items-center gap-1.5 rounded-full bg-[#4361EE]/10 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-[#4361EE]">
-                <Sparkles className="h-3.5 w-3.5 text-[#7C3AED]" aria-hidden="true" />
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-[#4361EE]/10 px-2.5 py-0.5 text-[10.5px] font-bold uppercase tracking-wider text-[#4361EE]">
+                <Sparkles className="h-3 w-3 text-[#7C3AED]" aria-hidden="true" />
                 Important Note
               </div>
               {activationData?.isActivated && activationData?.packageName && (
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-[#06B6D4]/15 px-3 py-1 text-[11px] font-bold text-[#0E7490]">
-                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-[#06B6D4]/15 px-2.5 py-0.5 text-[10.5px] font-bold text-[#0E7490]">
+                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                   Active: {activationData.packageName}
                 </div>
               )}
             </div>
-            <h2 className="text-xl font-bold tracking-tight text-[#101827] sm:text-2xl">
+
+            <h2 className="text-lg font-bold leading-snug tracking-tight text-[#101827] sm:text-xl">
               Get Access to the Full LMS System
             </h2>
-            <p className="text-sm leading-relaxed text-[#475569]">
+
+            <p className="max-w-xl text-xs leading-relaxed text-[#475569] sm:text-[13px]">
               {isAuthenticated
-                ? 'Enroll in the Complete Program or activate instantly with your 4-Digit PIN if you are an enrolled candidate.'
-                : 'Enroll in the Complete Program for structured access to all courses, study materials, assessments, and placement guidance.'}
+                ? 'Enroll in the Complete Program for full curriculum, industrial projects, AI job & project portals — or activate with your 4-Digit PIN.'
+                : 'Enroll in the Complete Program for structured access to all courses, study materials, industrial projects, placement drives, and AI job & project portals.'}
             </p>
 
-            {/* Horizontal benefits row */}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
+            {/* Compact Benefits Chips */}
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
               {FULL_LMS_BENEFITS.map(({ label, icon: Icon }) => (
                 <span
                   key={label}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F1F5F9] px-2.5 py-1 text-xs font-semibold text-[#1E293B]"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#E2E8F0] bg-[#F1F5F9] px-2.5 text-[11.5px] font-medium text-[#1E293B]"
                 >
-                  <Icon className="h-3.5 w-3.5 text-[#4361EE]" aria-hidden="true" />
-                  {label}
+                  <Icon className="h-3.5 w-3.5 shrink-0 text-[#4361EE]" aria-hidden="true" />
+                  <span>{label}</span>
                 </span>
               ))}
             </div>
           </div>
 
-          {/* Right: Dual Options (Coupon + Full LMS Enroll OR 4-Digit PIN Activation) */}
-          <div className="flex flex-col gap-4 rounded-xl border border-[#E2E8F0] bg-[#F1F5F9]/70 p-4 sm:flex-row sm:items-stretch lg:flex-col xl:flex-row">
-            {/* Option 1: New Learners - Coupon & Full LMS */}
-            <div className="flex flex-1 flex-col justify-between space-y-3 rounded-lg bg-[#FFFFFF] p-3.5 shadow-2xs border border-[#E2E8F0]/70">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="full-lms-coupon" className="text-xs font-bold text-ink-800 flex items-center gap-1">
-                    <Tag className="h-3.5 w-3.5 text-primary-600" />
-                    Apply Coupon Code
-                  </label>
-                  {fullLmsBasePrice !== null && (
-                    <div className="text-right">
-                      <span className="text-sm font-extrabold tabular-nums text-primary-700">
-                        {formatPrice(fullLmsFinalPrice)}
-                      </span>
+          {/* Right: Compact Pricing/Coupon Card + Separate 4-Digit PIN Card */}
+          <div className="flex flex-col gap-3 rounded-xl border border-[#E2E8F0] bg-[#F1F5F9]/80 p-3">
+            {/* Option 1: Compact Full LMS Pricing, Coupon & Enroll Card */}
+            <div className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-3.5 shadow-2xs space-y-2.5">
+              {fullLmsBasePrice !== null && (
+                <div className="flex items-baseline justify-between gap-2 border-b border-[#F1F5F9] pb-2.5">
+                  <div>
+                    <span className="block text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                      Full LMS Package
+                    </span>
+                    <span className="text-[11px] text-[#64748B]">One-time full access</span>
+                  </div>
+                  <div className="text-right">
+                    <div className="flex items-baseline justify-end gap-1.5">
                       {appliedCoupon && (
-                        <span className="ml-1.5 text-[11px] tabular-nums text-ink-400 line-through">
-                          {formatPrice(fullLmsBasePrice)}
+                        <span className="text-xs font-medium tabular-nums text-[#64748B] line-through">
+                          {formatPrice(appliedCoupon.originalAmount ?? fullLmsBasePrice)}
                         </span>
                       )}
+                      <span className="text-xl font-extrabold tracking-tight tabular-nums text-[#101827]">
+                        {formatPrice(fullLmsFinalPrice)}
+                      </span>
+                    </div>
+                    {appliedCoupon && (
+                      <span className="inline-block rounded bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-bold text-emerald-700 tabular-nums">
+                        You Save {formatPrice(appliedCoupon.discountAmount)}!
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {appliedCoupon ? (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/85 px-3 py-2 text-[11.5px] space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-emerald-900">
+                      <span className="font-mono">{appliedCoupon.code}</span> applied
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        lastCouponPopupKeyRef.current = '';
+                        setAppliedCoupon(null);
+                        setCouponInput('');
+                        setCouponError('');
+                      }}
+                      className="text-emerald-700 hover:text-emerald-950"
+                      aria-label="Remove coupon"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {appliedCoupon.programDetails && (
+                    <div className="space-y-0.5 text-[11px] text-emerald-900">
+                      {appliedCoupon.programDetails.programName && (
+                        <p className="font-semibold truncate" title={appliedCoupon.programDetails.programName}>
+                          {appliedCoupon.programDetails.programName}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap gap-1">
+                        {appliedCoupon.programDetails.hasInternship && (
+                          <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-semibold text-[#0891B2]">
+                            {appliedCoupon.programDetails.internshipDurationDays
+                              ? `${appliedCoupon.programDetails.internshipDurationDays}-Day Internship`
+                              : 'Internship Included'}
+                          </span>
+                        )}
+                        {appliedCoupon.programDetails.hasPlacementSupport && (
+                          <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-semibold text-[#7C3AED]">
+                            Placement Opportunities
+                          </span>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
-
-                {appliedCoupon ? (
-                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/80 p-2.5 text-xs space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-emerald-900">
-                        <span className="font-mono">{appliedCoupon.code}</span> applied
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAppliedCoupon(null);
-                          setCouponInput('');
-                          setCouponError('');
-                        }}
-                        className="text-emerald-700 hover:text-emerald-950"
-                        aria-label="Remove coupon"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-emerald-800">
-                      <span>Original Price</span>
-                      <span className="line-through tabular-nums">{formatPrice(appliedCoupon.originalAmount)}</span>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-emerald-800">
-                      <span>Coupon Discount</span>
-                      <span className="tabular-nums">−{formatPrice(appliedCoupon.discountAmount)}</span>
-                    </div>
-                    <div className="flex items-center justify-between border-t border-emerald-200/80 pt-1 text-[11px] font-bold text-emerald-900">
-                      <span>You Saved {formatPrice(appliedCoupon.discountAmount)}!</span>
-                      <span className="tabular-nums text-sm">{formatPrice(appliedCoupon.finalAmount)}</span>
-                    </div>
-                  </div>
-                ) : (
-                  <form onSubmit={handleApplyFullLmsCoupon} className="flex gap-1.5">
+              ) : (
+                <div className="space-y-1.5">
+                  <label htmlFor="full-lms-coupon" className="text-[11.5px] font-semibold text-[#1E293B] flex items-center gap-1.5">
+                    <Tag className="h-3 w-3 text-[#4361EE]" />
+                    Have a coupon code?
+                  </label>
+                  <form onSubmit={handleApplyFullLmsCoupon} className="flex items-center gap-1.5">
                     <input
                       id="full-lms-coupon"
                       type="text"
@@ -588,8 +610,8 @@ export default function Courses() {
                         setCouponInput(e.target.value.toUpperCase());
                         if (couponError) setCouponError('');
                       }}
-                      placeholder="Coupon code"
-                      className="min-w-0 flex-1 rounded-lg border border-ink-200 bg-surface-muted px-2.5 py-1.5 text-xs uppercase text-ink-900 placeholder:normal-case placeholder:text-ink-400 focus:border-primary-500 focus:bg-white focus:outline-none"
+                      placeholder="Enter code"
+                      className="h-8 min-w-0 flex-1 rounded-lg border border-[#CBD5E1] bg-[#F1F5F9]/60 px-2.5 text-xs uppercase text-[#101827] placeholder:normal-case placeholder:text-[#64748B] focus:border-[#4361EE] focus:bg-white focus:outline-none"
                     />
                     <Button
                       type="submit"
@@ -597,26 +619,27 @@ export default function Courses() {
                       variant="secondary"
                       loading={couponLoading}
                       disabled={couponLoading}
+                      className="h-8 px-3 text-xs"
                     >
                       Apply
                     </Button>
                   </form>
-                )}
+                </div>
+              )}
 
-                {couponError && (
-                  <p className="text-[11px] font-medium text-red-600">{couponError}</p>
-                )}
-              </div>
+              {couponError && (
+                <p className="text-[11px] font-medium text-red-600">{couponError}</p>
+              )}
 
               {student?.fullAccess ? (
-                <div className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 border border-emerald-200">
+                <div className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-50 px-3 text-xs font-semibold text-emerald-700 border border-emerald-200">
                   <CheckCircle2 className="h-4 w-4" />
                   Full LMS Access Active
                 </div>
               ) : (
                 <Link
                   to={fullLmsEnrolHref}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700"
+                  className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-[#4361EE] px-4 text-xs font-bold text-white shadow-xs transition hover:bg-[#3651D4]"
                 >
                   <GraduationCap className="h-4 w-4" />
                   <span>Enroll in Full LMS</span>
@@ -626,73 +649,62 @@ export default function Courses() {
             </div>
 
             {isAuthenticated && (
-              <>
-                {/* Responsive OR Divider */}
-                <div className="relative flex items-center justify-center sm:flex-col lg:flex-row xl:flex-col">
-                  <div className="h-px w-full bg-ink-200 sm:h-full sm:w-px lg:h-px lg:w-full xl:h-full xl:w-px" />
-                  <span className="absolute rounded-full border border-ink-200 bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-ink-500">
-                    OR
-                  </span>
+              <form
+                onSubmit={handleActivatePin}
+                className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-3.5 shadow-2xs space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <KeyRound className="h-3.5 w-3.5 text-[#7C3AED]" />
+                    <span className="text-xs font-bold text-[#101827]">Enter 4-Digit PIN</span>
+                  </div>
+                  <span className="text-[10.5px] font-medium text-[#64748B]">Enrolled candidates</span>
                 </div>
 
-                {/* Option 2: Already Enrolled Candidates - 4-Digit PIN (Authenticated Learners Only) */}
-                <form
-                  onSubmit={handleActivatePin}
-                  className="flex flex-1 flex-col justify-between space-y-3 rounded-lg bg-[#FFFFFF] p-3.5 shadow-2xs border border-[#E2E8F0]/70"
+                <div className="grid grid-cols-4 gap-2" onPaste={handlePinPaste}>
+                  {pinDigits.map((digit, idx) => (
+                    <input
+                      key={idx}
+                      ref={digitRefs[idx]}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      maxLength={1}
+                      value={digit}
+                      onChange={(e) => handlePinDigitChange(idx, e.target.value)}
+                      onKeyDown={(e) => handlePinKeyDown(idx, e)}
+                      disabled={pinSubmitting}
+                      aria-label={`Activation PIN digit ${idx + 1}`}
+                      className="h-9 w-full rounded-lg border border-[#CBD5E1] bg-[#F1F5F9]/60 text-center font-mono text-sm font-bold text-[#101827] transition focus:border-[#4361EE] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#4361EE]/20 disabled:opacity-50"
+                    />
+                  ))}
+                </div>
+
+                {pinError && (
+                  <p className="flex items-start gap-1 text-[11px] font-medium text-red-600">
+                    <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
+                    <span>{pinError}</span>
+                  </p>
+                )}
+                {pinSuccess && (
+                  <p className="flex items-start gap-1 text-[11px] font-medium text-emerald-700">
+                    <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0" />
+                    <span>{pinSuccess}</span>
+                  </p>
+                )}
+
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="secondary"
+                  loading={pinSubmitting}
+                  disabled={pinSubmitting}
+                  className="h-9 w-full border border-[#4361EE]/25 bg-[#4361EE]/[0.06] text-xs font-semibold text-[#4361EE] hover:bg-[#4361EE]/12"
                 >
-                  <div>
-                    <div className="flex items-center gap-1.5">
-                      <KeyRound className="h-3.5 w-3.5 text-[#7C3AED]" />
-                      <span className="text-xs font-bold text-[#101827]">Enter 4-Digit PIN</span>
-                    </div>
-                    <p className="text-[11px] text-[#64748B] mt-0.5">For Program Enrolled Candidates</p>
-
-                    <div className="mt-2.5 grid grid-cols-4 gap-2" onPaste={handlePinPaste}>
-                      {pinDigits.map((digit, idx) => (
-                        <input
-                          key={idx}
-                          ref={digitRefs[idx]}
-                          type="text"
-                          inputMode="numeric"
-                          pattern="[0-9]*"
-                          maxLength={1}
-                          value={digit}
-                          onChange={(e) => handlePinDigitChange(idx, e.target.value)}
-                          onKeyDown={(e) => handlePinKeyDown(idx, e)}
-                          disabled={pinSubmitting}
-                          aria-label={`Activation PIN digit ${idx + 1}`}
-                          className="h-10 w-full rounded-lg border border-ink-200 bg-surface-muted text-center font-mono text-base font-bold text-ink-900 transition focus:border-primary-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:opacity-50"
-                        />
-                      ))}
-                    </div>
-
-                    {pinError && (
-                      <p className="mt-1.5 flex items-start gap-1 text-[11px] font-medium text-red-600">
-                        <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
-                        <span>{pinError}</span>
-                      </p>
-                    )}
-                    {pinSuccess && (
-                      <p className="mt-1.5 flex items-start gap-1 text-[11px] font-medium text-emerald-700">
-                        <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0" />
-                        <span>{pinSuccess}</span>
-                      </p>
-                    )}
-                  </div>
-
-                  <Button
-                    type="submit"
-                    size="sm"
-                    variant="secondary"
-                    loading={pinSubmitting}
-                    disabled={pinSubmitting}
-                    className="w-full border border-primary-200 bg-primary-50/70 text-primary-800 hover:bg-primary-100"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    <span>Activate &amp; Enroll</span>
-                  </Button>
-                </form>
-              </>
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>Activate &amp; Enroll</span>
+                </Button>
+              </form>
             )}
           </div>
         </div>
@@ -1131,6 +1143,21 @@ export default function Courses() {
           </div>
         </form>
       </Modal>
+
+      {/* Modal: Celebratory Coupon Applied Confirmation */}
+      <CouponSuccessModal
+        open={couponSuccessModal.open}
+        coupon={couponSuccessModal.coupon}
+        packageName={couponSuccessModal.packageName}
+        onClose={() => setCouponSuccessModal((prev) => ({ ...prev, open: false }))}
+        onContinue={() => {
+          const dest = couponSuccessModal.enrolHref;
+          setCouponSuccessModal((prev) => ({ ...prev, open: false }));
+          if (dest && !student?.fullAccess) {
+            navigate(dest);
+          }
+        }}
+      />
     </div>
   );
 }

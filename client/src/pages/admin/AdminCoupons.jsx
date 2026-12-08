@@ -73,10 +73,23 @@ function fromDateTimeLocal(value) {
 const EMPTY_FORM = {
   code: '',
   description: '',
+  pricingMode: 'discount',
   discountType: 'percent',
   discountValue: '',
+  fixedFinalPrice: '',
+  programOriginalPrice: '',
   maxDiscountAmount: '',
   minPurchaseAmount: '',
+  programName: '',
+  programDomainsText: '',
+  programBenefitsText: '',
+  grantCourseIds: [],
+  grantsFullAccess: false,
+  hasInternship: false,
+  internshipDurationDays: '',
+  hasPlacementSupport: false,
+  hasCertificates: true,
+  hasDoubtSupport: true,
   applicableTo: 'all',
   packageIdentifiers: [],
   courseIds: [],
@@ -163,10 +176,25 @@ export default function AdminCoupons() {
     setForm({
       code: coupon.code || '',
       description: coupon.description || '',
+      pricingMode: coupon.pricingMode || 'discount',
       discountType: coupon.discountType || 'percent',
       discountValue: coupon.discountValue ?? '',
+      fixedFinalPrice: coupon.fixedFinalPrice ?? '',
+      programOriginalPrice: coupon.programOriginalPrice ?? '',
       maxDiscountAmount: coupon.maxDiscountAmount ?? '',
       minPurchaseAmount: coupon.minPurchaseAmount ?? '',
+      programName: coupon.programName || '',
+      programDomainsText: Array.isArray(coupon.programDomains) ? coupon.programDomains.join(', ') : '',
+      programBenefitsText: Array.isArray(coupon.programBenefits) ? coupon.programBenefits.join('\n') : '',
+      grantCourseIds: Array.isArray(coupon.grantCourseIds)
+        ? coupon.grantCourseIds.map((c) => (typeof c === 'object' ? c._id : c))
+        : [],
+      grantsFullAccess: Boolean(coupon.grantsFullAccess),
+      hasInternship: Boolean(coupon.hasInternship),
+      internshipDurationDays: coupon.internshipDurationDays ?? '',
+      hasPlacementSupport: Boolean(coupon.hasPlacementSupport),
+      hasCertificates: coupon.hasCertificates !== false,
+      hasDoubtSupport: coupon.hasDoubtSupport !== false,
       applicableTo: coupon.applicableTo || 'all',
       packageIdentifiers: Array.isArray(coupon.packageIdentifiers) ? coupon.packageIdentifiers : [],
       courseIds: Array.isArray(coupon.courseIds)
@@ -192,14 +220,28 @@ export default function AdminCoupons() {
       setFormError('Coupon code is required.');
       return;
     }
-    const val = Number(form.discountValue);
-    if (!Number.isFinite(val) || val <= 0) {
-      setFormError('Discount value must be greater than 0.');
-      return;
-    }
-    if (form.discountType === 'percent' && val > 100) {
-      setFormError('Percentage discount cannot exceed 100%.');
-      return;
+
+    const isFixedProgram = form.pricingMode === 'fixed_price';
+    if (isFixedProgram) {
+      const fixedVal = Number(form.fixedFinalPrice);
+      if (form.fixedFinalPrice === '' || !Number.isFinite(fixedVal) || fixedVal < 0) {
+        setFormError('Final payable program price must be 0 or greater.');
+        return;
+      }
+      if (form.hasInternship && form.internshipDurationDays !== '' && Number(form.internshipDurationDays) < 1) {
+        setFormError('Internship duration (days) must be 1 or greater.');
+        return;
+      }
+    } else {
+      const val = Number(form.discountValue);
+      if (!Number.isFinite(val) || val <= 0) {
+        setFormError('Discount value must be greater than 0.');
+        return;
+      }
+      if (form.discountType === 'percent' && val > 100) {
+        setFormError('Percentage discount cannot exceed 100%.');
+        return;
+      }
     }
     if (form.startsAt && form.expiresAt && new Date(form.expiresAt) <= new Date(form.startsAt)) {
       setFormError('End date/time must be after start date/time.');
@@ -209,11 +251,33 @@ export default function AdminCoupons() {
     const payload = {
       code: cleanCode,
       description: form.description.trim(),
+      pricingMode: form.pricingMode,
       discountType: form.discountType,
-      discountValue: val,
+      discountValue: isFixedProgram ? Number(form.discountValue) || 0 : Number(form.discountValue),
+      fixedFinalPrice: isFixedProgram ? Number(form.fixedFinalPrice) : null,
+      programOriginalPrice: form.programOriginalPrice !== '' ? Number(form.programOriginalPrice) : null,
       maxDiscountAmount:
-        form.discountType === 'percent' && form.maxDiscountAmount !== '' ? Number(form.maxDiscountAmount) : null,
+        !isFixedProgram && form.discountType === 'percent' && form.maxDiscountAmount !== ''
+          ? Number(form.maxDiscountAmount)
+          : null,
       minPurchaseAmount: form.minPurchaseAmount !== '' ? Number(form.minPurchaseAmount) : 0,
+      programName: form.programName.trim(),
+      programDomains: form.programDomainsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      programBenefits: form.programBenefitsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      grantCourseIds: form.grantCourseIds,
+      grantsFullAccess: Boolean(form.grantsFullAccess),
+      hasInternship: Boolean(form.hasInternship),
+      internshipDurationDays:
+        form.hasInternship && form.internshipDurationDays !== '' ? Number(form.internshipDurationDays) : null,
+      hasPlacementSupport: Boolean(form.hasPlacementSupport),
+      hasCertificates: Boolean(form.hasCertificates),
+      hasDoubtSupport: Boolean(form.hasDoubtSupport),
       applicableTo: form.applicableTo,
       packageIdentifiers: form.applicableTo === 'package' ? form.packageIdentifiers : [],
       courseIds: form.applicableTo === 'course' ? form.courseIds : [],
@@ -302,6 +366,18 @@ export default function AdminCoupons() {
       return {
         ...prev,
         courseIds: exists ? prev.courseIds.filter((id) => id !== courseId) : [...prev.courseIds, courseId],
+      };
+    });
+  };
+
+  const toggleGrantCourseInForm = (courseId) => {
+    setForm((prev) => {
+      const exists = prev.grantCourseIds.includes(courseId);
+      return {
+        ...prev,
+        grantCourseIds: exists
+          ? prev.grantCourseIds.filter((id) => id !== courseId)
+          : [...prev.grantCourseIds, courseId],
       };
     });
   };
@@ -405,6 +481,9 @@ export default function AdminCoupons() {
                     <tr key={c._id}>
                       <td>
                         <div className="font-mono text-sm font-bold text-primary-700">{c.code}</div>
+                        {c.programName && (
+                          <div className="mt-0.5 text-xs font-semibold text-ink-900">{c.programName}</div>
+                        )}
                         {c.description && (
                           <p className="mt-0.5 max-w-[14rem] truncate text-xs text-ink-500" title={c.description}>
                             {c.description}
@@ -414,9 +493,16 @@ export default function AdminCoupons() {
 
                       <td>
                         <div className="text-sm font-semibold text-ink-900">
-                          {c.discountType === 'percent' ? `${c.discountValue}% OFF` : `${formatMoney(c.discountValue)} OFF`}
+                          {c.pricingMode === 'fixed_price' && c.fixedFinalPrice != null
+                            ? `Final ${formatMoney(c.fixedFinalPrice)}`
+                            : c.discountType === 'percent'
+                            ? `${c.discountValue}% OFF`
+                            : `${formatMoney(c.discountValue)} OFF`}
                         </div>
                         <div className="mt-0.5 space-y-0.5 text-[11px] text-ink-500">
+                          {c.pricingMode === 'fixed_price' && c.programOriginalPrice > 0 && (
+                            <span className="block">Ref. original: {formatMoney(c.programOriginalPrice)}</span>
+                          )}
                           {c.discountType === 'percent' && c.maxDiscountAmount > 0 && (
                             <span className="block">Max cap: {formatMoney(c.maxDiscountAmount)}</span>
                           )}
@@ -428,6 +514,30 @@ export default function AdminCoupons() {
 
                       <td>
                         <div className="text-xs font-medium text-ink-800">{SCOPE_LABELS[c.applicableTo] || c.applicableTo}</div>
+                        {c.programDomains?.length > 0 && (
+                          <p className="mt-0.5 text-[11px] font-medium text-primary-700">
+                            {c.programDomains.join(' + ')}
+                          </p>
+                        )}
+                        {c.grantCourseIds?.length > 0 && (
+                          <p className="mt-0.5 text-[11px] text-ink-600">
+                            Unlocks {c.grantCourseIds.length} configured course(s)
+                          </p>
+                        )}
+                        {(c.hasInternship || c.hasPlacementSupport) && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {c.hasInternship && (
+                              <span className="inline-flex rounded bg-cyan-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-cyan-800">
+                                {c.internshipDurationDays ? `${c.internshipDurationDays}-Day Internship` : 'Internship'}
+                              </span>
+                            )}
+                            {c.hasPlacementSupport && (
+                              <span className="inline-flex rounded bg-violet-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-violet-800">
+                                Placement Opportunity
+                              </span>
+                            )}
+                          </div>
+                        )}
                         {c.applicableTo === 'package' && c.packageIdentifiers?.length > 0 && (
                           <p className="mt-0.5 text-[11px] text-ink-500">{c.packageIdentifiers.join(', ')}</p>
                         )}
@@ -571,47 +681,93 @@ export default function AdminCoupons() {
 
           <div className="grid gap-4 sm:grid-cols-3">
             <div>
-              <label className="field-label">Discount Type *</label>
+              <label className="field-label">Pricing Mode *</label>
               <select
                 className="admin-field w-full"
-                value={form.discountType}
-                onChange={(e) => setForm({ ...form, discountType: e.target.value })}
+                value={form.pricingMode}
+                onChange={(e) => setForm({ ...form, pricingMode: e.target.value })}
               >
-                <option value="percent">Percentage (%)</option>
-                <option value="flat">Fixed Amount (₹)</option>
+                <option value="discount">Discount (% or ₹ Off)</option>
+                <option value="fixed_price">Fixed Program Final Price (₹)</option>
               </select>
             </div>
 
-            <div>
-              <label className="field-label">
-                {form.discountType === 'percent' ? 'Discount % *' : 'Discount Amount (₹) *'}
-              </label>
-              <input
-                type="number"
-                required
-                min={1}
-                max={form.discountType === 'percent' ? 100 : undefined}
-                value={form.discountValue}
-                onChange={(e) => setForm({ ...form, discountValue: e.target.value })}
-                placeholder={form.discountType === 'percent' ? 'e.g. 20' : 'e.g. 5000'}
-                className="admin-field w-full"
-              />
-            </div>
+            {form.pricingMode === 'fixed_price' ? (
+              <>
+                <div>
+                  <label className="field-label">Final Payable Price (₹) *</label>
+                  <input
+                    type="number"
+                    required
+                    min={0}
+                    value={form.fixedFinalPrice}
+                    onChange={(e) => setForm({ ...form, fixedFinalPrice: e.target.value })}
+                    placeholder="e.g. 10000"
+                    className="admin-field w-full"
+                  />
+                </div>
+                <div>
+                  <label className="field-label">Original Reference Price (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.programOriginalPrice}
+                    onChange={(e) => setForm({ ...form, programOriginalPrice: e.target.value })}
+                    placeholder="Optional e.g. 60000"
+                    className="admin-field w-full"
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <label className="field-label">Discount Type *</label>
+                  <select
+                    className="admin-field w-full"
+                    value={form.discountType}
+                    onChange={(e) => setForm({ ...form, discountType: e.target.value })}
+                  >
+                    <option value="percent">Percentage (%)</option>
+                    <option value="flat">Fixed Amount (₹)</option>
+                  </select>
+                </div>
 
-            <div>
-              <label className="field-label">
-                {form.discountType === 'percent' ? 'Max Discount Cap (₹)' : 'Min Purchase (₹)'}
-              </label>
-              {form.discountType === 'percent' ? (
-                <input
-                  type="number"
-                  min={0}
-                  value={form.maxDiscountAmount}
-                  onChange={(e) => setForm({ ...form, maxDiscountAmount: e.target.value })}
-                  placeholder="Optional cap e.g. 5000"
-                  className="admin-field w-full"
-                />
-              ) : (
+                <div>
+                  <label className="field-label">
+                    {form.discountType === 'percent' ? 'Discount % *' : 'Discount Amount (₹) *'}
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    min={1}
+                    max={form.discountType === 'percent' ? 100 : undefined}
+                    value={form.discountValue}
+                    onChange={(e) => setForm({ ...form, discountValue: e.target.value })}
+                    placeholder={form.discountType === 'percent' ? 'e.g. 20' : 'e.g. 5000'}
+                    className="admin-field w-full"
+                  />
+                </div>
+              </>
+            )}
+          </div>
+
+          {form.pricingMode !== 'fixed_price' && (
+            <div className="grid gap-4 sm:grid-cols-2">
+              {form.discountType === 'percent' && (
+                <div>
+                  <label className="field-label">Max Discount Cap (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.maxDiscountAmount}
+                    onChange={(e) => setForm({ ...form, maxDiscountAmount: e.target.value })}
+                    placeholder="Optional cap e.g. 5000"
+                    className="admin-field w-full"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="field-label">Min Purchase Amount (₹)</label>
                 <input
                   type="number"
                   min={0}
@@ -620,25 +776,148 @@ export default function AdminCoupons() {
                   placeholder="0 for no minimum"
                   className="admin-field w-full"
                 />
-              )}
+              </div>
             </div>
-          </div>
+          )}
 
-          <div className="grid gap-4 sm:grid-cols-3">
-            {form.discountType === 'percent' && (
+          {/* Program Mapping & Benefits Configuration */}
+          <div className="rounded-xl border border-ink-200 bg-ink-50/50 p-4 space-y-3.5">
+            <div>
+              <h4 className="text-xs font-bold uppercase tracking-wider text-ink-800">
+                Program &amp; Benefits Configuration (Optional / Program Coupons)
+              </h4>
+              <p className="text-[11px] text-ink-500 mt-0.5">
+                Configure custom program name, included domains, unlocked courses, and benefits dynamically.
+              </p>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="field-label">Min Purchase Amount (₹)</label>
+                <label className="field-label">Program / Coupon Title</label>
+                <input
+                  type="text"
+                  value={form.programName}
+                  onChange={(e) => setForm({ ...form, programName: e.target.value })}
+                  placeholder="e.g. DA + DE Learning Program"
+                  className="admin-field w-full"
+                />
+              </div>
+              <div>
+                <label className="field-label">Included Domains (comma-separated)</label>
+                <input
+                  type="text"
+                  value={form.programDomainsText}
+                  onChange={(e) => setForm({ ...form, programDomainsText: e.target.value })}
+                  placeholder="e.g. Data Analytics (DA), Data Engineering (DE)"
+                  className="admin-field w-full"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="field-label">Included Benefits (one per line)</label>
+              <textarea
+                rows={3}
+                value={form.programBenefitsText}
+                onChange={(e) => setForm({ ...form, programBenefitsText: e.target.value })}
+                placeholder={'Data Analytics learning program\nData Engineering learning program\nAll learning videos & resources\nDoubt clarification support\nCertificates'}
+                className="admin-field w-full text-xs"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold text-ink-800">
+                Courses Unlocked on Enrollment ({form.grantCourseIds.length} selected)
+              </p>
+              <div className="grid max-h-36 gap-1.5 overflow-y-auto sm:grid-cols-2">
+                {courses.map((course) => {
+                  const checked = form.grantCourseIds.includes(course._id);
+                  return (
+                    <label
+                      key={`grant-${course._id}`}
+                      className={`flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                        checked
+                          ? 'border-primary-500 bg-primary-50 text-primary-800'
+                          : 'border-ink-200 bg-white text-ink-700'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleGrantCourseInForm(course._id)}
+                        className="h-3.5 w-3.5 rounded text-primary-600"
+                      />
+                      <span className="truncate">{course.title}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
+              <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink-800">
+                <input
+                  type="checkbox"
+                  checked={form.hasCertificates}
+                  onChange={(e) => setForm({ ...form, hasCertificates: e.target.checked })}
+                  className="h-3.5 w-3.5 rounded text-primary-600"
+                />
+                Certificate Eligibility
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink-800">
+                <input
+                  type="checkbox"
+                  checked={form.hasDoubtSupport}
+                  onChange={(e) => setForm({ ...form, hasDoubtSupport: e.target.checked })}
+                  className="h-3.5 w-3.5 rounded text-primary-600"
+                />
+                Doubt Clarification Support
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink-800">
+                <input
+                  type="checkbox"
+                  checked={form.hasInternship}
+                  onChange={(e) => setForm({ ...form, hasInternship: e.target.checked })}
+                  className="h-3.5 w-3.5 rounded text-primary-600"
+                />
+                Internship Opportunity
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink-800">
+                <input
+                  type="checkbox"
+                  checked={form.hasPlacementSupport}
+                  onChange={(e) => setForm({ ...form, hasPlacementSupport: e.target.checked })}
+                  className="h-3.5 w-3.5 rounded text-primary-600"
+                />
+                Placement Opportunity (per LMS policy)
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink-800 sm:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={form.grantsFullAccess}
+                  onChange={(e) => setForm({ ...form, grantsFullAccess: e.target.checked })}
+                  className="h-3.5 w-3.5 rounded text-primary-600"
+                />
+                Grants Full LMS Access (leave unchecked to strictly restrict to selected courses above)
+              </label>
+            </div>
+
+            {form.hasInternship && (
+              <div className="max-w-xs">
+                <label className="field-label">Internship Duration (Days)</label>
                 <input
                   type="number"
-                  min={0}
-                  value={form.minPurchaseAmount}
-                  onChange={(e) => setForm({ ...form, minPurchaseAmount: e.target.value })}
-                  placeholder="0"
+                  min={1}
+                  value={form.internshipDurationDays}
+                  onChange={(e) => setForm({ ...form, internshipDurationDays: e.target.value })}
+                  placeholder="e.g. 40 (leave blank if flexible)"
                   className="admin-field w-full"
                 />
               </div>
             )}
+          </div>
 
+          <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label className="field-label">Total Usage Limit</label>
               <input

@@ -32,6 +32,7 @@ import {
   toErrorMessage,
 } from '../api/client';
 import { useAuth } from '../context/AuthContext.jsx';
+import CsvSpreadsheetViewer from '../components/CsvSpreadsheetViewer.jsx';
 import NotebookViewer from '../components/NotebookViewer.jsx';
 import VideoPlayer from '../components/VideoPlayer.jsx';
 
@@ -63,6 +64,12 @@ const ITEM_UI = {
   sheets: {
     icon: FileSpreadsheet,
     label: 'Spreadsheet',
+    badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    iconClass: 'bg-emerald-100/80 text-emerald-700',
+  },
+  csv: {
+    icon: FileSpreadsheet,
+    label: 'CSV Dataset',
     badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     iconClass: 'bg-emerald-100/80 text-emerald-700',
   },
@@ -385,7 +392,11 @@ export default function ResourceViewPage() {
               title="Authenticated UUID-mapped LMS resource delivery"
             >
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-              {isNotebook ? 'Authorized Notebook' : 'Protected Stream'}
+              {isNotebook
+                ? 'Authorized Notebook'
+                : meta?.viewMode === 'csv'
+                ? 'Authorized Dataset'
+                : 'Protected Stream'}
             </span>
           </div>
         </div>
@@ -590,6 +601,17 @@ export default function ResourceViewPage() {
               draggable={false}
             />
           </div>
+        )}
+
+        {!contentLoading && meta?.viewMode === 'csv' && meta?.contentPath && (
+          <CsvSpreadsheetViewer
+            contentPath={meta.contentPath}
+            downloadCsvPath={meta.downloadCsvPath}
+            downloadExcelPath={meta.downloadExcelPath}
+            title={meta.title}
+            docLabel={meta.docLabel}
+            size={meta.size}
+          />
         )}
 
         {!contentLoading && meta?.viewMode === 'text' && textContent !== null && (
