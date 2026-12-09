@@ -146,6 +146,7 @@ router.post('/admin/users/:id/reset-password', ...superAdmin, learnerController.
 router.put('/admin/learners/:id/profile', ...superAdmin, learnerController.updateLearnerProfile);
 router.post('/admin/learners/:id/sync-sheets', ...staff, learnerController.syncLearnerToSheets);
 router.post('/admin/learners-sheets/sync-all', ...staff, learnerController.syncAllLearnersToSheets);
+router.post('/admin/learners-sheets/sync-signups', ...staff, learnerController.syncAllSignupsToSheets);
 router.get('/admin/learners-sheets/test', ...staff, learnerController.testSheetsConnection);
 
 // --- admin: per-student course access (used by the notification composer) ---
