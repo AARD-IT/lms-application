@@ -13,6 +13,8 @@ const ALLOWED_ADMIN_ROLES = Object.values(ADMIN_ROLES);
 const userSchema = new mongoose.Schema(
   {
     name: { type: String, required: true },
+    firstName: { type: String, default: '', trim: true },
+    lastName: { type: String, default: '', trim: true },
     email: { type: String, required: true, unique: true, lowercase: true },
     password: { type: String, required: true },
     role: { type: String, enum: Object.values(USER_ROLES), default: USER_ROLES.STUDENT },
@@ -78,6 +80,18 @@ const userSchema = new mongoose.Schema(
     googleSheetsSyncError: { type: String, default: '', trim: true },
     googleSheetsRowIndex: { type: Number, default: null },
     googleSheetsTabName: { type: String, default: '', trim: true },
+
+    // --- google sheets signup synchronization tracking ---------------------
+    googleSheetsSignupSyncStatus: {
+      type: String,
+      enum: ['pending', 'synced', 'failed'],
+      default: 'pending',
+      index: true,
+    },
+    googleSheetsSignupSyncedAt: { type: Date, default: null },
+    googleSheetsSignupSyncError: { type: String, default: '', trim: true },
+    googleSheetsSignupRowIndex: { type: Number, default: null },
+    googleSheetsSignupTabName: { type: String, default: '', trim: true },
 
     // --- account state -----------------------------------------------------
     // A suspended or deleted account cannot sign in, and any token it still holds stops

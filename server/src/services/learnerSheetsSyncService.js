@@ -29,12 +29,16 @@ const {
 const { applyCategoryAuthorization } = require('./packageAuthorizationService');
 const {
   prepareLearnerSpreadsheetRow,
+  prepareSignupSpreadsheetRow,
   resolveAssignedPinCategory,
   SPREADSHEET_COLUMNS,
+  SIGNUP_SPREADSHEET_COLUMNS,
 } = require('./learnerExportService');
 
 const DEFAULT_SPREADSHEET_ID = '1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM';
 const DEFAULT_TAB_NAME = 'LMS Onboarding Profile';
+const SIGNUP_SPREADSHEET_ID = DEFAULT_SPREADSHEET_ID;
+const SIGNUP_TAB_NAME = 'signup';
 const SERVER_ROOT = path.join(__dirname, '..', '..');
 
 let cachedJwtClient = null;
@@ -1407,19 +1411,499 @@ async function backfillHistoricalAssignedPinCategories(options = {}) {
   };
 }
 
+// ============================================================================
+// STUDENT SIGNUP GOOGLE SHEETS SYNCHRONIZATION (`signup` TAB)
+// ============================================================================
+
+const SIGNUP_FIELD_SYNONYMS = {
+  userid: 'User ID',
+  id: 'User ID',
+  studentid: 'User ID',
+  uid: 'User ID',
+  firstname: 'First Name',
+  givenname: 'First Name',
+  lastname: 'Last Name',
+  familyname: 'Last Name',
+  surname: 'Last Name',
+  fullname: 'Full Name',
+  name: 'Full Name',
+  learnername: 'Full Name',
+  studentname: 'Full Name',
+  email: 'Email Address',
+  emailaddress: 'Email Address',
+  phone: 'Phone Number',
+  phonenumber: 'Phone Number',
+  mobile: 'Phone Number',
+  mobilenumber: 'Phone Number',
+  contactnumber: 'Phone Number',
+  signupdatetime: 'Signup Date & Time',
+  signupdate: 'Signup Date & Time',
+  signuptime: 'Signup Date & Time',
+  registeredat: 'Signup Date & Time',
+  createdat: 'Signup Date & Time',
+  timestamp: 'Signup Date & Time',
+  accountrole: 'Account Role',
+  role: 'Account Role',
+  registrationstatus: 'Registration Status',
+  accountstatus: 'Registration Status',
+  status: 'Registration Status',
+  profilecompleted: 'Profile Completed',
+};
+
+function buildSignupColumnMap(headers = []) {
+  return headers.map((col) => {
+    const trimmed = String(col || '').trim();
+    const norm = normalizeKey(trimmed);
+    return SIGNUP_FIELD_SYNONYMS[norm] || trimmed;
+  });
+}
+
+function getSignupSpreadsheetId(explicitId = '') {
+  return (
+    String(explicitId || '').trim() ||
+    process.env.GOOGLE_SIGNUP_SPREADSHEET_ID ||
+    SIGNUP_SPREADSHEET_ID
+  );
+}
+
+/**
+ * Strictly resolves the exact `signup` worksheet tab in the target spreadsheet
+ * (case-insensitive match, so an existing `Signup` tab is reused directly).
+ * Never falls back to Leads or onboarding tabs. Creates `signup` only if absent.
+ */
+async function selectSignupSheet(sheetsApi, spreadsheetId, preferredTab = SIGNUP_TAB_NAME) {
+  const meta = await sheetsApi.spreadsheets.get({ spreadsheetId });
+  const tabs = meta.data.sheets || [];
+  const requested = String(preferredTab || SIGNUP_TAB_NAME).trim() || SIGNUP_TAB_NAME;
+
+  const existing = tabs.find(
+    (s) => String(s.properties?.title || '').trim().toLowerCase() === requested.toLowerCase()
+  );
+  if (existing) {
+    return existing.properties.title;
+  }
+
+  await sheetsApi.spreadsheets.batchUpdate({
+    spreadsheetId,
+    requestBody: {
+      requests: [{ addSheet: { properties: { title: requested } } }],
+    },
+  });
+  console.log(`[sheets-signup] Created missing worksheet tab "${requested}" in "${spreadsheetId}".`);
+  return requested;
+}
+
+/**
+ * Initializes Row 1 signup headers if the sheet is blank, or appends only
+ * missing signup headers safely without removing or reordering existing columns.
+ */
+async function ensureSignupSheetHeaders(sheets, spreadsheetId, targetSheet) {
+  const headerRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!1:1`);
+  const headers = [...(headerRes.data.values?.[0] || [])];
+
+  if (headers.length === 0 || !headers.some((h) => String(h || '').trim() !== '')) {
+    const initialHeaders = [...SIGNUP_SPREADSHEET_COLUMNS];
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `'${targetSheet}'!1:1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [initialHeaders] },
+    });
+    console.log(`[sheets-signup] Initialized header row in "${targetSheet}".`);
+    return initialHeaders;
+  }
+
+  const addedHeaders = [];
+  for (const col of SIGNUP_SPREADSHEET_COLUMNS) {
+    const colNorm = normalizeKey(col);
+    const exists = headers.some(
+      (h) => normalizeKey(h) === colNorm || SIGNUP_FIELD_SYNONYMS[normalizeKey(h)] === col
+    );
+    if (!exists) {
+      headers.push(col);
+      addedHeaders.push(col);
+    }
+  }
+
+  if (addedHeaders.length > 0) {
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `'${targetSheet}'!1:1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [headers] },
+    });
+    console.log(`[sheets-signup] Appended missing header(s) [${addedHeaders.join(', ')}] in "${targetSheet}".`);
+  }
+
+  return headers;
+}
+
+function isEligibleStudentSignup(user) {
+  if (!user) return false;
+  if (user.role !== 'student') return false;
+  if (user.status === 'deleted') return false;
+  if (/@deleted\.local$/i.test(String(user.email || '').trim())) return false;
+  return true;
+}
+
+function rowsEqualShallow(a = [], b = []) {
+  const maxLen = Math.max(a.length, b.length);
+  for (let i = 0; i < maxLen; i++) {
+    const left = a[i] === undefined || a[i] === null ? '' : String(a[i]);
+    const right = b[i] === undefined || b[i] === null ? '' : String(b[i]);
+    if (left !== right) return false;
+  }
+  return true;
+}
+
+/**
+ * Synchronizes a single student signup record into the `signup` worksheet tab
+ * of workbook 1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM.
+ * Deduplicates by User ID and normalized Email Address. Non-blocking on errors.
+ */
+async function syncStudentSignupToSheets(userOrId, options = {}) {
+  let user = null;
+  if (typeof userOrId === 'string' || userOrId instanceof User.base.Types.ObjectId) {
+    user = await User.findById(userOrId);
+  } else if (userOrId && userOrId._id) {
+    user = userOrId;
+  }
+
+  if (!user) {
+    return { success: false, skipped: true, error: 'User record not found for signup sync' };
+  }
+
+  if (!isEligibleStudentSignup(user)) {
+    return { success: true, skipped: true, reason: 'Ineligible or non-student account' };
+  }
+
+  const spreadsheetId = getSignupSpreadsheetId(options.spreadsheetId);
+  const serviceEmail = getServiceAccountEmail();
+  const requestedTab = options.tabName || SIGNUP_TAB_NAME;
+
+  try {
+    const sheets =
+      options.sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
+
+    const targetSheet = await selectSignupSheet(sheets, spreadsheetId, requestedTab);
+    const headers = await ensureSignupSheetHeaders(sheets, spreadsheetId, targetSheet);
+    const columnMap = buildSignupColumnMap(headers);
+
+    const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
+    const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
+
+    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`);
+    const existingRows = dataRes.data.values || [];
+
+    const learnerIdStr = String(user._id || user.id || '').trim();
+    const learnerEmailStr = String(user.email || '').trim().toLowerCase();
+
+    let targetRowIndex = -1;
+    for (let i = 0; i < existingRows.length; i++) {
+      const r = existingRows[i];
+      const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
+      const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
+      if (
+        (learnerIdStr && rowUserId && rowUserId === learnerIdStr) ||
+        (learnerEmailStr && rowEmail && rowEmail === learnerEmailStr)
+      ) {
+        targetRowIndex = i + 2;
+        break;
+      }
+    }
+
+    const rowDict = prepareSignupSpreadsheetRow(user);
+    const existingRowData = targetRowIndex > 0 ? existingRows[targetRowIndex - 2] || [] : [];
+    let action = 'unchanged';
+
+    if (targetRowIndex > 0) {
+      const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
+      if (!rowsEqualShallow(existingRowData, updatedRow)) {
+        await sheets.spreadsheets.values.update({
+          spreadsheetId,
+          range: `'${targetSheet}'!A${targetRowIndex}`,
+          valueInputOption: 'RAW',
+          requestBody: { values: [updatedRow] },
+        });
+        action = 'updated';
+      }
+    } else {
+      const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
+      const appendRes = await sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: `'${targetSheet}'!A1`,
+        valueInputOption: 'RAW',
+        insertDataOption: 'INSERT_ROWS',
+        requestBody: { values: [newRow] },
+      });
+      action = 'appended';
+      const updatedRange = appendRes.data.updates?.updatedRange || '';
+      const rowMatch = updatedRange.match(/!A(\d+)/);
+      if (rowMatch) {
+        targetRowIndex = parseInt(rowMatch[1], 10);
+      } else {
+        targetRowIndex = existingRows.length + 2;
+      }
+    }
+
+    const syncedAt = new Date();
+    const updateDoc = {
+      googleSheetsSignupSyncStatus: 'synced',
+      googleSheetsSignupSyncedAt: syncedAt,
+      googleSheetsSignupSyncError: '',
+      googleSheetsSignupTabName: targetSheet,
+    };
+    if (targetRowIndex > 0) {
+      updateDoc.googleSheetsSignupRowIndex = targetRowIndex;
+    }
+
+    await User.findByIdAndUpdate(user._id, updateDoc);
+    if (typeof user === 'object') {
+      Object.assign(user, updateDoc);
+    }
+
+    return {
+      success: true,
+      action,
+      sheet: targetSheet,
+      rowIndex: targetRowIndex,
+      spreadsheetId,
+    };
+  } catch (err) {
+    const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
+    console.error(`[sheets-signup] Sync failed for ${user.email}:`, errorMsg);
+
+    try {
+      await User.findByIdAndUpdate(user._id, {
+        googleSheetsSignupSyncStatus: 'failed',
+        googleSheetsSignupSyncError: errorMsg,
+      });
+      if (typeof user === 'object') {
+        user.googleSheetsSignupSyncStatus = 'failed';
+        user.googleSheetsSignupSyncError = errorMsg;
+      }
+    } catch (saveErr) {
+      console.error('[sheets-signup] Failed to persist signup sync error:', saveErr.message);
+    }
+
+    return {
+      success: false,
+      error: errorMsg,
+      spreadsheetId,
+      sheet: requestedTab,
+    };
+  }
+}
+
+/**
+ * Idempotently backfills all eligible historical student signups from MongoDB
+ * into the `signup` tab without deleting existing rows or creating duplicates.
+ */
+async function backfillHistoricalSignups(options = {}) {
+  const spreadsheetId = getSignupSpreadsheetId(options.spreadsheetId);
+  const serviceEmail = getServiceAccountEmail();
+  const requestedTab = options.tabName || SIGNUP_TAB_NAME;
+
+  const query = {
+    role: 'student',
+    status: { $ne: 'deleted' },
+    email: { $not: /@deleted\.local$/i },
+  };
+  if (options.onlyPending) {
+    query.googleSheetsSignupSyncStatus = { $ne: 'synced' };
+  }
+
+  try {
+    const sheets =
+      options.sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
+
+    const targetSheet = await selectSignupSheet(sheets, spreadsheetId, requestedTab);
+    const headers = await ensureSignupSheetHeaders(sheets, spreadsheetId, targetSheet);
+    const columnMap = buildSignupColumnMap(headers);
+
+    const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
+    const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
+
+    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`);
+    const existingRows = dataRes.data.values || [];
+
+    const rowMapByUserId = new Map();
+    const rowMapByEmail = new Map();
+
+    for (let i = 0; i < existingRows.length; i++) {
+      const r = existingRows[i];
+      const sheetRowNumber = i + 2;
+      const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
+      const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
+      if (rowUserId && !rowMapByUserId.has(rowUserId)) rowMapByUserId.set(rowUserId, sheetRowNumber);
+      if (rowEmail && !rowMapByEmail.has(rowEmail)) rowMapByEmail.set(rowEmail, sheetRowNumber);
+    }
+
+    const students = await User.find(query).sort({ createdAt: 1, _id: 1 }).lean();
+
+    const batchUpdates = [];
+    const updateLearnerMeta = [];
+    const unchangedLearnerMeta = [];
+    const newRowsToAppend = [];
+    const appendLearnerMeta = [];
+    const seenIds = new Set();
+    const seenEmails = new Set();
+
+    for (const student of students) {
+      const learnerIdStr = String(student._id).trim();
+      const learnerEmailStr = String(student.email || '').trim().toLowerCase();
+
+      if ((learnerIdStr && seenIds.has(learnerIdStr)) || (learnerEmailStr && seenEmails.has(learnerEmailStr))) {
+        continue;
+      }
+      if (learnerIdStr) seenIds.add(learnerIdStr);
+      if (learnerEmailStr) seenEmails.add(learnerEmailStr);
+
+      const existingRowIdx =
+        (learnerIdStr && rowMapByUserId.get(learnerIdStr)) ||
+        (learnerEmailStr && rowMapByEmail.get(learnerEmailStr)) ||
+        null;
+
+      const rowDict = prepareSignupSpreadsheetRow(student);
+
+      if (existingRowIdx) {
+        const existingRowData = existingRows[existingRowIdx - 2] || [];
+        const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
+        if (rowsEqualShallow(existingRowData, updatedRow)) {
+          unchangedLearnerMeta.push({ student, rowIndex: existingRowIdx });
+        } else {
+          batchUpdates.push({
+            range: `'${targetSheet}'!A${existingRowIdx}`,
+            values: [updatedRow],
+          });
+          updateLearnerMeta.push({ student, rowIndex: existingRowIdx });
+        }
+      } else {
+        const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
+        newRowsToAppend.push(newRow);
+        appendLearnerMeta.push({ student });
+      }
+    }
+
+    const now = new Date();
+
+    // Update changed existing rows in chunks
+    const UPDATE_CHUNK = 250;
+    for (let i = 0; i < batchUpdates.length; i += UPDATE_CHUNK) {
+      const chunk = batchUpdates.slice(i, i + UPDATE_CHUNK);
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          valueInputOption: 'RAW',
+          data: chunk,
+        },
+      });
+    }
+
+    for (const item of [...updateLearnerMeta, ...unchangedLearnerMeta]) {
+      await User.findByIdAndUpdate(item.student._id, {
+        googleSheetsSignupSyncStatus: 'synced',
+        googleSheetsSignupSyncedAt: now,
+        googleSheetsSignupSyncError: '',
+        googleSheetsSignupRowIndex: item.rowIndex,
+        googleSheetsSignupTabName: targetSheet,
+      });
+    }
+
+    // Append missing student signups in chunks
+    let nextAppendRow = existingRows.length + 2;
+    const APPEND_CHUNK = 500;
+    let appendedOffset = 0;
+    for (let i = 0; i < newRowsToAppend.length; i += APPEND_CHUNK) {
+      const rowChunk = newRowsToAppend.slice(i, i + APPEND_CHUNK);
+      const metaChunk = appendLearnerMeta.slice(i, i + APPEND_CHUNK);
+
+      const appendRes = await sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: `'${targetSheet}'!A1`,
+        valueInputOption: 'RAW',
+        insertDataOption: 'INSERT_ROWS',
+        requestBody: { values: rowChunk },
+      });
+
+      const updatedRange = appendRes.data.updates?.updatedRange || '';
+      const rowMatch = updatedRange.match(/!A(\d+)/);
+      const chunkStartRow = rowMatch ? parseInt(rowMatch[1], 10) : nextAppendRow + appendedOffset;
+
+      for (let j = 0; j < metaChunk.length; j++) {
+        await User.findByIdAndUpdate(metaChunk[j].student._id, {
+          googleSheetsSignupSyncStatus: 'synced',
+          googleSheetsSignupSyncedAt: now,
+          googleSheetsSignupSyncError: '',
+          googleSheetsSignupRowIndex: chunkStartRow + j,
+          googleSheetsSignupTabName: targetSheet,
+        });
+      }
+      appendedOffset += rowChunk.length;
+    }
+
+    return {
+      success: true,
+      spreadsheetId,
+      sheet: targetSheet,
+      total: students.length,
+      inserted: newRowsToAppend.length,
+      updated: batchUpdates.length,
+      unchanged: unchangedLearnerMeta.length,
+      failed: 0,
+      errors: [],
+    };
+  } catch (err) {
+    const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
+    console.error('[sheets-signup] Backfill failed:', errorMsg);
+    try {
+      await User.updateMany(query, {
+        $set: {
+          googleSheetsSignupSyncStatus: 'failed',
+          googleSheetsSignupSyncError: errorMsg,
+        },
+      });
+    } catch {}
+    return {
+      success: false,
+      spreadsheetId,
+      sheet: requestedTab,
+      total: 0,
+      inserted: 0,
+      updated: 0,
+      unchanged: 0,
+      failed: 1,
+      errors: [{ email: 'all', error: errorMsg }],
+      error: errorMsg,
+    };
+  }
+}
+
+async function retryFailedSignupSyncs(options = {}) {
+  return backfillHistoricalSignups({ ...options, onlyPending: true });
+}
+
 module.exports = {
   syncLearnerProfileToSheets,
   migrateHistoricalLearners,
   syncAllPendingLearners,
   backfillHistoricalAssignedPinCategories,
+  syncStudentSignupToSheets,
+  backfillHistoricalSignups,
+  retryFailedSignupSyncs,
+  selectSignupSheet,
+  ensureSignupSheetHeaders,
   ensureSheetHeaders,
   verifyStudentClassEligibility,
   verifyStudentRosterCategories,
   resolveAndAutoAuthorizeFromSheets,
   testWorkbookConnection,
   getTargetSpreadsheetId,
+  getSignupSpreadsheetId,
   getServiceAccountEmail,
   getAuthClient,
   DEFAULT_SPREADSHEET_ID,
   DEFAULT_TAB_NAME,
+  SIGNUP_SPREADSHEET_ID,
+  SIGNUP_TAB_NAME,
 };

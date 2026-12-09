@@ -16,7 +16,10 @@ const {
   buildSessionClaimFilter,
 } = require('../middleware/authMiddleware');
 const { SESSION_TTL_MS } = require('../constants');
-const { syncLearnerProfileToSheets } = require('../services/learnerSheetsSyncService');
+const {
+  syncLearnerProfileToSheets,
+  syncStudentSignupToSheets,
+} = require('../services/learnerSheetsSyncService');
 const { appUrl } = require('../utils/url');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback-dev-secret-key-change-in-prod';
@@ -41,10 +44,13 @@ const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex'
 
 async function register(req, res, next) {
   try {
-    const { name, password, phone } = req.body || {};
+    const { name, firstName, lastName, password, phone } = req.body || {};
+    const cleanFirstName = String(firstName || '').trim().slice(0, 40);
+    const cleanLastName = String(lastName || '').trim().slice(0, 40);
+    const resolvedName = String(name || `${cleanFirstName} ${cleanLastName}`).trim().slice(0, 80);
     const email = normaliseEmail(req.body?.email);
 
-    if (!name || !email || !password) {
+    if (!resolvedName || !email || !password) {
       return res.status(400).json({ error: 'Name, email, and password are required' });
     }
     if (String(password).length < MIN_PASSWORD_LENGTH) {
@@ -62,7 +68,9 @@ async function register(req, res, next) {
 
     // Only name/email/password/phone are taken from the body — never `role`.
     const user = new User({
-      name: String(name).trim().slice(0, 80),
+      name: resolvedName,
+      firstName: cleanFirstName,
+      lastName: cleanLastName,
       email,
       password,
       phone: String(phone || '').trim().slice(0, 20),
@@ -101,6 +109,12 @@ async function register(req, res, next) {
       },
       { setting: 'admin.learnerRegistered' }
     );
+
+    // Non-blocking synchronization of new student signup into Google Sheets `signup` tab.
+    // Never fails user creation if Sheets API is unavailable; failures are marked for retry.
+    syncStudentSignupToSheets(user).catch((err) => {
+      console.error('[sheets-signup] Background signup sync error:', err.message);
+    });
 
     const token = generateToken(user, sessionId);
     res.status(201).json({ student: user, token });

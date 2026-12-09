@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { GraduationCap, LayoutDashboard } from 'lucide-react';
+import { GraduationCap, LayoutDashboard, LogIn } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useBranding } from '../../context/BrandingContext.jsx';
 import { resolveMediaUrl } from '../../api/client';
 import { safeExternalUrl } from '../../utils/url.js';
 import SmartImg from './SmartImg.jsx';
 import EnquiryModal from './EnquiryModal.jsx';
+import AuthEntryModal from './AuthEntryModal.jsx';
 
 // The Enroll Now form opens by itself shortly after the homepage loads: once
 // per browser session (closing it and coming back to the homepage does not
@@ -28,6 +29,7 @@ export default function HeroSection() {
   const { isAuthenticated } = useAuth();
   const { homepage } = useBranding();
   const [enquiryOpen, setEnquiryOpen] = useState(false);
+  const [authEntryOpen, setAuthEntryOpen] = useState(false);
   const [params, setParams] = useSearchParams();
   const linked = params.get('enroll') === '1';
 
@@ -96,11 +98,21 @@ export default function HeroSection() {
           </ul>
 
           <div className="aa-hero__ctas">
-            {/* /dashboard is protected: signed-out visitors go to /login and come back here after. */}
-            <Link to="/dashboard" className="aa-hero__cta is-secondary">
-              <LayoutDashboard size={18} aria-hidden="true" />
-              {isAuthenticated ? 'Go to Dashboard' : 'Login to Dashboard'}
-            </Link>
+            {isAuthenticated ? (
+              <Link to="/dashboard" className="aa-hero__cta is-secondary">
+                <LayoutDashboard size={18} aria-hidden="true" />
+                Go to Dashboard
+              </Link>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAuthEntryOpen(true)}
+                className="aa-hero__cta is-secondary"
+              >
+                <LogIn size={18} aria-hidden="true" />
+                Sign Up / Login
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -116,6 +128,7 @@ export default function HeroSection() {
       </div>
 
       <EnquiryModal open={enquiryOpen} onClose={() => setEnquiryOpen(false)} />
+      <AuthEntryModal open={authEntryOpen} onClose={() => setAuthEntryOpen(false)} />
     </section>
   );
 }

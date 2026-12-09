@@ -41,6 +41,63 @@ const SPREADSHEET_COLUMNS = [
   'Registered At',
 ];
 
+const SIGNUP_SPREADSHEET_COLUMNS = [
+  'User ID',
+  'First Name',
+  'Last Name',
+  'Full Name',
+  'Email Address',
+  'Phone Number',
+  'Signup Date & Time',
+  'Account Role',
+  'Registration Status',
+  'Profile Completed',
+];
+
+/**
+ * Safely splits a learner's full name into first/last components when explicit
+ * firstName/lastName fields are absent on historical records.
+ */
+function splitNameParts(fullName = '', explicitFirst = '', explicitLast = '') {
+  const cleanFirst = String(explicitFirst || '').trim();
+  const cleanLast = String(explicitLast || '').trim();
+  if (cleanFirst || cleanLast) {
+    return { firstName: cleanFirst, lastName: cleanLast };
+  }
+  const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { firstName: '', lastName: '' };
+  if (parts.length === 1) return { firstName: parts[0], lastName: '' };
+  return {
+    firstName: parts[0],
+    lastName: parts.slice(1).join(' '),
+  };
+}
+
+/**
+ * Prepares strictly non-secret learner signup metadata for the Google Sheets
+ * `signup` worksheet. Never includes passwords, hashes, JWTs, session IDs,
+ * or reset tokens.
+ */
+function prepareSignupSpreadsheetRow(user) {
+  if (!user) return null;
+  const fullName = String(user.name || '').trim();
+  const { firstName, lastName } = splitNameParts(fullName, user.firstName, user.lastName);
+  const signupTimestamp = user.createdAt ? new Date(user.createdAt).toISOString() : '';
+
+  return {
+    'User ID': String(user._id || user.id || ''),
+    'First Name': firstName,
+    'Last Name': lastName,
+    'Full Name': fullName,
+    'Email Address': String(user.email || '').trim().toLowerCase(),
+    'Phone Number': String(user.phone || '').trim(),
+    'Signup Date & Time': signupTimestamp,
+    'Account Role': String(user.role || 'student'),
+    'Registration Status': String(user.status || 'active'),
+    'Profile Completed': user.profileCompleted ? 'Yes' : 'No',
+  };
+}
+
 /**
  * Resolves the canonical display name ("Category A", "Category B", or "Category C")
  * strictly from backend-validated activation/package fields. Never guesses on
@@ -146,6 +203,9 @@ function prepareLearnerSpreadsheetRow(user, activation = null) {
 
 module.exports = {
   prepareLearnerSpreadsheetRow,
+  prepareSignupSpreadsheetRow,
+  splitNameParts,
   resolveAssignedPinCategory,
   SPREADSHEET_COLUMNS,
+  SIGNUP_SPREADSHEET_COLUMNS,
 };

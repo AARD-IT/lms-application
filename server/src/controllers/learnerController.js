@@ -24,6 +24,7 @@ const { sendResetLink } = require('./authController');
 const {
   syncLearnerProfileToSheets,
   migrateHistoricalLearners,
+  backfillHistoricalSignups,
   testWorkbookConnection,
   getTargetSpreadsheetId,
   getServiceAccountEmail,
@@ -1097,6 +1098,31 @@ async function syncAllLearnersToSheets(req, res, next) {
   }
 }
 
+/** POST /api/admin/learners-sheets/sync-signups — Admin triggers historical/pending signup sync to `signup` tab */
+async function syncAllSignupsToSheets(req, res, next) {
+  try {
+    const { onlyPending, tabName, spreadsheetId } = req.body || {};
+    const result = await backfillHistoricalSignups({
+      onlyPending: Boolean(onlyPending),
+      tabName,
+      spreadsheetId,
+    });
+
+    await activity.log(req, {
+      category: 'learner',
+      action: 'learner.signup_sheets_synced',
+      summary: result.success
+        ? `Synchronized student signups to Google Sheets (${result.sheet}): ${result.inserted} inserted, ${result.updated} updated, ${result.unchanged || 0} unchanged`
+        : `Google Sheets signup synchronization failed: ${result.error}`,
+      entityType: 'user',
+    });
+
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   listLearners,
   getLearner,
@@ -1113,5 +1139,6 @@ module.exports = {
   updateLearnerProfile,
   syncLearnerToSheets,
   syncAllLearnersToSheets,
+  syncAllSignupsToSheets,
   testSheetsConnection,
 };
