@@ -93,6 +93,22 @@ const userSchema = new mongoose.Schema(
     googleSheetsSignupRowIndex: { type: Number, default: null },
     googleSheetsSignupTabName: { type: String, default: '', trim: true },
 
+    // --- independent external program enrollment (System A: Class A/B) & Signup K-P sync ---
+    programEnrolled: {
+      type: String,
+      enum: ['', 'Enrolled', 'Not Enrolled'],
+      default: '',
+      index: true,
+    },
+    programEnrolledClass: { type: String, default: '', trim: true },
+    programEnrolledCheckedAt: { type: Date, default: null },
+    fullLmsCouponApproved: { type: Boolean, default: false, index: true },
+    fullLmsCouponApprovedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    fullLmsCouponApprovedAt: { type: Date, default: null },
+    signupAccessSyncPending: { type: Boolean, default: false, index: true },
+    signupAccessSyncError: { type: String, default: '', trim: true },
+    signupAccessSyncedAt: { type: Date, default: null },
+
     // --- account state -----------------------------------------------------
     // A suspended or deleted account cannot sign in, and any token it still holds stops
     // working on the next request.

@@ -52,6 +52,15 @@ const SIGNUP_SPREADSHEET_COLUMNS = [
   'Account Role',
   'Registration Status',
   'Profile Completed',
+  'Program Enrolled',
+  'Coupon Applied',
+  'Coupon Code',
+  'Access Package',
+  'Enrollment Method',
+  'LMS Access Status',
+  'Enrollment Category',
+  'Enrollment Source',
+  'Coupon Redemption Status',
 ];
 
 /**
@@ -78,7 +87,7 @@ function splitNameParts(fullName = '', explicitFirst = '', explicitLast = '') {
  * `signup` worksheet. Never includes passwords, hashes, JWTs, session IDs,
  * or reset tokens.
  */
-function prepareSignupSpreadsheetRow(user) {
+function prepareSignupSpreadsheetRow(user, extra = {}) {
   if (!user) return null;
   const fullName = String(user.name || '').trim();
   const { firstName, lastName } = splitNameParts(fullName, user.firstName, user.lastName);
@@ -95,6 +104,17 @@ function prepareSignupSpreadsheetRow(user) {
     'Account Role': String(user.role || 'student'),
     'Registration Status': String(user.status || 'active'),
     'Profile Completed': user.profileCompleted ? 'Yes' : 'No',
+    ...(extra.programEnrolled !== undefined ? { 'Program Enrolled': extra.programEnrolled } : {}),
+    ...(extra.couponApplied !== undefined ? { 'Coupon Applied': extra.couponApplied } : {}),
+    ...(extra.couponCode !== undefined ? { 'Coupon Code': extra.couponCode } : {}),
+    ...(extra.accessPackage !== undefined ? { 'Access Package': extra.accessPackage } : {}),
+    ...(extra.enrollmentMethod !== undefined ? { 'Enrollment Method': extra.enrollmentMethod } : {}),
+    ...(extra.lmsAccessStatus !== undefined ? { 'LMS Access Status': extra.lmsAccessStatus } : {}),
+    ...(extra.enrollmentCategory !== undefined ? { 'Enrollment Category': extra.enrollmentCategory } : {}),
+    ...(extra.enrollmentSource !== undefined ? { 'Enrollment Source': extra.enrollmentSource } : {}),
+    ...(extra.couponRedemptionStatus !== undefined
+      ? { 'Coupon Redemption Status': extra.couponRedemptionStatus }
+      : {}),
   };
 }
 

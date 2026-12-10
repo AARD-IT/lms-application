@@ -423,16 +423,21 @@ export default function CourseDetails() {
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <p className="font-semibold flex items-center gap-1.5 text-amber-950">
-                        <Lock className="h-4 w-4 text-amber-700" /> Access Restricted – Complete Payment or Obtain Course Authorization to Unlock This Course
+                        <Lock className="h-4 w-4 text-amber-700" /> {course.restrictionMessage || 'Upgrade your learning package to access this course.'}
                       </p>
                       <p className="mt-1 text-amber-800">
-                        Curriculum preview only. Complete payment or obtain course authorization to unlock full lessons.
+                        Curriculum preview only. Upgrade your package or complete payment to unlock full lessons.
                       </p>
                     </div>
-                    <Button to={`/courses/${course._id}/enrol`} size="sm" className="shrink-0">
-                      Unlock Course
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </Button>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <Button to="/courses?tab=packages" variant="secondary" size="sm">
+                        Upgrade Package
+                      </Button>
+                      <Button to={`/courses/${course._id}/enrol`} size="sm">
+                        Unlock Course
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
                   </div>
                 </div>
               ) : null}

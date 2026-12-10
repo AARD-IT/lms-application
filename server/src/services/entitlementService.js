@@ -1,0 +1,516 @@
+const Course = require('../models/Course');
+const CourseAccess = require('../models/CourseAccess');
+const DeviceActivation = require('../models/DeviceActivation');
+const Enrollment = require('../models/Enrollment');
+const User = require('../models/User');
+const UserEntitlement = require('../models/UserEntitlement');
+const packageService = require('./packageService');
+const {
+  ACTIVATION_STATUS,
+  PAYMENT_STATUS,
+  COUPON_PACKAGE_TIERS,
+  resolveCategoryByInput,
+  resolveCouponTierByInput,
+} = require('../constants');
+
+const TIER_RANK = {
+  basic_lms: 1,
+  'core-skills': 1,
+  partial_lms: 2,
+  'advanced-skills': 2,
+  full_lms: 3,
+  'full-lms': 3,
+};
+
+function isLiveGrant(grant, now = new Date()) {
+  return Boolean(grant?.active) && !grant?.suspended && (!grant.expiresAt || new Date(grant.expiresAt) > now);
+}
+
+function isEntitlementLive(entitlement, now = new Date()) {
+  if (!entitlement || entitlement.status !== 'active') return false;
+  if (entitlement.expiresAt && new Date(entitlement.expiresAt) <= now) return false;
+  return true;
+}
+
+/**
+ * Infers or resolves the three-tier coupon package metadata (`basic_lms`,
+ * `partial_lms`, or `full_lms`) from a Coupon document without mutating DB state.
+ */
+async function resolveCouponPackageTier(coupon) {
+  if (!coupon) return { tierDef: null, courseIds: [] };
+
+  let tierDef = coupon.couponTier ? resolveCouponTierByInput(coupon.couponTier) : null;
+
+  if (!tierDef) {
+    if (coupon.applicableTo === 'full_lms' || coupon.grantsFullAccess) {
+      tierDef = COUPON_PACKAGE_TIERS.full_lms;
+    } else if (coupon.programName) {
+      const lower = String(coupon.programName).toLowerCase();
+      if (lower.includes('basic')) tierDef = COUPON_PACKAGE_TIERS.basic_lms;
+      else if (lower.includes('partial')) tierDef = COUPON_PACKAGE_TIERS.partial_lms;
+      else if (lower.includes('full lms') || lower.includes('ds + genai') || lower.includes('plac')) {
+        tierDef = COUPON_PACKAGE_TIERS.full_lms;
+      } else if (lower.includes('da + de') || lower.includes('data analytics') || lower.includes('srm')) {
+        tierDef = COUPON_PACKAGE_TIERS.partial_lms;
+      }
+    }
+  }
+
+  // Fallback inspection from configured grantCourseIds or courseIds if tier wasn't tagged explicitly
+  const fallbackCourseRefs =
+    Array.isArray(coupon.grantCourseIds) && coupon.grantCourseIds.length > 0
+      ? coupon.grantCourseIds
+      : Array.isArray(coupon.courseIds) && coupon.courseIds.length > 0
+      ? coupon.courseIds
+      : [];
+  if (!tierDef && fallbackCourseRefs.length > 0) {
+    const rawIds = fallbackCourseRefs.map((c) => (c && typeof c === 'object' ? c._id : c)).filter(Boolean);
+    const courses = await Course.find({ _id: { $in: rawIds }, published: { $ne: false } }).select('title slug').lean();
+    const hasAdvanced = courses.some((c) => /data science|generative ai/i.test(`${c.title} ${c.slug}`));
+    const hasIntermediate = courses.some((c) => /statistics|workshop/i.test(`${c.title} ${c.slug}`));
+    if (hasAdvanced) tierDef = COUPON_PACKAGE_TIERS.full_lms;
+    else if (hasIntermediate) tierDef = COUPON_PACKAGE_TIERS.partial_lms;
+    else if (courses.length > 0) tierDef = COUPON_PACKAGE_TIERS.basic_lms;
+  }
+
+  let courseIds = [];
+  if (tierDef) {
+    const resolved = await packageService.resolveCoursesForCouponTier(tierDef.key);
+    courseIds = resolved.map((c) => c._id);
+  } else if (fallbackCourseRefs.length > 0) {
+    courseIds = fallbackCourseRefs.map((c) => (c && typeof c === 'object' ? c._id : c)).filter(Boolean);
+  }
+
+  return { tierDef, courseIds };
+}
+
+/**
+ * Resolves live PIN package course IDs strictly from DeviceActivation without modifying it.
+ */
+async function resolvePinCourseIds(activation) {
+  if (!activation) return [];
+  const ids = new Set((activation.authorizedCourses || []).map((id) => String(id)));
+
+  // Legacy custom-program entries stored in DeviceActivation prior to UserEntitlement
+  if (activation.programBenefitsSnapshot?.couponCode && !activation.pinCategory) {
+    return Array.from(ids);
+  }
+
+  const categoryInput = activation.pinCategory || activation.packageIdentifier;
+  if (categoryInput) {
+    const resolved = await packageService.resolveCoursesForCategory(categoryInput);
+    for (const c of resolved) {
+      if (c?._id) ids.add(String(c._id));
+    }
+  } else if (activation.packageId) {
+    const pkg = await packageService.getPackageByIdOrIdentifier(String(activation.packageId));
+    if (pkg) {
+      const resolved = await packageService.resolveCoursesForPackage(pkg);
+      for (const c of resolved) {
+        if (c?._id) ids.add(String(c._id));
+      }
+    }
+  }
+  return Array.from(ids);
+}
+
+/**
+ * Evaluates a learner's combined effective permissions across all independent systems:
+ * - Existing PIN activations (DeviceActivation)
+ * - Independent Coupon / Manual / Payment entitlements (UserEntitlement)
+ * - Direct CourseAccess grants
+ * - Completed individual course Enrollments
+ * - Admin / Tier-3 Full Access (`User.fullAccess`)
+ *
+ * Revoking or expiring one entitlement never removes access independently granted by another.
+ */
+async function resolveEffectiveStudentAccess(studentOrId) {
+  const user =
+    studentOrId && typeof studentOrId === 'object' && studentOrId._id
+      ? studentOrId
+      : await User.findById(studentOrId).lean();
+
+  if (!user) {
+    return {
+      user: null,
+      allowedCourseIdSet: new Set(),
+      suspendedCourseIdSet: new Set(),
+      courseSourceMap: new Map(),
+      portalAccess: { jobPortal: false, projectPortal: false },
+      activeSources: [],
+      pinState: null,
+      couponEntitlements: [],
+      activeCouponEntitlement: null,
+      latestCouponEntitlement: null,
+      effectiveAccessPackage: '',
+      effectiveEnrollmentMethod: '',
+      effectiveAccessStatus: '',
+      hasFullCourseAccess: false,
+    };
+  }
+
+  const now = new Date();
+  const studentId = user._id;
+  const isAdmin = user.role === 'admin';
+
+  const [activation, entitlements, courseGrants, completedEnrollments, pendingPackageEnrollments] = await Promise.all([
+    DeviceActivation.findOne({ $or: [{ studentId }, { email: user.email }] }).lean(),
+    UserEntitlement.find({ studentId }).sort({ grantedAt: -1, createdAt: -1 }).lean(),
+    CourseAccess.find({ studentId }).lean(),
+    Enrollment.find({ studentId, status: 'completed', courseId: { $ne: null } }).select('courseId').lean(),
+    Enrollment.find({ studentId, status: 'pending', packageIdentifier: { $gt: '' } }).select('packageName packageIdentifier').lean(),
+  ]);
+
+  const allowedCourseIdSet = new Set();
+  const suspendedCourseIdSet = new Set();
+  const courseSourceMap = new Map();
+  const activeSourceTags = new Set();
+  const activePackageCandidates = [];
+
+  for (const grant of courseGrants) {
+    if (grant.suspended) {
+      suspendedCourseIdSet.add(String(grant.courseId));
+    }
+  }
+
+  // 1. Existing PIN activation (preserved verbatim)
+  let pinIsActive = false;
+  let pinIsPending = false;
+  let pinIsExpiredOrRevoked = false;
+  let pinCourseIds = [];
+
+  if (activation) {
+    if (activation.status === ACTIVATION_STATUS.REVOKED) {
+      pinIsExpiredOrRevoked = true;
+    } else if (
+      activation.isActivated &&
+      activation.status === ACTIVATION_STATUS.ACTIVATED &&
+      activation.paymentStatus === PAYMENT_STATUS.VERIFIED
+    ) {
+      pinIsActive = true;
+      pinCourseIds = await resolvePinCourseIds(activation);
+      for (const cId of pinCourseIds) {
+        if (!suspendedCourseIdSet.has(cId)) {
+          allowedCourseIdSet.add(cId);
+          courseSourceMap.set(cId, 'pin');
+        }
+      }
+      // Distinguish legacy PIN rows vs pre-change payment rows stamped on DeviceActivation
+      const pinMethod =
+        activation.authorizationSource === 'payment' && !activation.pinCategory ? 'Payment' : 'PIN';
+      activeSourceTags.add(pinMethod);
+      const pinRank = TIER_RANK[activation.packageIdentifier] || (activation.pinCategory === 'C' ? 3 : activation.pinCategory === 'A' ? 2 : activation.pinCategory === 'B' ? 1 : 0);
+      activePackageCandidates.push({
+        rank: pinRank,
+        label: activation.packageName || activation.packageIdentifier || 'PIN Package',
+      });
+    } else if (
+      activation.paymentStatus === PAYMENT_STATUS.VERIFIED &&
+      !activation.isActivated &&
+      (activation.pinCategory || activation.packageIdentifier || activation.authorizedCourses?.length)
+    ) {
+      pinIsPending = true;
+    }
+  }
+
+  // 2. Independent UserEntitlements (Coupon, Manual, Payment)
+  const liveEntitlements = [];
+  let hasPendingEntitlement = false;
+  let hasExpiredEntitlement = false;
+  let jobPortalAllowed = isAdmin || Boolean(user.fullAccess);
+  let projectPortalAllowed = isAdmin || Boolean(user.fullAccess);
+
+  for (const ent of entitlements) {
+    if (ent.status === 'pending') {
+      hasPendingEntitlement = true;
+      continue;
+    }
+    if (ent.status === 'expired' || ent.status === 'revoked' || (ent.status === 'active' && ent.expiresAt && new Date(ent.expiresAt) <= now)) {
+      hasExpiredEntitlement = true;
+      continue;
+    }
+    if (isEntitlementLive(ent, now)) {
+      liveEntitlements.push(ent);
+      const sourceLabel =
+        ent.source === 'coupon'
+          ? 'Coupon'
+          : ent.source === 'pin'
+          ? 'PIN'
+          : ent.source === 'manual'
+          ? 'Manual'
+          : 'Payment';
+      activeSourceTags.add(sourceLabel);
+
+      for (const cIdObj of ent.courseIds || []) {
+        const cId = String(cIdObj);
+        if (!suspendedCourseIdSet.has(cId)) {
+          allowedCourseIdSet.add(cId);
+          if (!courseSourceMap.has(cId)) {
+            courseSourceMap.set(cId, ent.source);
+          }
+        }
+      }
+
+      if (ent.portalAccess?.jobPortal) jobPortalAllowed = true;
+      if (ent.portalAccess?.projectPortal) projectPortalAllowed = true;
+
+      const tierDef = ent.packageTier ? resolveCouponTierByInput(ent.packageTier) : null;
+      activePackageCandidates.push({
+        rank: tierDef?.tier || TIER_RANK[ent.packageTier] || TIER_RANK[ent.packageIdentifier] || 0,
+        label: tierDef?.label || ent.packageName || 'Custom Package',
+      });
+    }
+  }
+
+  // 3. Direct non-package CourseAccess grants (Manual / Razorpay / Bulk / Free / Coupon)
+  let hasExpiredGrant = false;
+  for (const grant of courseGrants) {
+    if (grant.suspended) continue;
+    if (!isLiveGrant(grant, now)) {
+      if (grant.expiresAt && new Date(grant.expiresAt) <= now) {
+        hasExpiredGrant = true;
+      }
+      continue;
+    }
+    // Preserve strict separation: package-sourced rows require active PIN; coupon-sourced rows require live coupon UserEntitlement
+    if (grant.source === 'package') {
+      if (pinIsActive) {
+        const cId = String(grant.courseId);
+        allowedCourseIdSet.add(cId);
+        if (!courseSourceMap.has(cId)) courseSourceMap.set(cId, 'pin');
+      }
+      continue;
+    }
+    if (grant.source === 'coupon') {
+      continue;
+    }
+    const cId = String(grant.courseId);
+    allowedCourseIdSet.add(cId);
+    if (!courseSourceMap.has(cId)) courseSourceMap.set(cId, grant.source || 'manual');
+    if (grant.source === 'manual' || grant.source === 'bulk') activeSourceTags.add('Manual');
+    else if (grant.source === 'razorpay' || grant.source === 'payment') activeSourceTags.add('Payment');
+  }
+
+  // 4. Individual completed enrollments
+  for (const enr of completedEnrollments) {
+    if (!enr.courseId) continue;
+    const cId = String(enr.courseId);
+    if (!suspendedCourseIdSet.has(cId)) {
+      allowedCourseIdSet.add(cId);
+      if (!courseSourceMap.has(cId)) courseSourceMap.set(cId, 'enrollment');
+      activeSourceTags.add('Payment');
+    }
+  }
+
+  // 5. Full Access flag (Admin grant or Tier 3 Full LMS PIN 4957)
+  if (isAdmin || user.fullAccess) {
+    const published = await Course.find({ published: { $ne: false } }).select('_id').lean();
+    for (const c of published) {
+      const cId = String(c._id);
+      if (!suspendedCourseIdSet.has(cId)) {
+        allowedCourseIdSet.add(cId);
+        if (!courseSourceMap.has(cId)) courseSourceMap.set(cId, isAdmin ? 'staff' : 'full');
+      }
+    }
+    if (user.fullAccess && !pinIsActive) {
+      activeSourceTags.add('Manual');
+      activePackageCandidates.push({ rank: 3, label: 'Full LMS Package – Tier 3' });
+    }
+  }
+
+  const couponEntitlements = entitlements.filter((e) => e.source === 'coupon');
+  const activeCouponEntitlements = liveEntitlements.filter((e) => e.source === 'coupon');
+  const sortedActiveCoupons = [...activeCouponEntitlements].sort((a, b) => {
+    const rankDiff = (TIER_RANK[b.packageTier] || 0) - (TIER_RANK[a.packageTier] || 0);
+    if (rankDiff !== 0) return rankDiff;
+    return new Date(b.grantedAt || b.createdAt) - new Date(a.grantedAt || a.createdAt);
+  });
+  const activeCouponEntitlement = sortedActiveCoupons[0] || null;
+  const latestCouponEntitlement = activeCouponEntitlement || couponEntitlements[0] || null;
+
+  activePackageCandidates.sort((a, b) => b.rank - a.rank);
+  const effectiveAccessPackage =
+    activePackageCandidates[0]?.label ||
+    (allowedCourseIdSet.size > 0 ? 'Course Access' : '');
+
+  let effectiveAccessStatus = '';
+  if (allowedCourseIdSet.size > 0 || user.fullAccess || isAdmin) {
+    effectiveAccessStatus = 'Active';
+  } else if (pinIsPending || hasPendingEntitlement || pendingPackageEnrollments.length > 0) {
+    effectiveAccessStatus = 'Pending';
+  } else if (hasExpiredEntitlement || hasExpiredGrant || pinIsExpiredOrRevoked) {
+    effectiveAccessStatus = 'Expired';
+  }
+
+  const orderedSources = ['Coupon', 'PIN', 'Manual', 'Payment'].filter((s) => activeSourceTags.has(s));
+
+  return {
+    user,
+    allowedCourseIdSet,
+    suspendedCourseIdSet,
+    courseSourceMap,
+    portalAccess: {
+      jobPortal: jobPortalAllowed,
+      projectPortal: projectPortalAllowed,
+    },
+    activeSources: orderedSources,
+    pinState: {
+      isActive: pinIsActive,
+      isPending: pinIsPending,
+      isRevoked: pinIsExpiredOrRevoked,
+      courseIds: pinCourseIds,
+      activation,
+    },
+    couponEntitlements,
+    activeCouponEntitlement,
+    latestCouponEntitlement,
+    effectiveAccessPackage,
+    effectiveEnrollmentMethod: orderedSources.join(', '),
+    effectiveAccessStatus,
+    hasFullCourseAccess: Boolean(isAdmin || user.fullAccess),
+  };
+}
+
+/**
+ * Grants an independent coupon entitlement upon verified checkout/redemption.
+ * Never alters existing PIN DeviceActivation records and never sets `Program Enrolled`.
+ */
+async function grantCouponEntitlement({
+  student,
+  coupon,
+  enrollment = null,
+  grantedBy = null,
+  externalProgramEnrolledAtGrant = false,
+  expiresAt = null,
+}) {
+  if (!student || !coupon) {
+    const err = new Error('Student and coupon are required for coupon entitlement');
+    err.status = 400;
+    throw err;
+  }
+
+  const { tierDef, courseIds } = await resolveCouponPackageTier(coupon);
+  if (!courseIds.length) {
+    const err = new Error('No courses are configured for this coupon tier.');
+    err.status = 400;
+    err.code = 'COUPON_NO_COURSES';
+    throw err;
+  }
+
+  let computedExpiresAt = expiresAt || null;
+  if (!computedExpiresAt && coupon.accessDurationDays && Number(coupon.accessDurationDays) > 0) {
+    computedExpiresAt = new Date(Date.now() + Number(coupon.accessDurationDays) * 24 * 60 * 60 * 1000);
+  }
+
+  const filter = enrollment?._id
+    ? { studentId: student._id, enrollmentId: enrollment._id, source: 'coupon' }
+    : { studentId: student._id, couponId: coupon._id, source: 'coupon', status: 'active' };
+
+  const packageTier = tierDef?.key || '';
+  const packageName = tierDef?.label || coupon.programName || coupon.code;
+  const packageIdentifier = tierDef?.packageIdentifier || enrollment?.packageIdentifier || '';
+
+  const entitlement = await UserEntitlement.findOneAndUpdate(
+    filter,
+    {
+      $set: {
+        studentId: student._id,
+        source: 'coupon',
+        status: 'active',
+        packageTier,
+        packageName,
+        packageIdentifier,
+        couponId: coupon._id,
+        couponCode: coupon.code,
+        enrollmentId: enrollment?._id || null,
+        courseIds,
+        // All three coupon tiers restrict Job Portal and Project Portal
+        portalAccess: { jobPortal: false, projectPortal: false },
+        programEnrollmentRequired: Boolean(coupon.requiresProgramEnrollment),
+        externalProgramEnrolledAtGrant: Boolean(externalProgramEnrolledAtGrant),
+        grantedBy: grantedBy || null,
+        grantedAt: new Date(),
+        expiresAt: computedExpiresAt,
+        revokedAt: null,
+        revocationReason: '',
+        metadata: {
+          programName: coupon.programName || packageName,
+          hasInternship: Boolean(coupon.hasInternship),
+          internshipDurationDays: coupon.internshipDurationDays ?? null,
+          hasPlacementSupport: Boolean(coupon.hasPlacementSupport),
+          transactionId: enrollment?.transactionId || '',
+        },
+      },
+    },
+    { upsert: true, new: true }
+  );
+
+  // Sync non-destructively to CourseAccess only where no independent non-coupon grant owns the course
+  for (const cId of courseIds) {
+    const existing = await CourseAccess.findOne({ studentId: student._id, courseId: cId });
+    if (!existing) {
+      await CourseAccess.create({
+        studentId: student._id,
+        courseId: cId,
+        active: true,
+        suspended: false,
+        source: 'coupon',
+        grantedBy: grantedBy || undefined,
+      });
+    } else if (!existing.active || existing.source === 'coupon') {
+      existing.active = true;
+      existing.suspended = false;
+      existing.suspensionReason = '';
+      if (!existing.source || existing.source === 'coupon') {
+        existing.source = 'coupon';
+      }
+      await existing.save();
+    }
+  }
+
+  return entitlement;
+}
+
+/**
+ * Marks a specific entitlement expired or revoked, cleaning up CourseAccess rows
+ * that were sourced ONLY from that entitlement and are not covered by any remaining
+ * active PIN, Coupon, Manual, or Enrollment entitlement.
+ */
+async function deactivateEntitlement(entitlementId, { status = 'revoked', reason = '' } = {}) {
+  const ent = await UserEntitlement.findById(entitlementId);
+  if (!ent) return null;
+
+  ent.status = status === 'expired' ? 'expired' : 'revoked';
+  if (ent.status === 'revoked') {
+    ent.revokedAt = new Date();
+    ent.revocationReason = String(reason || '').trim();
+  } else if (!ent.expiresAt || new Date(ent.expiresAt) > new Date()) {
+    ent.expiresAt = new Date();
+  }
+  await ent.save();
+
+  // Recompute remaining active access so independently granted PIN/manual courses stay unlocked
+  const effective = await resolveEffectiveStudentAccess(ent.studentId);
+  for (const cIdObj of ent.courseIds || []) {
+    const cId = String(cIdObj);
+    if (!effective.allowedCourseIdSet.has(cId)) {
+      await CourseAccess.deleteOne({
+        studentId: ent.studentId,
+        courseId: cIdObj,
+        source: ent.source,
+      });
+    }
+  }
+
+  return ent;
+}
+
+module.exports = {
+  isLiveGrant,
+  isEntitlementLive,
+  resolveCouponPackageTier,
+  resolvePinCourseIds,
+  resolveEffectiveStudentAccess,
+  grantCouponEntitlement,
+  deactivateEntitlement,
+};

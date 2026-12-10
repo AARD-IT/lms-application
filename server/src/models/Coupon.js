@@ -52,8 +52,18 @@ const couponSchema = new mongoose.Schema(
     },
     pricingMode: {
       type: String,
-      enum: ['discount', 'fixed_price'],
+      enum: ['discount', 'fixed_price', 'access_grant'],
       default: 'discount',
+    },
+    isAccessCoupon: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    externalPaymentAmount: {
+      type: Number,
+      default: null,
+      min: 0,
     },
     fixedFinalPrice: {
       type: Number,
@@ -91,6 +101,27 @@ const couponSchema = new mongoose.Schema(
     grantsFullAccess: {
       type: Boolean,
       default: false,
+    },
+    couponTier: {
+      type: String,
+      enum: ['', 'full_lms', 'partial_lms', 'basic_lms'],
+      default: '',
+      index: true,
+    },
+    eligibleCategory: {
+      type: String,
+      enum: ['category_a', 'category_b', 'admin_approved', 'all'],
+      default: 'all',
+      index: true,
+    },
+    requiresProgramEnrollment: {
+      type: Boolean,
+      default: false,
+    },
+    accessDurationDays: {
+      type: Number,
+      default: null,
+      min: 1,
     },
     hasInternship: {
       type: Boolean,
@@ -153,6 +184,24 @@ const couponSchema = new mongoose.Schema(
         ref: 'User',
       },
     ],
+    assignedToUserId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
+    assignedToEmail: {
+      type: String,
+      lowercase: true,
+      trim: true,
+      default: '',
+      index: true,
+    },
+    externalPaymentVerificationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ExternalPaymentVerification',
+      default: null,
+    },
     active: {
       type: Boolean,
       default: true,

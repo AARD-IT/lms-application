@@ -21,12 +21,15 @@ const { google } = require('googleapis');
 const User = require('../models/User');
 const DeviceActivation = require('../models/DeviceActivation');
 const Package = require('../models/Package');
+const CouponRedemption = require('../models/CouponRedemption');
 const settingsService = require('./settingsService');
 const {
   FIXED_PIN_CATEGORIES,
   resolveCategoryByInput,
+  resolveCouponTierByInput,
 } = require('../constants');
 const { applyCategoryAuthorization } = require('./packageAuthorizationService');
+const { resolveEffectiveStudentAccess } = require('./entitlementService');
 const {
   prepareLearnerSpreadsheetRow,
   prepareSignupSpreadsheetRow,
@@ -949,9 +952,9 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
 }
 
 /** Helper to handle reading empty ranges gracefully. */
-async function sheetsApiGetSafe(sheets, spreadsheetId, range) {
+async function sheetsApiGetSafe(sheets, spreadsheetId, range, extra = {}) {
   try {
-    return await sheets.spreadsheets.values.get({ spreadsheetId, range });
+    return await sheets.spreadsheets.values.get({ spreadsheetId, range, ...extra });
   } catch (err) {
     if (err.message && /range/i.test(err.message)) {
       return { data: { values: [] } };
@@ -1448,7 +1451,286 @@ const SIGNUP_FIELD_SYNONYMS = {
   accountstatus: 'Registration Status',
   status: 'Registration Status',
   profilecompleted: 'Profile Completed',
+  programenrolled: 'Program Enrolled',
+  couponapplied: 'Coupon Applied',
+  couponcode: 'Coupon Code',
+  accesspackage: 'Access Package',
+  enrollmentmethod: 'Enrollment Method',
+  lmsaccessstatus: 'LMS Access Status',
+  enrollmentcategory: 'Enrollment Category',
+  enrollmentsource: 'Enrollment Source',
+  couponredemptionstatus: 'Coupon Redemption Status',
+  couponstatus: 'Coupon Redemption Status',
 };
+
+const DEFAULT_VENDOR_SPREADSHEET_ID = '1CgUZ7h1rwlY_-XhZnhCnVq8nbP0VCKvnFoNJLtFALZ4';
+
+function columnIndexToA1(index) {
+  let n = Number(index);
+  let label = '';
+  while (n >= 0) {
+    label = String.fromCharCode((n % 26) + 65) + label;
+    n = Math.floor(n / 26) - 1;
+  }
+  return label;
+}
+
+/**
+ * Loads ONLY Class A and Class B tabs from External Vendors Checklist in read-only mode.
+ * Never modifies source sheets or adds formulas/columns.
+ */
+async function fetchVendorChecklistSnapshot({ spreadsheetId, sheetsClient } = {}) {
+  const vendorId =
+    spreadsheetId || process.env.LMS_STUDENT_SPREADSHEET_ID || DEFAULT_VENDOR_SPREADSHEET_ID;
+  if (!vendorId) return null;
+
+  const sheets = sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
+  const meta = await sheets.spreadsheets.get({ spreadsheetId: vendorId });
+  const tabs = meta.data?.sheets || [];
+  if (!tabs.length) return { spreadsheetId: vendorId, entries: [] };
+
+  const findExactOrIndexed = (names, fallbackIdx = null) => {
+    for (const name of names) {
+      if (!name) continue;
+      const found = tabs.find(
+        (t) => String(t.properties?.title || '').trim().toLowerCase() === String(name).trim().toLowerCase()
+      );
+      if (found) return found;
+    }
+    if (Number.isInteger(fallbackIdx) && tabs[fallbackIdx]) return tabs[fallbackIdx];
+    return null;
+  };
+
+  const targets = [
+    {
+      className: 'Class A',
+      tab: findExactOrIndexed([process.env.LMS_CLASS_A_TAB, 'Class A', 'Category A'], null),
+    },
+    {
+      className: 'Class B',
+      tab: findExactOrIndexed([process.env.LMS_CLASS_B_TAB, 'Class B', 'Category B'], null),
+    },
+  ];
+
+  const validTargets = targets.filter((item) => item.tab);
+  const entries = [];
+  if (validTargets.length > 0 && typeof sheets.spreadsheets.values.batchGet === 'function') {
+    const ranges = validTargets.map((item) => `'${item.tab.properties.title}'!A:Z`);
+    const batchRes = await sheets.spreadsheets.values.batchGet({
+      spreadsheetId: vendorId,
+      ranges,
+    });
+    const valueRanges = batchRes.data?.valueRanges || [];
+    validTargets.forEach((item, idx) => {
+      entries.push({
+        className: item.className,
+        tabTitle: item.tab.properties.title,
+        rows: valueRanges[idx]?.values || [],
+      });
+    });
+  } else {
+    for (const item of validTargets) {
+      const tabTitle = item.tab.properties.title;
+      const valuesRes = await sheets.spreadsheets.values.get({
+        spreadsheetId: vendorId,
+        range: `'${tabTitle}'!A:Z`,
+      });
+      entries.push({
+        className: item.className,
+        tabTitle,
+        rows: valuesRes.data?.values || [],
+      });
+    }
+  }
+
+  return { spreadsheetId: vendorId, entries };
+}
+
+/**
+ * System A: Independent external program enrollment verification against Class A and Class B
+ * in External Vendors Checklist. Matches email only (trimmed, lowercased). Never uses coupon
+ * or PIN data to infer Program Enrolled.
+ */
+async function verifyExternalProgramEnrollment({
+  email,
+  vendorSpreadsheetId,
+  sheetsClient,
+  snapshot = null,
+} = {}) {
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  if (!normalizedEmail) {
+    return {
+      checked: true,
+      enrolled: false,
+      programEnrolled: 'Not Enrolled',
+      matchedClass: null,
+      matchedRowIndex: null,
+    };
+  }
+
+  const resolvedSnapshot =
+    snapshot || (await fetchVendorChecklistSnapshot({ spreadsheetId: vendorSpreadsheetId, sheetsClient }));
+
+  if (!resolvedSnapshot || !resolvedSnapshot.entries?.length) {
+    return {
+      checked: false,
+      enrolled: false,
+      programEnrolled: 'Not Enrolled',
+      matchedClass: null,
+      matchedRowIndex: null,
+    };
+  }
+
+  for (const entry of resolvedSnapshot.entries) {
+    const match = findEmailMatchInSheetRows(entry.rows, normalizedEmail);
+    if (match.matchedRowIndex !== null) {
+      return {
+        checked: true,
+        enrolled: true,
+        programEnrolled: 'Enrolled',
+        matchedClass: entry.className,
+        tabTitle: entry.tabTitle,
+        matchedRowIndex: match.matchedRowIndex,
+      };
+    }
+  }
+
+  return {
+    checked: true,
+    enrolled: false,
+    programEnrolled: 'Not Enrolled',
+    matchedClass: null,
+    matchedRowIndex: null,
+  };
+}
+
+/**
+ * Computes Signup columns K–P strictly from independent backend systems:
+ * - K (`Program Enrolled`) strictly from System A (Class A/B match)
+ * - L–P (`Coupon Applied`, `Coupon Code`, `Access Package`, `Enrollment Method`, `LMS Access Status`)
+ *   strictly from effective System B entitlements across Coupon + PIN + Manual.
+ */
+async function buildSignupTrackingExtra(user, { programResult = null, existingRowData = [], columnMap = [] } = {}) {
+  const [effective, latestAttempt] = await Promise.all([
+    resolveEffectiveStudentAccess(user._id),
+    CouponRedemption.findOne({ studentId: user._id }).sort({ createdAt: -1 }).lean(),
+  ]);
+
+  let programEnrolled = user.programEnrolled || '';
+  if (programResult?.checked) {
+    programEnrolled = programResult.programEnrolled;
+  } else if (!programEnrolled) {
+    programEnrolled = 'Not Enrolled';
+  }
+
+  const matchedClass = programResult?.checked
+    ? programResult.matchedClass || ''
+    : user.programEnrolledClass || '';
+  const enrollmentCategory =
+    matchedClass === 'Class A'
+      ? 'Category A'
+      : matchedClass === 'Class B'
+      ? 'Category B'
+      : user.fullLmsCouponApproved
+      ? 'Admin Approved'
+      : 'Not Enrolled';
+
+  const latestCoupon = effective.latestCouponEntitlement;
+  let couponApplied = '';
+  let couponCode = '';
+  let couponRedemptionStatus = 'Not Redeemed';
+
+  if (latestCoupon) {
+    const tierDef = latestCoupon.packageTier ? resolveCouponTierByInput(latestCoupon.packageTier) : null;
+    couponApplied = tierDef?.label || latestCoupon.packageName || '';
+    couponCode = latestCoupon.couponCode || '';
+    couponRedemptionStatus = 'Redeemed';
+  } else if (latestAttempt?.status === 'redeemed') {
+    couponApplied = latestAttempt.couponPackageLabel || '';
+    couponCode = latestAttempt.couponCode || '';
+    couponRedemptionStatus = 'Redeemed';
+  } else if (latestAttempt?.status === 'not_eligible') {
+    couponRedemptionStatus = 'Not Eligible';
+  } else if (latestAttempt?.status === 'invalid') {
+    couponRedemptionStatus = 'Invalid';
+  }
+
+  // Never overwrite existing non-empty sheet coupon tracking with blank if no DB coupon history yet
+  const couponAppliedIdx = columnMap.findIndex((k) => k === 'Coupon Applied');
+  const couponCodeIdx = columnMap.findIndex((k) => k === 'Coupon Code');
+  if (!couponApplied && couponAppliedIdx !== -1 && existingRowData[couponAppliedIdx]) {
+    couponApplied = String(existingRowData[couponAppliedIdx]).trim();
+  }
+  if (!couponCode && couponCodeIdx !== -1 && existingRowData[couponCodeIdx]) {
+    couponCode = String(existingRowData[couponCodeIdx]).trim();
+  }
+
+  const sourceParts = [];
+  if (matchedClass) sourceParts.push(`External ${matchedClass}`);
+  if (effective.effectiveEnrollmentMethod) sourceParts.push(effective.effectiveEnrollmentMethod);
+
+  return {
+    programEnrolled,
+    couponApplied,
+    couponCode,
+    accessPackage: effective.effectiveAccessPackage || '',
+    enrollmentMethod: effective.effectiveEnrollmentMethod || '',
+    lmsAccessStatus: effective.effectiveAccessStatus || '',
+    enrollmentCategory,
+    enrollmentSource: sourceParts.join(' + '),
+    couponRedemptionStatus,
+  };
+}
+
+/**
+ * Builds targeted range update entries for a Signup row, preserving any existing
+ * spreadsheet `=IF(...)` formula in the Program Enrolled column while keeping
+ * RAW encoding on all backend-controlled data cells.
+ */
+function buildSignupRowUpdateRequests({
+  targetSheet,
+  rowNumber,
+  headers,
+  columnMap,
+  rowDict,
+  existingRowData = [],
+}) {
+  const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
+  const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
+  const existingKCell = programColIdx !== -1 ? String(existingRowData[programColIdx] ?? '') : '';
+  const hasFormulaInK = existingKCell.startsWith('=');
+
+  if (!hasFormulaInK) {
+    if (rowsEqualShallow(existingRowData, updatedRow)) return [];
+    return [{ range: `'${targetSheet}'!A${rowNumber}`, values: [updatedRow] }];
+  }
+
+  // Preserve the existing formula cell at `programColIdx` by splitting into left & right spans
+  const requests = [];
+  if (programColIdx > 0) {
+    const leftExisting = existingRowData.slice(0, programColIdx);
+    const leftNext = updatedRow.slice(0, programColIdx);
+    if (!rowsEqualShallow(leftExisting, leftNext)) {
+      const endCol = columnIndexToA1(programColIdx - 1);
+      requests.push({
+        range: `'${targetSheet}'!A${rowNumber}:${endCol}${rowNumber}`,
+        values: [leftNext],
+      });
+    }
+  }
+  if (programColIdx + 1 < updatedRow.length) {
+    const startCol = columnIndexToA1(programColIdx + 1);
+    const rightExisting = existingRowData.slice(programColIdx + 1);
+    const rightNext = updatedRow.slice(programColIdx + 1);
+    if (!rowsEqualShallow(rightExisting, rightNext)) {
+      requests.push({
+        range: `'${targetSheet}'!${startCol}${rowNumber}`,
+        values: [rightNext],
+      });
+    }
+  }
+  return requests;
+}
 
 function buildSignupColumnMap(headers = []) {
   return headers.map((col) => {
@@ -1592,7 +1874,9 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
     const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
     const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
 
-    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`);
+    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`, {
+      valueRenderOption: 'FORMULA',
+    });
     const existingRows = dataRes.data.values || [];
 
     const learnerIdStr = String(user._id || user.id || '').trim();
@@ -1612,18 +1896,45 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
       }
     }
 
-    const rowDict = prepareSignupSpreadsheetRow(user);
     const existingRowData = targetRowIndex > 0 ? existingRows[targetRowIndex - 2] || [] : [];
+
+    // Independent System A lookup (Class A / Class B read-only check). Never blocks if roster lookup errors.
+    let programResult = null;
+    try {
+      programResult = await verifyExternalProgramEnrollment({
+        email: user.email,
+        vendorSpreadsheetId: options.vendorSpreadsheetId,
+        sheetsClient: options.vendorSheetsClient || sheets,
+        snapshot: options.vendorSnapshot || null,
+      });
+    } catch (programErr) {
+      console.warn('[sheets-signup] Vendor Class A/B check skipped:', programErr.message);
+    }
+
+    const extraFields = await buildSignupTrackingExtra(user, {
+      programResult,
+      existingRowData,
+      columnMap,
+    });
+    const rowDict = prepareSignupSpreadsheetRow(user, extraFields);
     let action = 'unchanged';
 
     if (targetRowIndex > 0) {
-      const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
-      if (!rowsEqualShallow(existingRowData, updatedRow)) {
-        await sheets.spreadsheets.values.update({
+      const updateRequests = buildSignupRowUpdateRequests({
+        targetSheet,
+        rowNumber: targetRowIndex,
+        headers,
+        columnMap,
+        rowDict,
+        existingRowData,
+      });
+      if (updateRequests.length > 0) {
+        await sheets.spreadsheets.values.batchUpdate({
           spreadsheetId,
-          range: `'${targetSheet}'!A${targetRowIndex}`,
-          valueInputOption: 'RAW',
-          requestBody: { values: [updatedRow] },
+          requestBody: {
+            valueInputOption: 'RAW',
+            data: updateRequests,
+          },
         });
         action = 'updated';
       }
@@ -1652,7 +1963,17 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
       googleSheetsSignupSyncedAt: syncedAt,
       googleSheetsSignupSyncError: '',
       googleSheetsSignupTabName: targetSheet,
+      signupAccessSyncPending: false,
+      signupAccessSyncError: '',
+      signupAccessSyncedAt: syncedAt,
     };
+    if (programResult?.checked) {
+      updateDoc.programEnrolled = programResult.programEnrolled;
+      updateDoc.programEnrolledClass = programResult.matchedClass || '';
+      updateDoc.programEnrolledCheckedAt = syncedAt;
+    } else if (!user.programEnrolled) {
+      updateDoc.programEnrolled = extraFields.programEnrolled;
+    }
     if (targetRowIndex > 0) {
       updateDoc.googleSheetsSignupRowIndex = targetRowIndex;
     }
@@ -1668,6 +1989,8 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
       sheet: targetSheet,
       rowIndex: targetRowIndex,
       spreadsheetId,
+      programEnrolled: extraFields.programEnrolled,
+      tracking: extraFields,
     };
   } catch (err) {
     const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
@@ -1677,10 +2000,14 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
       await User.findByIdAndUpdate(user._id, {
         googleSheetsSignupSyncStatus: 'failed',
         googleSheetsSignupSyncError: errorMsg,
+        signupAccessSyncPending: true,
+        signupAccessSyncError: errorMsg,
       });
       if (typeof user === 'object') {
         user.googleSheetsSignupSyncStatus = 'failed';
         user.googleSheetsSignupSyncError = errorMsg;
+        user.signupAccessSyncPending = true;
+        user.signupAccessSyncError = errorMsg;
       }
     } catch (saveErr) {
       console.error('[sheets-signup] Failed to persist signup sync error:', saveErr.message);
@@ -1710,7 +2037,10 @@ async function backfillHistoricalSignups(options = {}) {
     email: { $not: /@deleted\.local$/i },
   };
   if (options.onlyPending) {
-    query.googleSheetsSignupSyncStatus = { $ne: 'synced' };
+    query.$or = [
+      { googleSheetsSignupSyncStatus: { $ne: 'synced' } },
+      { signupAccessSyncPending: true },
+    ];
   }
 
   try {
@@ -1724,7 +2054,9 @@ async function backfillHistoricalSignups(options = {}) {
     const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
     const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
 
-    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`);
+    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`, {
+      valueRenderOption: 'FORMULA',
+    });
     const existingRows = dataRes.data.values || [];
 
     const rowMapByUserId = new Map();
@@ -1737,6 +2069,18 @@ async function backfillHistoricalSignups(options = {}) {
       const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
       if (rowUserId && !rowMapByUserId.has(rowUserId)) rowMapByUserId.set(rowUserId, sheetRowNumber);
       if (rowEmail && !rowMapByEmail.has(rowEmail)) rowMapByEmail.set(rowEmail, sheetRowNumber);
+    }
+
+    let vendorSnapshot = options.vendorSnapshot || null;
+    if (!vendorSnapshot && !options.skipVendorCheck) {
+      try {
+        vendorSnapshot = await fetchVendorChecklistSnapshot({
+          spreadsheetId: options.vendorSpreadsheetId,
+          sheetsClient: options.vendorSheetsClient || sheets,
+        });
+      } catch (snapErr) {
+        console.warn('[sheets-signup] Vendor snapshot unavailable during batch sync:', snapErr.message);
+      }
     }
 
     const students = await User.find(query).sort({ createdAt: 1, _id: 1 }).lean();
@@ -1764,24 +2108,42 @@ async function backfillHistoricalSignups(options = {}) {
         (learnerEmailStr && rowMapByEmail.get(learnerEmailStr)) ||
         null;
 
-      const rowDict = prepareSignupSpreadsheetRow(student);
+      const existingRowData = existingRowIdx ? existingRows[existingRowIdx - 2] || [] : [];
+
+      const programResult = vendorSnapshot
+        ? await verifyExternalProgramEnrollment({
+            email: student.email,
+            snapshot: vendorSnapshot,
+          })
+        : null;
+
+      const extraFields = await buildSignupTrackingExtra(student, {
+        programResult,
+        existingRowData,
+        columnMap,
+      });
+
+      const rowDict = prepareSignupSpreadsheetRow(student, extraFields);
 
       if (existingRowIdx) {
-        const existingRowData = existingRows[existingRowIdx - 2] || [];
-        const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
-        if (rowsEqualShallow(existingRowData, updatedRow)) {
-          unchangedLearnerMeta.push({ student, rowIndex: existingRowIdx });
+        const rowUpdateRequests = buildSignupRowUpdateRequests({
+          targetSheet,
+          rowNumber: existingRowIdx,
+          headers,
+          columnMap,
+          rowDict,
+          existingRowData,
+        });
+        if (rowUpdateRequests.length === 0) {
+          unchangedLearnerMeta.push({ student, rowIndex: existingRowIdx, programResult });
         } else {
-          batchUpdates.push({
-            range: `'${targetSheet}'!A${existingRowIdx}`,
-            values: [updatedRow],
-          });
-          updateLearnerMeta.push({ student, rowIndex: existingRowIdx });
+          batchUpdates.push(...rowUpdateRequests);
+          updateLearnerMeta.push({ student, rowIndex: existingRowIdx, programResult });
         }
       } else {
         const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
         newRowsToAppend.push(newRow);
-        appendLearnerMeta.push({ student });
+        appendLearnerMeta.push({ student, programResult });
       }
     }
 
@@ -1801,13 +2163,22 @@ async function backfillHistoricalSignups(options = {}) {
     }
 
     for (const item of [...updateLearnerMeta, ...unchangedLearnerMeta]) {
-      await User.findByIdAndUpdate(item.student._id, {
+      const updateFields = {
         googleSheetsSignupSyncStatus: 'synced',
         googleSheetsSignupSyncedAt: now,
         googleSheetsSignupSyncError: '',
         googleSheetsSignupRowIndex: item.rowIndex,
         googleSheetsSignupTabName: targetSheet,
-      });
+        signupAccessSyncPending: false,
+        signupAccessSyncError: '',
+        signupAccessSyncedAt: now,
+      };
+      if (item.programResult?.checked) {
+        updateFields.programEnrolled = item.programResult.programEnrolled;
+        updateFields.programEnrolledClass = item.programResult.matchedClass || '';
+        updateFields.programEnrolledCheckedAt = now;
+      }
+      await User.findByIdAndUpdate(item.student._id, updateFields);
     }
 
     // Append missing student signups in chunks
@@ -1831,13 +2202,23 @@ async function backfillHistoricalSignups(options = {}) {
       const chunkStartRow = rowMatch ? parseInt(rowMatch[1], 10) : nextAppendRow + appendedOffset;
 
       for (let j = 0; j < metaChunk.length; j++) {
-        await User.findByIdAndUpdate(metaChunk[j].student._id, {
+        const item = metaChunk[j];
+        const updateFields = {
           googleSheetsSignupSyncStatus: 'synced',
           googleSheetsSignupSyncedAt: now,
           googleSheetsSignupSyncError: '',
           googleSheetsSignupRowIndex: chunkStartRow + j,
           googleSheetsSignupTabName: targetSheet,
-        });
+          signupAccessSyncPending: false,
+          signupAccessSyncError: '',
+          signupAccessSyncedAt: now,
+        };
+        if (item.programResult?.checked) {
+          updateFields.programEnrolled = item.programResult.programEnrolled;
+          updateFields.programEnrolledClass = item.programResult.matchedClass || '';
+          updateFields.programEnrolledCheckedAt = now;
+        }
+        await User.findByIdAndUpdate(item.student._id, updateFields);
       }
       appendedOffset += rowChunk.length;
     }
@@ -1848,7 +2229,7 @@ async function backfillHistoricalSignups(options = {}) {
       sheet: targetSheet,
       total: students.length,
       inserted: newRowsToAppend.length,
-      updated: batchUpdates.length,
+      updated: updateLearnerMeta.length,
       unchanged: unchangedLearnerMeta.length,
       failed: 0,
       errors: [],
@@ -1891,6 +2272,8 @@ module.exports = {
   syncStudentSignupToSheets,
   backfillHistoricalSignups,
   retryFailedSignupSyncs,
+  verifyExternalProgramEnrollment,
+  fetchVendorChecklistSnapshot,
   selectSignupSheet,
   ensureSignupSheetHeaders,
   ensureSheetHeaders,

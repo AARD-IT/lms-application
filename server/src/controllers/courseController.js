@@ -7,7 +7,14 @@ const Enrollment = require('../models/Enrollment');
 const ResourceAccess = require('../models/ResourceAccess');
 const Review = require('../models/Review');
 const { isGrantLive } = require('../services/enrolmentService');
-const { COURSE_ACCESS_STATUS, ACTIVATION_STATUS, PAYMENT_STATUS, USER_ROLES } = require('../constants');
+const { resolveEffectiveStudentAccess } = require('../services/entitlementService');
+const {
+  COURSE_ACCESS_STATUS,
+  ACTIVATION_STATUS,
+  PAYMENT_STATUS,
+  USER_ROLES,
+  RESTRICTED_COURSE_MESSAGE,
+} = require('../constants');
 
 /**
  * Attach lesson counts, this student's completion percentage, dynamic access status,
@@ -30,7 +37,7 @@ async function decorateCourses(courses, student) {
   const hasFullAccess = Boolean(student?.fullAccess);
   const studentId = student?._id || student?.id;
 
-  const [lessonCounts, progressRows, accessRows, materialRows, reviewStats, activation, enrollments] = await Promise.all([
+  const [lessonCounts, progressRows, accessRows, materialRows, reviewStats, activation, enrollments, effectiveAccess] = await Promise.all([
     Lesson.aggregate([
       { $match: { courseId: { $in: courseIds } } },
       { $group: { _id: '$courseId', count: { $sum: 1 } } },
@@ -46,6 +53,7 @@ async function decorateCourses(courses, student) {
     ]),
     studentId ? DeviceActivation.findOne({ studentId }).lean() : null,
     studentId ? Enrollment.find({ studentId, courseId: { $in: courseIds } }).lean() : [],
+    studentId ? resolveEffectiveStudentAccess(student) : Promise.resolve(null),
   ]);
 
   const reviewsByCourse = new Map(reviewStats.map((r) => [String(r._id), r]));
@@ -73,7 +81,11 @@ async function decorateCourses(courses, student) {
     const completed = completedByCourse.get(key) || 0;
     const grant = accessByCourse.get(key);
     const enrollment = enrollmentByCourse.get(key);
-    const isSuspended = Boolean(grant?.suspended) || isActivationRevoked;
+    const isEntitledViaUnifiedSources = Boolean(
+      effectiveAccess && effectiveAccess.allowedCourseIdSet.has(key)
+    );
+    const isExplicitlySuspended = Boolean(grant?.suspended);
+    const isSuspended = isExplicitlySuspended || (isActivationRevoked && !isEntitledViaUnifiedSources);
     const suspensionReason = isSuspended
       ? (grant?.suspensionReason || activation?.revocationReason || '')
       : '';
@@ -91,6 +103,17 @@ async function decorateCourses(courses, student) {
     } else if (hasFullAccess) {
       accessStatus = COURSE_ACCESS_STATUS.ACCESS_GRANTED;
       accessVia = 'full';
+    } else if (isEntitledViaUnifiedSources) {
+      const src = effectiveAccess.courseSourceMap.get(key) || 'grant';
+      accessStatus = COURSE_ACCESS_STATUS.ACCESS_GRANTED;
+      accessVia =
+        src === 'pin'
+          ? 'activation'
+          : src === 'coupon'
+          ? 'coupon'
+          : src === 'enrollment'
+          ? 'enrollment'
+          : 'grant';
     } else if (grant && isGrantLive(grant) && grant.source !== 'package') {
       // Independent Admin manual authorization, Razorpay individual payment, bulk, or free course grant
       accessStatus = COURSE_ACCESS_STATUS.ACCESS_GRANTED;
@@ -142,6 +165,7 @@ async function decorateCourses(courses, student) {
       hasAccess,
       accessStatus,
       accessVia,
+      restrictionMessage: hasAccess ? '' : RESTRICTED_COURSE_MESSAGE,
       isSuspended,
       suspensionReason,
       suspendedAt,

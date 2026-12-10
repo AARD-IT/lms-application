@@ -51,11 +51,16 @@ const enrollmentSchema = new mongoose.Schema(
     couponId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon', default: null },
     couponRedeemed: { type: Boolean, default: false },
     programSnapshot: {
+      couponTier: { type: String, default: '' },
       programName: { type: String, default: '' },
       programDomains: { type: [String], default: [] },
       programBenefits: { type: [String], default: [] },
       grantCourseIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Course' }],
       grantsFullAccess: { type: Boolean, default: false },
+      portalAccess: {
+        jobPortal: { type: Boolean, default: false },
+        projectPortal: { type: Boolean, default: false },
+      },
       hasInternship: { type: Boolean, default: false },
       internshipDurationDays: { type: Number, default: null },
       hasPlacementSupport: { type: Boolean, default: false },

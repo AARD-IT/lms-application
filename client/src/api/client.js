@@ -307,6 +307,8 @@ export const reactivateCourseAccess = (learnerId, courseId) =>
 /** Full Access: every course and material, including courses added later. */
 export const setLearnerFullAccess = (id, enabled) =>
   api.patch(`/admin/learners/${id}/full-access`, { enabled }).then((r) => r.data);
+export const setLearnerFullLmsCouponApproval = (id, approved) =>
+  api.patch(`/admin/learners/${id}/full-lms-coupon-approval`, { approved }).then((r) => r.data);
 /** Limited Access to materials: replaces the set of study materials shared with the learner. */
 export const setLearnerMaterials = (id, resourceIds) =>
   api.put(`/admin/learners/${id}/materials`, { resourceIds }).then((r) => r.data);
@@ -467,14 +469,29 @@ export const enrol = (courseId, method, options = {}) =>
   api.post('/enrollments', { ...(courseId ? { courseId } : {}), method, ...options }).then((r) => r.data);
 export const getMyEnrollments = () => api.get('/enrollments/mine').then((r) => r.data);
 export const validateCoupon = (payload) => api.post('/coupons/validate', payload).then((r) => r.data);
+export const activateWithCoupon = (payload) => api.post('/coupons/activate', payload).then((r) => r.data);
+export const getEligibleCoupons = () => api.get('/coupons/eligible').then((r) => r.data);
 
 // --- admin: coupons ---------------------------------------------------------
 export const getAdminCoupons = (params) => api.get('/admin/coupons', { params }).then((r) => r.data);
+export const getAdminCouponReports = (params) => api.get('/admin/coupons/reports', { params }).then((r) => r.data);
+export const exportAdminCouponReportsCsv = (params) =>
+  api.get('/admin/coupons/reports/export', { params, responseType: 'blob' }).then((r) => r.data);
 export const getAdminCoupon = (id) => api.get(`/admin/coupons/${id}`).then((r) => r.data);
 export const createAdminCoupon = (payload) => api.post('/admin/coupons', payload).then((r) => r.data);
 export const updateAdminCoupon = (id, payload) => api.put(`/admin/coupons/${id}`, payload).then((r) => r.data);
 export const toggleAdminCoupon = (id, payload) => api.patch(`/admin/coupons/${id}`, payload).then((r) => r.data);
 export const deleteAdminCoupon = (id) => api.delete(`/admin/coupons/${id}`).then((r) => r.data);
+
+// --- admin: external payment verification & coupon assignment ---------------
+export const getExternalPayments = (params) =>
+  api.get('/admin/external-payments', { params }).then((r) => r.data);
+export const createExternalPayment = (payload) =>
+  api.post('/admin/external-payments', payload).then((r) => r.data);
+export const verifyExternalPayment = (id, payload) =>
+  api.patch(`/admin/external-payments/${id}/verify`, payload).then((r) => r.data);
+export const assignCouponToExternalPayment = (id, payload) =>
+  api.post(`/admin/external-payments/${id}/assign-coupon`, payload).then((r) => r.data);
 
 // --- upcoming events --------------------------------------------------------
 export const getEvents = (scope = 'upcoming') =>
