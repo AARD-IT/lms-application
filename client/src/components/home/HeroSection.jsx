@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { GraduationCap, LayoutDashboard, LogIn } from 'lucide-react';
+import { CalendarCheck, GraduationCap, LayoutDashboard, LogIn } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useBranding } from '../../context/BrandingContext.jsx';
 import { resolveMediaUrl } from '../../api/client';
@@ -8,6 +8,7 @@ import { safeExternalUrl } from '../../utils/url.js';
 import SmartImg from './SmartImg.jsx';
 import EnquiryModal from './EnquiryModal.jsx';
 import AuthEntryModal from './AuthEntryModal.jsx';
+import ConsultationModal from './ConsultationModal.jsx';
 
 // The Enroll Now form opens by itself shortly after the homepage loads: once
 // per browser session (closing it and coming back to the homepage does not
@@ -29,6 +30,7 @@ export default function HeroSection() {
   const { isAuthenticated } = useAuth();
   const { homepage } = useBranding();
   const [enquiryOpen, setEnquiryOpen] = useState(false);
+  const [consultOpen, setConsultOpen] = useState(false);
   const [authEntryOpen, setAuthEntryOpen] = useState(false);
   const [params, setParams] = useSearchParams();
   const linked = params.get('enroll') === '1';
@@ -113,6 +115,14 @@ export default function HeroSection() {
                 Sign Up / Login
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setConsultOpen(true)}
+              className="aa-hero__cta"
+            >
+              <CalendarCheck size={18} aria-hidden="true" />
+              Enroll for One-to-One Consultation
+            </button>
           </div>
         </div>
       </div>
@@ -128,6 +138,7 @@ export default function HeroSection() {
       </div>
 
       <EnquiryModal open={enquiryOpen} onClose={() => setEnquiryOpen(false)} />
+      <ConsultationModal open={consultOpen} onClose={() => setConsultOpen(false)} />
       <AuthEntryModal open={authEntryOpen} onClose={() => setAuthEntryOpen(false)} />
     </section>
   );
