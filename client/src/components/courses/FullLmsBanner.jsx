@@ -14,6 +14,7 @@ import {
   Tag,
 } from 'lucide-react';
 import Button from '../common/Button.jsx';
+import { formatPrice } from '../../utils/course.js';
 import { FULL_LMS_BENEFITS, FullLmsIllustration } from './FullLmsHighlights.jsx';
 
 const BOTTOM_STRIP_PILLARS = [
@@ -194,7 +195,7 @@ export default function FullLmsBanner({
           aria-label="Program Access and Coupon Activation"
           className="flex flex-col justify-between gap-4 border-t border-[#E2E8F0] bg-[#F1F5F9]/85 p-5 sm:p-6 lg:border-l lg:border-t-0"
         >
-          {/* Card 1: Verified Package Status (No in-LMS checkout or prices) */}
+          {/* Card 1: Full LMS Package Fee & Verified Package Authorization */}
           <div className="rounded-2xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5 shadow-xs space-y-3.5">
             <div className="flex items-start justify-between gap-3 border-b border-[#F1F5F9] pb-3">
               <div className="min-w-0">
@@ -208,6 +209,16 @@ export default function FullLmsBanner({
                   Payments are verified externally through the company&apos;s Razorpay account before an activation coupon is issued.
                 </p>
               </div>
+              {fullLmsPackage?.price != null && (
+                <div className="shrink-0 text-right">
+                  <span className="block text-2xl font-extrabold tracking-tight tabular-nums text-[#101827]">
+                    {formatPrice(fullLmsPackage.price)}
+                  </span>
+                  <span className="block text-[10.5px] font-medium text-[#64748B]">
+                    Full LMS fee
+                  </span>
+                </div>
+              )}
             </div>
 
             {activePackageLabel ? (

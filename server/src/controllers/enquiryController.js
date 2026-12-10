@@ -1,8 +1,15 @@
 const mongoose = require('mongoose');
+const { google } = require('googleapis');
 const Enquiry = require('../models/Enquiry');
 const settingsService = require('../services/settingsService');
 const sheets = require('../services/googleSheetsService');
+const { getAuthClient } = require('../services/learnerSheetsSyncService');
 const { notifyAdmins } = require('../services/notificationService');
+
+const CONSULTATION_SPREADSHEET_ID =
+  process.env.GOOGLE_CONSULTATION_SPREADSHEET_ID || '1IadH214m7jJCgGQyyJ_LbxwOyKRntTJuFd89ssoC3Gc';
+const CONSULTATION_TAB_GID = Number(process.env.GOOGLE_CONSULTATION_TAB_GID || 1885782840);
+const verifiedScriptTargets = new Map();
 
 /**
  * The homepage "Enroll Now" form.
@@ -205,6 +212,219 @@ async function listAll(req, res, next) {
   }
 }
 
+async function appendConsultationViaServiceAccount(enquiry, sheetsClientOverride = null) {
+  const sheetsApi =
+    sheetsClientOverride || google.sheets({ version: 'v4', auth: getAuthClient() });
+
+  const meta = await sheetsApi.spreadsheets.get({
+    spreadsheetId: CONSULTATION_SPREADSHEET_ID,
+    fields: 'sheets.properties',
+  });
+  const tabs = meta.data?.sheets || [];
+  const targetTab =
+    tabs.find((t) => Number(t.properties?.sheetId) === CONSULTATION_TAB_GID) ||
+    tabs.find((t) => String(t.properties?.title || '').trim().toLowerCase() === 'lms_enquiries') ||
+    tabs[0];
+
+  if (!targetTab?.properties?.title) {
+    throw new Error('Target consultation worksheet tab could not be resolved.');
+  }
+
+  const tabTitle = targetTab.properties.title;
+  const headerRes = await sheetsApi.spreadsheets.values.get({
+    spreadsheetId: CONSULTATION_SPREADSHEET_ID,
+    range: `'${tabTitle}'!1:1`,
+  });
+  let headers = headerRes.data?.values?.[0] || [];
+  if (!headers.length) {
+    headers = [...SHEET_HEADERS];
+    await sheetsApi.spreadsheets.values.update({
+      spreadsheetId: CONSULTATION_SPREADSHEET_ID,
+      range: `'${tabTitle}'!1:1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [headers] },
+    });
+  }
+
+  const submittedAt = new Date(enquiry.createdAt || Date.now()).toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+
+  const fieldByNorm = {
+    submittedat: submittedAt,
+    name: enquiry.name,
+    email: enquiry.email,
+    phone: enquiry.phone,
+    program: enquiry.program || 'One-to-One Consultation',
+    location: enquiry.city,
+    city: enquiry.city,
+    profilesummary: enquiry.message,
+    briefprofilesummary: enquiry.message,
+    summary: enquiry.message,
+    source: enquiry.source || 'one_to_one_consultation',
+    enquiryid: String(enquiry._id),
+    status: enquiry.careerStatus,
+    designation: enquiry.designation || '',
+    alternatenumber: enquiry.alternatePhone,
+    alternativenumber: enquiry.alternatePhone,
+  };
+
+  const alignedRow = headers.map((h) => {
+    const norm = String(h || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+    return Object.prototype.hasOwnProperty.call(fieldByNorm, norm) ? fieldByNorm[norm] : '';
+  });
+
+  const appendRes = await sheetsApi.spreadsheets.values.append({
+    spreadsheetId: CONSULTATION_SPREADSHEET_ID,
+    range: `'${tabTitle}'!A:Z`,
+    valueInputOption: 'RAW',
+    insertDataOption: 'INSERT_ROWS',
+    requestBody: { values: [alignedRow] },
+  });
+
+  return {
+    spreadsheetId: CONSULTATION_SPREADSHEET_ID,
+    tabTitle,
+    updatedRange: appendRes.data?.updates?.updatedRange || '',
+  };
+}
+
+/**
+ * Appends a One-to-One Consultation record to LMS_ENQUIRIES in spreadsheet
+ * 1IadH214m7jJCgGQyyJ_LbxwOyKRntTJuFd89ssoC3Gc. Prefers the configured
+ * Apps Script web app when verified for that target workbook, and falls back
+ * to the backend Google Service Account API.
+ */
+async function appendConsultationToGoogleSheet(enquiry, sheetsClientOverride = null) {
+  if (sheetsClientOverride) {
+    return appendConsultationViaServiceAccount(enquiry, sheetsClientOverride);
+  }
+
+  let scriptError = null;
+  try {
+    const { integrations } = await settingsService.get();
+    if (integrations?.googleSheetEnabled && integrations?.googleSheetWebAppUrl) {
+      const targetTabName = integrations.googleSheetTab || 'LMS_ENQUIRIES';
+      const cacheKey = `${integrations.googleSheetWebAppUrl}::${targetTabName}`;
+      let matchesTarget = verifiedScriptTargets.get(cacheKey);
+      if (matchesTarget === undefined) {
+        const probe = await sheets.testConnection(
+          { ...integrations, googleSheetTab: targetTabName },
+          SHEET_HEADERS
+        );
+        matchesTarget = Boolean(probe?.url && String(probe.url).includes(CONSULTATION_SPREADSHEET_ID));
+        verifiedScriptTargets.set(cacheKey, matchesTarget);
+      }
+
+      if (matchesTarget) {
+        await sheets.appendRow(
+          { ...integrations, googleSheetTab: targetTabName },
+          SHEET_HEADERS,
+          sheetRow(enquiry)
+        );
+        return {
+          spreadsheetId: CONSULTATION_SPREADSHEET_ID,
+          tabTitle: targetTabName,
+          via: 'apps_script',
+        };
+      }
+    }
+  } catch (err) {
+    scriptError = err;
+  }
+
+  try {
+    return await appendConsultationViaServiceAccount(enquiry);
+  } catch (saErr) {
+    throw scriptError || saErr;
+  }
+}
+
+/** POST /api/consultations — public One-to-One Consultation booking synced to Google Sheets. */
+async function createConsultation(req, res, next) {
+  try {
+    if (String(req.body?.website || '').trim()) {
+      return res.status(201).json({
+        success: true,
+        message: 'Your consultation request has been submitted successfully. Our team will contact you within 24 hours.',
+      });
+    }
+
+    if (rateLimited(clientKey(req))) {
+      return res.status(429).json({ error: 'Unable to submit your request right now. Please try again.' });
+    }
+
+    const { fields, error } = readForm({ ...req.body, program: 'One-to-One Consultation' });
+    if (error) return res.status(400).json({ error });
+
+    const duplicateCutoff = new Date(Date.now() - 60 * 1000);
+    const existingRecent = await Enquiry.findOne({
+      email: fields.email,
+      phone: fields.phone,
+      source: 'one_to_one_consultation',
+      sheetStatus: 'synced',
+      createdAt: { $gte: duplicateCutoff },
+    }).lean();
+
+    if (existingRecent) {
+      return res.status(200).json({
+        success: true,
+        duplicate: true,
+        id: existingRecent._id,
+        message: 'Your consultation request has been submitted successfully. Our team will contact you within 24 hours.',
+      });
+    }
+
+    const enquiry = await Enquiry.create({
+      ...fields,
+      program: 'One-to-One Consultation',
+      source: 'one_to_one_consultation',
+      userId: req.user?._id,
+      sheetStatus: 'pending',
+    });
+
+    try {
+      const sheetsClient = req.app?.get?.('consultationSheetsClient') || null;
+      await appendConsultationToGoogleSheet(enquiry, sheetsClient);
+      enquiry.sheetStatus = 'synced';
+      enquiry.sheetError = '';
+      enquiry.sheetSyncedAt = new Date();
+      await enquiry.save();
+    } catch (sheetErr) {
+      console.error('[consultation] Google Sheets append failed:', sheetErr?.message || sheetErr);
+      enquiry.sheetStatus = 'failed';
+      enquiry.sheetError = String(sheetErr?.message || 'Google Sheets append failed').slice(0, 500);
+      await enquiry.save().catch(() => {});
+      return res.status(502).json({
+        error: 'Unable to submit your request right now. Please try again.',
+      });
+    }
+
+    res.status(201).json({
+      success: true,
+      id: enquiry._id,
+      message: 'Your consultation request has been submitted successfully. Our team will contact you within 24 hours.',
+    });
+
+    await notifyAdmins(
+      {
+        type: 'enquiry',
+        title: `One-to-One Consultation request from ${enquiry.name}`,
+        message: `${enquiry.name} (${enquiry.email}, ${enquiry.phone}) — ${enquiry.city || 'Location not shared'}.`,
+        link: `/admin/enquiries?open=${enquiry._id}`,
+      },
+      'newEnquiry'
+    );
+  } catch (err) {
+    next(err);
+  }
+}
+
 /** POST /api/admin/enquiries/:id/sync — retry one. */
 async function resync(req, res, next) {
   try {
@@ -213,7 +433,21 @@ async function resync(req, res, next) {
     if (!enquiry) return res.status(404).json({ error: 'Enquiry not found' });
     if (enquiry.sheetStatus === 'synced') return res.json(enquiry);
 
-    await syncToSheet(enquiry);
+    if (enquiry.source === 'one_to_one_consultation') {
+      try {
+        await appendConsultationToGoogleSheet(enquiry);
+        enquiry.sheetStatus = 'synced';
+        enquiry.sheetError = '';
+        enquiry.sheetSyncedAt = new Date();
+        await enquiry.save();
+      } catch (err) {
+        enquiry.sheetStatus = 'failed';
+        enquiry.sheetError = String(err.message || 'Unknown error').slice(0, 500);
+        await enquiry.save();
+      }
+    } else {
+      await syncToSheet(enquiry);
+    }
     if (enquiry.sheetStatus === 'failed') return res.status(502).json({ error: enquiry.sheetError, enquiry });
     res.json(enquiry);
   } catch (err) {
@@ -227,7 +461,25 @@ async function resyncAll(_req, res, next) {
     const pending = await Enquiry.find({ sheetStatus: { $in: ['pending', 'failed', 'skipped'] } }).sort({ createdAt: 1 }).limit(200);
     let synced = 0;
     for (const enquiry of pending) {
-      await syncToSheet(enquiry);
+      if (enquiry.source === 'one_to_one_consultation') {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          await appendConsultationToGoogleSheet(enquiry);
+          enquiry.sheetStatus = 'synced';
+          enquiry.sheetError = '';
+          enquiry.sheetSyncedAt = new Date();
+          // eslint-disable-next-line no-await-in-loop
+          await enquiry.save();
+        } catch (err) {
+          enquiry.sheetStatus = 'failed';
+          enquiry.sheetError = String(err.message || 'Unknown error').slice(0, 500);
+          // eslint-disable-next-line no-await-in-loop
+          await enquiry.save();
+        }
+      } else {
+        // eslint-disable-next-line no-await-in-loop
+        await syncToSheet(enquiry);
+      }
       if (enquiry.sheetStatus === 'synced') synced += 1;
       // One failure (sheet unshared, API off) will fail the rest the same way.
       else if (enquiry.sheetStatus === 'failed') {
@@ -260,4 +512,16 @@ function options(_req, res) {
   res.json({ careerStatuses: Enquiry.CAREER_STATUSES, program: DEFAULT_PROGRAM });
 }
 
-module.exports = { create, options, listAll, resync, resyncAll, testSheet, SHEET_HEADERS };
+module.exports = {
+  create,
+  createConsultation,
+  appendConsultationToGoogleSheet,
+  CONSULTATION_SPREADSHEET_ID,
+  CONSULTATION_TAB_GID,
+  options,
+  listAll,
+  resync,
+  resyncAll,
+  testSheet,
+  SHEET_HEADERS,
+};

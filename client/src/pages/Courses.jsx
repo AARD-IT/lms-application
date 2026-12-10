@@ -20,6 +20,7 @@ import { useAuth } from '../context/AuthContext.jsx';
 import useCourses from '../hooks/useCourses.js';
 import useWishlist from '../hooks/useWishlist.js';
 import { activateWithCoupon, getActivationStatus, getEligibleCoupons, getPackages, toErrorMessage } from '../api/client.js';
+import { formatPrice } from '../utils/course.js';
 import Modal from '../components/common/Modal.jsx';
 import FullLmsBanner from '../components/courses/FullLmsBanner.jsx';
 
@@ -495,9 +496,11 @@ export default function Courses() {
                           {pkgCourses.length} {pkgCourses.length === 1 ? 'Course' : 'Courses'}
                         </span>
                       </div>
-                      <span className="rounded-lg bg-[#4361EE]/10 px-2.5 py-1 text-[11px] font-bold text-[#4361EE]">
-                        Coupon Access
-                      </span>
+                      <div className="text-right">
+                        <span className="block text-lg font-extrabold tabular-nums text-[#101827]">
+                          {formatPrice(pkg.price)}
+                        </span>
+                      </div>
                     </div>
 
                     <h3 className="mt-3 text-lg font-bold text-[#101827]">{pkg.name}</h3>
