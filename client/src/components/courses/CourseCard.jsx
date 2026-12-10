@@ -202,6 +202,25 @@ export default function CourseCard({
           )}
         </div>
 
+        {/* Inline Restricted Course Notice for locked courses */}
+        {status === COURSE_ACCESS_STATUS.LOCKED && !isEnrolled && (
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200/80 bg-amber-50/75 px-2.5 py-2 text-[11.5px] text-amber-900">
+            <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="font-medium leading-snug">
+                {course.restrictionMessage || 'Upgrade your learning package to access this course.'}
+              </p>
+              <Link
+                to="/courses?tab=packages"
+                className="inline-flex items-center gap-1 font-semibold text-[#4361EE] hover:underline"
+              >
+                <span>Upgrade Package</span>
+                <ArrowRight className="h-3 w-3" aria-hidden="true" />
+              </Link>
+            </div>
+          </div>
+        )}
+
         {/* Applied Coupon Pill */}
         {appliedCoupon && status === COURSE_ACCESS_STATUS.LOCKED && !isEnrolled && (
           <div className="mt-3 flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800">

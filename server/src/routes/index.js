@@ -76,12 +76,22 @@ router.get('/packages/:id', packageController.getPackage);
 
 // --- coupons ---
 router.post('/coupons/validate', optionalAuth, couponController.validateCoupon);
+router.post('/coupons/activate', requireAuth, couponController.activateWithCoupon);
+router.get('/coupons/eligible', requireAuth, couponController.getEligibleCoupons);
+router.get('/admin/coupons/reports', ...staff, couponController.getCouponReports);
+router.get('/admin/coupons/reports/export', ...staff, couponController.exportCouponReportsCsv);
 router.get('/admin/coupons', ...staff, couponController.listCoupons);
 router.get('/admin/coupons/:id', ...staff, couponController.getCoupon);
 router.post('/admin/coupons', ...superAdmin, couponController.createCoupon);
 router.put('/admin/coupons/:id', ...superAdmin, couponController.updateCoupon);
 router.patch('/admin/coupons/:id', ...superAdmin, couponController.toggleCoupon);
 router.delete('/admin/coupons/:id', ...superAdmin, couponController.deleteCoupon);
+
+// --- admin external payment verification & coupon assignment ---
+router.get('/admin/external-payments', ...staff, couponController.listExternalPayments);
+router.post('/admin/external-payments', ...superAdmin, couponController.createExternalPayment);
+router.patch('/admin/external-payments/:id/verify', ...superAdmin, couponController.verifyExternalPayment);
+router.post('/admin/external-payments/:id/assign-coupon', ...superAdmin, couponController.assignCouponToExternalPayment);
 
 // --- legacy activation route rejection ---
 router.all(['/activation', '/activation/*', '/admin/activations', '/admin/activations/*'], (_req, res) => {
@@ -135,6 +145,7 @@ router.patch('/admin/learners/:id/status', ...superAdmin, learnerController.setL
 router.delete('/admin/learners/:id', ...superAdmin, learnerController.deleteLearner);
 // Full Access (every course, now and later) and Limited Access to selected materials.
 router.patch('/admin/learners/:id/full-access', ...superAdmin, learnerController.setLearnerFullAccess);
+router.patch('/admin/learners/:id/full-lms-coupon-approval', ...superAdmin, learnerController.setFullLmsCouponApproval);
 router.put('/admin/learners/:id/materials', ...superAdmin, learnerController.setLearnerMaterials);
 router.post('/admin/learners/:id/enrol', ...superAdmin, learnerController.enrolLearner);
 router.delete('/admin/learners/:id/enrol/:courseId', ...superAdmin, learnerController.unenrolLearner);

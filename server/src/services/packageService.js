@@ -2,7 +2,7 @@ const Package = require('../models/Package');
 const Course = require('../models/Course');
 const CourseAccess = require('../models/CourseAccess');
 const DeviceActivation = require('../models/DeviceActivation');
-const { FIXED_PIN_CATEGORIES, resolveCategoryByInput } = require('../constants');
+const { FIXED_PIN_CATEGORIES, COUPON_PACKAGE_TIERS, resolveCategoryByInput, resolveCouponTierByInput } = require('../constants');
 
 /**
  * Predefined package definitions matching Class A / Class B / Full LMS requirements:
@@ -351,6 +351,44 @@ async function resolveCoursesForCategory(categoryOrIdentifier) {
 }
 
 /**
+ * Dynamically resolves published database courses for a coupon package tier:
+ * - basic_lms: Python, Power BI, SQL
+ * - partial_lms: Python, Power BI, SQL, Statistics, Workshop
+ * - full_lms: Python, Power BI, SQL, Statistics, Workshop, Data Science, Generative AI
+ * (Job Portal and Project Portal remain restricted for all three coupon tiers.)
+ */
+async function resolveCoursesForCouponTier(tierInput) {
+  const tierDef = resolveCouponTierByInput(tierInput);
+  if (!tierDef) return [];
+
+  const allCourses = await Course.find({ published: { $ne: false } }).select(
+    '_id title slug category price thumbnail'
+  );
+
+  return allCourses.filter((course) => {
+    const titleLower = String(course.title || '').toLowerCase();
+    const slugLower = String(course.slug || '').toLowerCase();
+    const has = (kw) => titleLower.includes(kw) || slugLower.includes(kw);
+
+    const isCore = has('python') || has('power bi') || has('power-bi') || has('sql');
+    const isIntermediate = has('statistics') || has('workshop') || has('professional skills');
+    const isAdvanced =
+      has('data science') || has('data-science') || has('generative ai') || has('generative-ai');
+
+    if (tierDef.key === COUPON_PACKAGE_TIERS.basic_lms.key) {
+      return isCore && !isIntermediate && !isAdvanced;
+    }
+    if (tierDef.key === COUPON_PACKAGE_TIERS.partial_lms.key) {
+      return (isCore || isIntermediate) && !isAdvanced;
+    }
+    if (tierDef.key === COUPON_PACKAGE_TIERS.full_lms.key) {
+      return isCore || isIntermediate || isAdvanced;
+    }
+    return false;
+  });
+}
+
+/**
  * Admin updates package course inclusions.
  * Fixed 3-category packages (Category A/B/C) are protected from silent modification.
  */
@@ -390,6 +428,7 @@ module.exports = {
   getPackageByIdOrIdentifier,
   resolveCoursesForPackage,
   resolveCoursesForCategory,
+  resolveCoursesForCouponTier,
   updatePackageCourses,
   DEFAULT_PACKAGE_DEFINITIONS,
 };

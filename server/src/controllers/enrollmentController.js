@@ -32,6 +32,8 @@ async function enrol(req, res, next) {
       let finalAmount = originalAmount;
       let discountAmount = 0;
       let appliedCoupon = '';
+      let appliedCouponDoc = null;
+      let appliedCandidateState = null;
       let programSnapshot = undefined;
       let resolvedPackageName = pkg.name;
 
@@ -48,11 +50,23 @@ async function enrol(req, res, next) {
           finalAmount = disc.finalAmount;
           discountAmount = disc.discountAmount;
           appliedCoupon = disc.code;
-          programSnapshot = couponService.extractProgramSnapshot(disc.coupon);
+          appliedCouponDoc = disc.coupon;
+          appliedCandidateState = disc.candidateState || null;
+          programSnapshot = couponService.extractProgramSnapshot(disc.coupon, disc.resolvedTierCourses);
           if (programSnapshot?.programName) {
             resolvedPackageName = programSnapshot.programName;
           }
         } catch (couponErr) {
+          couponService
+            .recordCouponAttempt({
+              student: req.user,
+              coupon: couponErr.coupon || null,
+              code: couponCode,
+              candidateState: couponErr.candidateState || null,
+              status: couponErr.auditStatus || 'not_eligible',
+              reason: couponErr.message,
+            })
+            .catch(() => {});
           return res.status(400).json({ error: couponErr.message, code: couponErr.code || 'INVALID_COUPON' });
         }
       }
@@ -112,6 +126,24 @@ async function enrol(req, res, next) {
       if (isFree) {
         const { granted } = await markPaymentSuccessful(enrollment, { note: 'Free / 100% discounted package enrolment' });
         return res.status(201).json({ ...enrollment.toJSON(), granted });
+      }
+
+      if (appliedCoupon) {
+        await couponService
+          .recordCouponAttempt({
+            student: req.user,
+            coupon: appliedCouponDoc,
+            code: appliedCoupon,
+            candidateState: appliedCandidateState,
+            status: 'pending',
+            originalAmount,
+            discountApplied: discountAmount,
+            finalAmount,
+            paymentReference: enrollment.transactionId,
+            enrollmentId: enrollment._id,
+            reason: `Checkout started (${resolvedMethod}) — awaiting payment confirmation`,
+          })
+          .catch(() => {});
       }
 
       await notifyUser(studentId, {

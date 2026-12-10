@@ -42,6 +42,7 @@ import {
   reactivateCourseAccess,
   resetUserPassword,
   setLearnerFullAccess,
+  setLearnerFullLmsCouponApproval,
   setLearnerMaterials,
   setLearnerStatus,
   suspendCourseAccess,
@@ -477,6 +478,16 @@ export default function AdminLearnerDetail() {
       enabled
         ? `${learner.name} now has Full Access and has been notified.`
         : `Full Access ended for ${learner.name}.`
+    );
+  };
+
+  const toggleFullLmsCouponApproval = (approved) => {
+    run(
+      'fullCoupon',
+      () => setLearnerFullLmsCouponApproval(learner.id, approved),
+      approved
+        ? `Approved Full LMS coupon eligibility for ${learner.name}.`
+        : `Revoked Full LMS coupon eligibility for ${learner.name}.`
     );
   };
 
@@ -1374,6 +1385,24 @@ export default function AdminLearnerDetail() {
             disabled={!isSuperAdmin || busy === 'full'}
             onChange={toggleFullAccess}
           />
+          <div className="mt-4 border-t border-ink-100 pt-4">
+            <Toggle
+              id="full-lms-coupon-approval"
+              label="Full LMS Coupon Eligibility (Admin Approved)"
+              description={
+                learner.fullLmsCouponApproved
+                  ? `Approved — learner can redeem Full LMS tier coupons. External Enrollment: ${
+                      learner.programEnrolledClass ? `Category ${learner.programEnrolledClass.replace('Class ', '')}` : 'Not Enrolled'
+                    }.`
+                  : `Off — learner cannot apply admin-gated Full LMS coupons unless approved here. External Enrollment: ${
+                      learner.programEnrolledClass ? `Category ${learner.programEnrolledClass.replace('Class ', '')}` : 'Not Enrolled'
+                    }.`
+              }
+              checked={Boolean(learner.fullLmsCouponApproved)}
+              disabled={!isSuperAdmin || busy === 'fullCoupon'}
+              onChange={toggleFullLmsCouponApproval}
+            />
+          </div>
         </Panel>
       )}
 

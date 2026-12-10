@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  BarChart3,
   Calendar,
   CheckCircle2,
+  CreditCard,
+  Download,
   Eye,
+  Lock,
   Pencil,
   Plus,
   Power,
+  RefreshCw,
   Search,
   Tag,
   Trash2,
@@ -14,7 +20,9 @@ import {
 import {
   createAdminCoupon,
   deleteAdminCoupon,
+  exportAdminCouponReportsCsv,
   getAdminCoupon,
+  getAdminCouponReports,
   getAdminCoupons,
   getCourses,
   getPackages,
@@ -25,6 +33,7 @@ import {
 import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
 import Button from '../../components/common/Button.jsx';
 import Modal from '../../components/common/Modal.jsx';
+import ExternalPaymentsPanel from '../../components/admin/ExternalPaymentsPanel.jsx';
 import { useAuth } from '../../context/AuthContext.jsx';
 import {
   EmptyRow,
@@ -43,11 +52,40 @@ import {
 
 const STATUS_META = {
   active: { label: 'Active', tone: 'green' },
+  draft: { label: 'Draft (Price Unset)', tone: 'amber' },
   upcoming: { label: 'Upcoming', tone: 'blue' },
   expired: { label: 'Expired', tone: 'red' },
   exhausted: { label: 'Limit Reached', tone: 'amber' },
   inactive: { label: 'Inactive', tone: 'neutral' },
 };
+
+const CATEGORY_LABELS = {
+  category_a: 'Category A',
+  category_b: 'Category B',
+  admin_approved: 'Admin Approved',
+  all: 'All Learners',
+};
+
+const TIER_CODE_PREFIX = {
+  basic_lms: 'BASIC',
+  partial_lms: 'PARTIAL',
+  full_lms: 'FULL',
+};
+
+function generateDynamicCouponCode(tier = '') {
+  const prefix = TIER_CODE_PREFIX[tier] || 'AA';
+  const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const bytes = new Uint8Array(6);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const suffix = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+  return `${prefix}${suffix}`;
+}
 
 const SCOPE_LABELS = {
   all: 'All Courses & Packages',
@@ -76,8 +114,10 @@ const EMPTY_FORM = {
   pricingMode: 'discount',
   discountType: 'percent',
   discountValue: '',
+  externalPaymentAmount: '',
   fixedFinalPrice: '',
   programOriginalPrice: '',
+  assignedToEmail: '',
   maxDiscountAmount: '',
   minPurchaseAmount: '',
   programName: '',
@@ -85,6 +125,10 @@ const EMPTY_FORM = {
   programBenefitsText: '',
   grantCourseIds: [],
   grantsFullAccess: false,
+  couponTier: '',
+  eligibleCategory: 'all',
+  requiresProgramEnrollment: false,
+  accessDurationDays: '',
   hasInternship: false,
   internshipDurationDays: '',
   hasPlacementSupport: false,
@@ -121,6 +165,18 @@ export default function AdminCoupons() {
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const [activeTab, setActiveTab] = useState('coupons');
+  const [reportsData, setReportsData] = useState(null);
+  const [reportsLoading, setReportsLoading] = useState(false);
+  const [reportFilters, setReportFilters] = useState({
+    search: '',
+    category: '',
+    packageTier: '',
+    status: '',
+    conflictOnly: false,
+  });
+  const [exportingCsv, setExportingCsv] = useState(false);
+
   const [detailModal, setDetailModal] = useState({ open: false, loading: false, coupon: null });
   const [busyId, setBusyId] = useState(null);
 
@@ -149,6 +205,50 @@ export default function AdminCoupons() {
       setCourses(Array.isArray(crs) ? crs : []);
     });
   }, []);
+
+  const loadReports = useCallback(() => {
+    setReportsLoading(true);
+    return getAdminCouponReports({
+      ...(reportFilters.search.trim() ? { search: reportFilters.search.trim() } : {}),
+      ...(reportFilters.category ? { category: reportFilters.category } : {}),
+      ...(reportFilters.packageTier ? { packageTier: reportFilters.packageTier } : {}),
+      ...(reportFilters.status ? { status: reportFilters.status } : {}),
+      ...(reportFilters.conflictOnly ? { conflictOnly: 'true' } : {}),
+    })
+      .then((res) => setReportsData(res))
+      .catch((err) => showError(toErrorMessage(err)))
+      .finally(() => setReportsLoading(false));
+  }, [reportFilters, showError]);
+
+  useEffect(() => {
+    const t = setTimeout(loadReports, 200);
+    return () => clearTimeout(t);
+  }, [loadReports]);
+
+  const handleExportCsv = async () => {
+    setExportingCsv(true);
+    try {
+      const blob = await exportAdminCouponReportsCsv({
+        ...(reportFilters.search.trim() ? { search: reportFilters.search.trim() } : {}),
+        ...(reportFilters.category ? { category: reportFilters.category } : {}),
+        ...(reportFilters.packageTier ? { packageTier: reportFilters.packageTier } : {}),
+        ...(reportFilters.status ? { status: reportFilters.status } : {}),
+        ...(reportFilters.conflictOnly ? { conflictOnly: 'true' } : {}),
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'coupon-redemption-report.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      flash.error(toErrorMessage(err, 'Failed to export report.'));
+    } finally {
+      setExportingCsv(false);
+    }
+  };
 
   const stats = useMemo(() => {
     let active = 0;
@@ -179,8 +279,10 @@ export default function AdminCoupons() {
       pricingMode: coupon.pricingMode || 'discount',
       discountType: coupon.discountType || 'percent',
       discountValue: coupon.discountValue ?? '',
+      externalPaymentAmount: coupon.externalPaymentAmount ?? '',
       fixedFinalPrice: coupon.fixedFinalPrice ?? '',
       programOriginalPrice: coupon.programOriginalPrice ?? '',
+      assignedToEmail: coupon.assignedToEmail || '',
       maxDiscountAmount: coupon.maxDiscountAmount ?? '',
       minPurchaseAmount: coupon.minPurchaseAmount ?? '',
       programName: coupon.programName || '',
@@ -190,6 +292,10 @@ export default function AdminCoupons() {
         ? coupon.grantCourseIds.map((c) => (typeof c === 'object' ? c._id : c))
         : [],
       grantsFullAccess: Boolean(coupon.grantsFullAccess),
+      couponTier: coupon.couponTier || '',
+      eligibleCategory: coupon.eligibleCategory || 'all',
+      requiresProgramEnrollment: Boolean(coupon.requiresProgramEnrollment),
+      accessDurationDays: coupon.accessDurationDays ?? '',
       hasInternship: Boolean(coupon.hasInternship),
       internshipDurationDays: coupon.internshipDurationDays ?? '',
       hasPlacementSupport: Boolean(coupon.hasPlacementSupport),
@@ -221,11 +327,35 @@ export default function AdminCoupons() {
       return;
     }
 
+    const isAccessCoupon = form.pricingMode === 'access_grant';
     const isFixedProgram = form.pricingMode === 'fixed_price';
-    if (isFixedProgram) {
-      const fixedVal = Number(form.fixedFinalPrice);
-      if (form.fixedFinalPrice === '' || !Number.isFinite(fixedVal) || fixedVal < 0) {
-        setFormError('Final payable program price must be 0 or greater.');
+    if (isAccessCoupon) {
+      const hasExtAmt =
+        form.externalPaymentAmount !== '' &&
+        form.externalPaymentAmount !== null &&
+        form.externalPaymentAmount !== undefined;
+      if (hasExtAmt) {
+        const extVal = Number(form.externalPaymentAmount);
+        if (!Number.isFinite(extVal) || extVal < 0) {
+          setFormError('External Razorpay payment amount must be 0 or greater.');
+          return;
+        }
+      } else if (form.couponTier === 'full_lms' && form.active) {
+        setFormError(
+          'Enter the Full LMS external payment amount before activating, or uncheck Coupon Active to save as Draft.'
+        );
+        return;
+      }
+    } else if (isFixedProgram) {
+      const hasFixedPrice = form.fixedFinalPrice !== '' && form.fixedFinalPrice !== null && form.fixedFinalPrice !== undefined;
+      if (hasFixedPrice) {
+        const fixedVal = Number(form.fixedFinalPrice);
+        if (!Number.isFinite(fixedVal) || fixedVal < 0) {
+          setFormError('Final payable program price must be 0 or greater.');
+          return;
+        }
+      } else if (form.active) {
+        setFormError('Enter a final package amount before activating, or uncheck Coupon Active to keep it as Draft.');
         return;
       }
       if (form.hasInternship && form.internshipDurationDays !== '' && Number(form.internshipDurationDays) < 1) {
@@ -252,12 +382,22 @@ export default function AdminCoupons() {
       code: cleanCode,
       description: form.description.trim(),
       pricingMode: form.pricingMode,
+      isAccessCoupon,
       discountType: form.discountType,
-      discountValue: isFixedProgram ? Number(form.discountValue) || 0 : Number(form.discountValue),
-      fixedFinalPrice: isFixedProgram ? Number(form.fixedFinalPrice) : null,
-      programOriginalPrice: form.programOriginalPrice !== '' ? Number(form.programOriginalPrice) : null,
+      discountValue: isAccessCoupon || isFixedProgram ? 0 : Number(form.discountValue),
+      externalPaymentAmount:
+        form.externalPaymentAmount !== '' && form.externalPaymentAmount !== null
+          ? Number(form.externalPaymentAmount)
+          : null,
+      fixedFinalPrice:
+        isFixedProgram && form.fixedFinalPrice !== '' && form.fixedFinalPrice !== null
+          ? Number(form.fixedFinalPrice)
+          : null,
+      programOriginalPrice:
+        !isAccessCoupon && form.programOriginalPrice !== '' ? Number(form.programOriginalPrice) : null,
+      assignedToEmail: form.assignedToEmail.trim().toLowerCase(),
       maxDiscountAmount:
-        !isFixedProgram && form.discountType === 'percent' && form.maxDiscountAmount !== ''
+        !isAccessCoupon && !isFixedProgram && form.discountType === 'percent' && form.maxDiscountAmount !== ''
           ? Number(form.maxDiscountAmount)
           : null,
       minPurchaseAmount: form.minPurchaseAmount !== '' ? Number(form.minPurchaseAmount) : 0,
@@ -272,6 +412,13 @@ export default function AdminCoupons() {
         .filter(Boolean),
       grantCourseIds: form.grantCourseIds,
       grantsFullAccess: Boolean(form.grantsFullAccess),
+      couponTier: form.couponTier || '',
+      eligibleCategory: form.eligibleCategory || 'all',
+      requiresProgramEnrollment: Boolean(form.requiresProgramEnrollment),
+      accessDurationDays:
+        form.accessDurationDays !== '' && form.accessDurationDays != null
+          ? Number(form.accessDurationDays)
+          : null,
       hasInternship: Boolean(form.hasInternship),
       internshipDurationDays:
         form.hasInternship && form.internshipDurationDays !== '' ? Number(form.internshipDurationDays) : null,
@@ -401,6 +548,353 @@ export default function AdminCoupons() {
       {!isSuperAdmin && <ReadOnlyNotice />}
       {flash.node}
 
+      {/* Tabs: Manage Coupons vs External Payment Verification vs Admin Reports & Analytics */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-ink-200 pb-3">
+        <button
+          type="button"
+          onClick={() => setActiveTab('coupons')}
+          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+            activeTab === 'coupons'
+              ? 'bg-[#4361EE] text-white shadow-xs'
+              : 'bg-ink-100 text-ink-700 hover:bg-ink-200'
+          }`}
+        >
+          <Tag className="h-3.5 w-3.5" />
+          Manage Coupons ({coupons.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('payments')}
+          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+            activeTab === 'payments'
+              ? 'bg-[#4361EE] text-white shadow-xs'
+              : 'bg-ink-100 text-ink-700 hover:bg-ink-200'
+          }`}
+        >
+          <CreditCard className="h-3.5 w-3.5" />
+          External Payment Verification
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('reports');
+            loadReports();
+          }}
+          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+            activeTab === 'reports'
+              ? 'bg-[#4361EE] text-white shadow-xs'
+              : 'bg-ink-100 text-ink-700 hover:bg-ink-200'
+          }`}
+        >
+          <BarChart3 className="h-3.5 w-3.5" />
+          Reports &amp; Redemption Analytics
+        </button>
+      </div>
+
+      {activeTab === 'payments' ? (
+        <ExternalPaymentsPanel
+          coupons={coupons}
+          isSuperAdmin={isSuperAdmin}
+          flash={flash}
+          onCouponChanged={() => {
+            loadCoupons();
+            loadReports();
+          }}
+        />
+      ) : activeTab === 'reports' ? (
+        <div className="space-y-6">
+          {reportsLoading && !reportsData ? (
+            <div className="admin-card">
+              <LoadingRow label="Generating enrollment & redemption analytics…" />
+            </div>
+          ) : reportsData ? (
+            <>
+              <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+                <StatTile label="Total Coupons" value={reportsData.metrics.totalCoupons ?? coupons.length} />
+                <StatTile label="Active Coupons" value={reportsData.metrics.activeCoupons ?? 0} tone="green" />
+                <StatTile label="Assigned Coupons" value={reportsData.metrics.assignedCoupons ?? 0} />
+                <StatTile label="Redeemed Coupons" value={reportsData.metrics.redeemedCoupons ?? 0} tone="green" />
+                <StatTile label="Available Coupons" value={reportsData.metrics.availableCoupons ?? 0} />
+              </section>
+
+              <section className="grid gap-4 sm:grid-cols-3 lg:grid-cols-6">
+                <StatTile
+                  label="Payment Pending"
+                  value={reportsData.metrics.paymentVerificationPending ?? 0}
+                  hint="External Razorpay"
+                  tone={(reportsData.metrics.paymentVerificationPending || 0) > 0 ? 'amber' : undefined}
+                />
+                <StatTile
+                  label="Verified Payments"
+                  value={reportsData.metrics.verifiedPayments ?? 0}
+                  hint="External Razorpay"
+                  tone="green"
+                />
+                <StatTile
+                  label="Category A Candidates"
+                  value={reportsData.metrics.totalCategoryACandidates}
+                  hint="External Class A"
+                />
+                <StatTile
+                  label="Category B Candidates"
+                  value={reportsData.metrics.totalCategoryBCandidates}
+                  hint="External Class B"
+                />
+                <StatTile
+                  label="Coupon-Enrolled"
+                  value={reportsData.metrics.totalCouponEnrolledCandidates}
+                  hint={`${reportsData.metrics.totalSuccessfulRedemptions} redeemed`}
+                />
+                <StatTile
+                  label="Active LMS Access"
+                  value={reportsData.metrics.activeLmsAccessCandidates}
+                  hint="PIN, Coupon & Manual"
+                />
+              </section>
+
+              <section className="grid gap-4 sm:grid-cols-3">
+                <StatTile
+                  label="Pending / Failed Attempts"
+                  value={`${reportsData.metrics.pendingRedemptionsCount} / ${reportsData.metrics.failedRedemptionsCount}`}
+                  hint="Incomplete or declined checkouts"
+                  tone={reportsData.metrics.failedRedemptionsCount > 0 ? 'amber' : undefined}
+                />
+                <StatTile
+                  label="Category / Package Conflicts"
+                  value={reportsData.metrics.conflictingCategoryCount}
+                  hint="Incompatible category attempts logged"
+                  tone={reportsData.metrics.conflictingCategoryCount > 0 ? 'amber' : undefined}
+                />
+                <div className="admin-card p-4 flex flex-col justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-ink-500">
+                    Package-Wise Active Enrollments
+                  </span>
+                  <div className="mt-2 grid grid-cols-3 gap-2 text-center">
+                    <div className="rounded-lg bg-[#F1F5F9] p-2">
+                      <span className="block text-[10px] font-bold text-[#64748B]">Basic LMS</span>
+                      <span className="text-base font-extrabold text-[#101827]">
+                        {reportsData.metrics.packageWiseEnrollments?.basic_lms || 0}
+                      </span>
+                    </div>
+                    <div className="rounded-lg bg-[#F1F5F9] p-2">
+                      <span className="block text-[10px] font-bold text-[#64748B]">Partial LMS</span>
+                      <span className="text-base font-extrabold text-[#101827]">
+                        {reportsData.metrics.packageWiseEnrollments?.partial_lms || 0}
+                      </span>
+                    </div>
+                    <div className="rounded-lg bg-[#F1F5F9] p-2">
+                      <span className="block text-[10px] font-bold text-[#64748B]">Full LMS</span>
+                      <span className="text-base font-extrabold text-[#101827]">
+                        {reportsData.metrics.packageWiseEnrollments?.full_lms || 0}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {/* Coupon-Wise Counts & Package Permissions Matrix */}
+              <div className="grid gap-6 lg:grid-cols-2">
+                <Panel title="Coupon-Wise Redemption Summary" bodyClassName="p-0">
+                  <div className="overflow-x-auto">
+                    <table className="admin-table">
+                      <thead>
+                        <tr>
+                          <th>Coupon</th>
+                          <th>Rule</th>
+                          <th className="text-right">Redeemed</th>
+                          <th className="text-right">Pending / Failed</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(reportsData.couponWiseCounts || []).map((row) => (
+                          <tr key={row._id}>
+                            <td className="font-mono font-bold text-primary-700">{row.code}</td>
+                            <td className="text-xs text-ink-600">{row.eligibleCategory}</td>
+                            <td className="text-right font-semibold text-emerald-700">{row.redeemedCount}</td>
+                            <td className="text-right text-xs text-ink-600">
+                              {row.pendingCount} / {row.failedCount}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </Panel>
+
+                <Panel title="Package Course Permissions & Portal Restrictions" bodyClassName="p-4 space-y-3">
+                  {['basic_lms', 'partial_lms', 'full_lms'].map((key) => {
+                    const item = reportsData.packageMatrix?.[key];
+                    if (!item) return null;
+                    return (
+                      <div key={key} className="rounded-xl border border-ink-100 bg-ink-50/50 p-3 text-xs space-y-1.5">
+                        <p className="font-bold text-[#101827]">{item.label}</p>
+                        <p className="text-emerald-800">
+                          <span className="font-semibold">Eligible:</span>{' '}
+                          {item.eligibleCourses.map((c) => c.title).join(', ') || 'None'}
+                        </p>
+                        <p className="text-amber-800">
+                          <span className="font-semibold">Restricted:</span>{' '}
+                          {item.restrictedCourses.map((c) => c.title).join(', ')}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </Panel>
+              </div>
+
+              {/* Filterable Redemption Audit Log + CSV Export */}
+              <Panel
+                title="Coupon Redemption & Audit Log"
+                actions={
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={exportingCsv}
+                    disabled={exportingCsv}
+                    onClick={handleExportCsv}
+                  >
+                    <Download className="h-4 w-4" />
+                    Export CSV
+                  </Button>
+                }
+                bodyClassName=""
+              >
+                <FilterBar>
+                  <FilterField label="Search" className="lg:flex-1">
+                    <input
+                      type="search"
+                      className="admin-field w-full"
+                      placeholder="Email, coupon code, reference…"
+                      value={reportFilters.search}
+                      onChange={(e) => setReportFilters((p) => ({ ...p, search: e.target.value }))}
+                    />
+                  </FilterField>
+                  <FilterField label="Category">
+                    <select
+                      className="admin-field"
+                      value={reportFilters.category}
+                      onChange={(e) => setReportFilters((p) => ({ ...p, category: e.target.value }))}
+                    >
+                      <option value="">All Categories</option>
+                      <option value="Category A">Category A</option>
+                      <option value="Category B">Category B</option>
+                      <option value="Admin Approved">Admin Approved</option>
+                      <option value="Not Enrolled">Not Enrolled</option>
+                    </select>
+                  </FilterField>
+                  <FilterField label="Package">
+                    <select
+                      className="admin-field"
+                      value={reportFilters.packageTier}
+                      onChange={(e) => setReportFilters((p) => ({ ...p, packageTier: e.target.value }))}
+                    >
+                      <option value="">All Packages</option>
+                      <option value="basic_lms">Basic LMS</option>
+                      <option value="partial_lms">Partial LMS</option>
+                      <option value="full_lms">Full LMS</option>
+                    </select>
+                  </FilterField>
+                  <FilterField label="Status">
+                    <select
+                      className="admin-field"
+                      value={reportFilters.status}
+                      onChange={(e) => setReportFilters((p) => ({ ...p, status: e.target.value }))}
+                    >
+                      <option value="">All Statuses</option>
+                      <option value="redeemed">Redeemed</option>
+                      <option value="pending">Pending</option>
+                      <option value="failed">Failed</option>
+                      <option value="not_eligible">Not Eligible</option>
+                      <option value="invalid">Invalid</option>
+                    </select>
+                  </FilterField>
+                  <FilterField label="Conflicts">
+                    <label className="inline-flex h-10 cursor-pointer items-center gap-2 text-xs font-medium text-ink-800">
+                      <input
+                        type="checkbox"
+                        checked={reportFilters.conflictOnly}
+                        onChange={(e) => setReportFilters((p) => ({ ...p, conflictOnly: e.target.checked }))}
+                        className="h-4 w-4 rounded text-primary-600"
+                      />
+                      Conflicts only
+                    </label>
+                  </FilterField>
+                </FilterBar>
+
+                <div className="overflow-x-auto">
+                  <table className="admin-table min-w-[64rem]">
+                    <thead>
+                      <tr>
+                        <th>Timestamp</th>
+                        <th>Candidate</th>
+                        <th>Coupon / Package</th>
+                        <th>Category</th>
+                        <th>Status</th>
+                        <th className="text-right">Discount</th>
+                        <th>Reference / Resulting Access</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {!reportsData.redemptions?.length ? (
+                        <EmptyRow icon={Tag} title="No matching redemption records" description="Adjust filters to view records." />
+                      ) : (
+                        reportsData.redemptions.map((r) => (
+                          <tr key={r._id}>
+                            <td className="text-xs whitespace-nowrap text-ink-600">
+                              {formatDate(r.redeemedAt || r.createdAt, true)}
+                            </td>
+                            <td className="text-xs">
+                              <span className="font-semibold text-ink-900 block">{r.studentEmail}</span>
+                              <span className="font-mono text-[10px] text-ink-500">{r.studentId}</span>
+                            </td>
+                            <td className="text-xs">
+                              <span className="font-mono font-bold text-primary-700">{r.couponCode}</span>
+                              {r.couponPackageLabel && (
+                                <span className="block text-[11px] text-ink-600">{r.couponPackageLabel}</span>
+                              )}
+                            </td>
+                            <td className="text-xs">
+                              <span>{r.enrollmentCategory || 'Not Enrolled'}</span>
+                              {r.isCategoryConflict && (
+                                <span className="mt-0.5 inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                                  <AlertTriangle className="h-3 w-3" /> Conflict
+                                </span>
+                              )}
+                            </td>
+                            <td>
+                              <Pill
+                                tone={
+                                  r.status === 'redeemed'
+                                    ? 'green'
+                                    : r.status === 'pending'
+                                    ? 'amber'
+                                    : 'red'
+                                }
+                              >
+                                {r.status}
+                              </Pill>
+                            </td>
+                            <td className="text-right text-xs font-semibold text-emerald-700">
+                              {r.discountApplied > 0 ? `−${formatMoney(r.discountApplied)}` : '—'}
+                            </td>
+                            <td className="text-xs text-ink-700">
+                              <span className="font-mono text-[11px] block">{r.paymentReference || '—'}</span>
+                              {r.resultingAccessPackage && (
+                                <span className="text-[11px] text-emerald-700 font-medium">{r.resultingAccessPackage}</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </Panel>
+            </>
+          ) : null}
+        </div>
+      ) : (
+      <>
       <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <StatTile label="Total coupons" value={stats.total} hint="Across all scopes" />
         <StatTile label="Currently active" value={stats.active} hint="Valid & usable right now" />
@@ -493,15 +987,36 @@ export default function AdminCoupons() {
 
                       <td>
                         <div className="text-sm font-semibold text-ink-900">
-                          {c.pricingMode === 'fixed_price' && c.fixedFinalPrice != null
-                            ? `Final ${formatMoney(c.fixedFinalPrice)}`
-                            : c.discountType === 'percent'
-                            ? `${c.discountValue}% OFF`
-                            : `${formatMoney(c.discountValue)} OFF`}
+                          {c.pricingMode === 'access_grant' ? (
+                            c.externalPaymentAmount != null ? (
+                              `Access Code (Ext ${formatMoney(c.externalPaymentAmount)})`
+                            ) : (
+                              <span className="text-amber-700">Access Code (Amount Unset)</span>
+                            )
+                          ) : c.pricingMode === 'fixed_price' ? (
+                            c.fixedFinalPrice != null ? (
+                              `Package ${formatMoney(c.fixedFinalPrice)}`
+                            ) : (
+                              <span className="text-amber-700">Price Not Configured</span>
+                            )
+                          ) : c.discountType === 'percent' ? (
+                            `${c.discountValue}% OFF`
+                          ) : (
+                            `${formatMoney(c.discountValue)} OFF`
+                          )}
                         </div>
                         <div className="mt-0.5 space-y-0.5 text-[11px] text-ink-500">
+                          {c.pricingMode === 'access_grant' && (
+                            <span className="block text-[#4361EE]">External Razorpay ref (hidden from candidate)</span>
+                          )}
+                          {c.pricingMode === 'fixed_price' && c.fixedFinalPrice == null && (
+                            <span className="block text-amber-700">Edit to set amount &amp; activate</span>
+                          )}
                           {c.pricingMode === 'fixed_price' && c.programOriginalPrice > 0 && (
                             <span className="block">Ref. original: {formatMoney(c.programOriginalPrice)}</span>
+                          )}
+                          {c.assignedToEmail && (
+                            <span className="block font-medium text-ink-700">Assigned: {c.assignedToEmail}</span>
                           )}
                           {c.discountType === 'percent' && c.maxDiscountAmount > 0 && (
                             <span className="block">Max cap: {formatMoney(c.maxDiscountAmount)}</span>
@@ -513,7 +1028,14 @@ export default function AdminCoupons() {
                       </td>
 
                       <td>
-                        <div className="text-xs font-medium text-ink-800">{SCOPE_LABELS[c.applicableTo] || c.applicableTo}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-medium text-ink-800">{SCOPE_LABELS[c.applicableTo] || c.applicableTo}</span>
+                          {c.eligibleCategory && c.eligibleCategory !== 'all' && (
+                            <span className="inline-flex rounded bg-primary-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-primary-800">
+                              {CATEGORY_LABELS[c.eligibleCategory] || c.eligibleCategory}
+                            </span>
+                          )}
+                        </div>
                         {c.programDomains?.length > 0 && (
                           <p className="mt-0.5 text-[11px] font-medium text-primary-700">
                             {c.programDomains.join(' + ')}
@@ -632,6 +1154,8 @@ export default function AdminCoupons() {
           </div>
         )}
       </Panel>
+      </>
+      )}
 
       {/* CREATE / EDIT COUPON MODAL */}
       <Modal
@@ -653,15 +1177,28 @@ export default function AdminCoupons() {
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label className="field-label">Coupon Code *</label>
-              <input
-                type="text"
-                required
-                disabled={Boolean(editingCoupon?.usedCount > 0)}
-                value={form.code}
-                onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase().replace(/\s+/g, '') })}
-                placeholder="e.g. AA2026SAVE"
-                className="admin-field w-full font-mono uppercase disabled:bg-ink-100 disabled:text-ink-500"
-              />
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  required
+                  disabled={Boolean(editingCoupon?.usedCount > 0)}
+                  value={form.code}
+                  onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase().replace(/\s+/g, '') })}
+                  placeholder="e.g. AA2026SAVE"
+                  className="admin-field w-full font-mono uppercase disabled:bg-ink-100 disabled:text-ink-500"
+                />
+                {!editingCoupon?.usedCount && (
+                  <button
+                    type="button"
+                    onClick={() => setForm({ ...form, code: generateDynamicCouponCode(form.couponTier) })}
+                    title="Generate unique code"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-ink-200 bg-white px-2.5 text-xs font-semibold text-ink-700 hover:bg-ink-50"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Generate
+                  </button>
+                )}
+              </div>
               {editingCoupon?.usedCount > 0 && (
                 <p className="mt-1 text-[11px] text-amber-700">Locked because this code appears in completed payments.</p>
               )}
@@ -681,30 +1218,74 @@ export default function AdminCoupons() {
 
           <div className="grid gap-4 sm:grid-cols-3">
             <div>
-              <label className="field-label">Pricing Mode *</label>
+              <label className="field-label">Coupon Mode *</label>
               <select
                 className="admin-field w-full"
                 value={form.pricingMode}
                 onChange={(e) => setForm({ ...form, pricingMode: e.target.value })}
               >
+                <option value="access_grant">Access Authorization (External Razorpay)</option>
+                <option value="fixed_price">Fixed Program Price (₹)</option>
                 <option value="discount">Discount (% or ₹ Off)</option>
-                <option value="fixed_price">Fixed Program Final Price (₹)</option>
               </select>
             </div>
 
-            {form.pricingMode === 'fixed_price' ? (
+            {form.pricingMode === 'access_grant' ? (
               <>
                 <div>
-                  <label className="field-label">Final Payable Price (₹) *</label>
+                  <label className="field-label">External Payment Ref Amount (₹, Admin Only)</label>
                   <input
                     type="number"
-                    required
                     min={0}
-                    value={form.fixedFinalPrice}
-                    onChange={(e) => setForm({ ...form, fixedFinalPrice: e.target.value })}
-                    placeholder="e.g. 10000"
+                    value={form.externalPaymentAmount}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setForm({
+                        ...form,
+                        externalPaymentAmount: val,
+                        ...(val === '' && form.couponTier === 'full_lms' ? { active: false } : {}),
+                      });
+                    }}
+                    placeholder="e.g. 15000 (blank for Draft Full LMS)"
                     className="admin-field w-full"
                   />
+                  <p className="mt-1 text-[10.5px] text-ink-500">
+                    Internal reference only — never shown to candidates.
+                  </p>
+                </div>
+                <div>
+                  <label className="field-label">Assigned Candidate Email (Optional)</label>
+                  <input
+                    type="email"
+                    value={form.assignedToEmail}
+                    onChange={(e) => setForm({ ...form, assignedToEmail: e.target.value })}
+                    placeholder="Bind code to single email"
+                    className="admin-field w-full"
+                  />
+                </div>
+              </>
+            ) : form.pricingMode === 'fixed_price' ? (
+              <>
+                <div>
+                  <label className="field-label">Final Package Price (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.fixedFinalPrice}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setForm({
+                        ...form,
+                        fixedFinalPrice: val,
+                        ...(val === '' ? { active: false } : {}),
+                      });
+                    }}
+                    placeholder="Enter price or leave blank for Draft"
+                    className="admin-field w-full"
+                  />
+                  <p className="mt-1 text-[10.5px] text-ink-500">
+                    Leave blank to save as Draft until final price is decided.
+                  </p>
                 </div>
                 <div>
                   <label className="field-label">Original Reference Price (₹)</label>
@@ -751,7 +1332,7 @@ export default function AdminCoupons() {
             )}
           </div>
 
-          {form.pricingMode !== 'fixed_price' && (
+          {form.pricingMode === 'discount' && (
             <div className="grid gap-4 sm:grid-cols-2">
               {form.discountType === 'percent' && (
                 <div>
@@ -790,6 +1371,87 @@ export default function AdminCoupons() {
                 Configure custom program name, included domains, unlocked courses, and benefits dynamically.
               </p>
             </div>
+
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label className="field-label">Coupon Package</label>
+                <select
+                  value={form.couponTier}
+                  onChange={(e) => {
+                    const tier = e.target.value;
+                    const defaultCat =
+                      tier === 'partial_lms'
+                        ? 'category_a'
+                        : tier === 'basic_lms'
+                        ? 'category_b'
+                        : tier === 'full_lms'
+                        ? 'admin_approved'
+                        : 'all';
+                    setForm({
+                      ...form,
+                      couponTier: tier,
+                      eligibleCategory: defaultCat,
+                      ...(tier ? { grantsFullAccess: false } : {}),
+                    });
+                  }}
+                  className="admin-field w-full"
+                >
+                  <option value="">Custom / None</option>
+                  <option value="basic_lms">Basic LMS (Python, Power BI, SQL)</option>
+                  <option value="partial_lms">Partial LMS (5 Core + Intermediate)</option>
+                  <option value="full_lms">Full LMS (All 7 Courses, Portals Restricted)</option>
+                </select>
+              </div>
+              <div>
+                <label className="field-label">Eligible Category</label>
+                <select
+                  value={form.eligibleCategory}
+                  onChange={(e) => setForm({ ...form, eligibleCategory: e.target.value })}
+                  className="admin-field w-full"
+                >
+                  <option value="category_a">Category A (Class A Enrolled)</option>
+                  <option value="category_b">Category B (Class B Enrolled)</option>
+                  <option value="admin_approved">Admin Approved Only</option>
+                  <option value="all">All Eligible Learners</option>
+                </select>
+              </div>
+              <div>
+                <label className="field-label">Access Validity (Days, optional)</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={form.accessDurationDays}
+                  onChange={(e) => setForm({ ...form, accessDurationDays: e.target.value })}
+                  placeholder="Blank = lifetime"
+                  className="admin-field w-full"
+                />
+              </div>
+            </div>
+
+            {form.couponTier && reportsData?.packageMatrix?.[form.couponTier] && (
+              <div className="grid gap-2.5 rounded-xl border border-ink-200 bg-white p-3 text-xs sm:grid-cols-2">
+                <div>
+                  <p className="font-bold text-emerald-700 flex items-center gap-1">
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Eligible Courses
+                  </p>
+                  <ul className="mt-1 space-y-0.5 text-ink-700">
+                    {reportsData.packageMatrix[form.couponTier].eligibleCourses.map((c) => (
+                      <li key={c._id}>• {c.title}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div>
+                  <p className="font-bold text-amber-800 flex items-center gap-1">
+                    <Lock className="h-3.5 w-3.5" /> Restricted Courses / Portals
+                  </p>
+                  <ul className="mt-1 space-y-0.5 text-ink-500">
+                    {reportsData.packageMatrix[form.couponTier].restrictedCourses.map((c) => (
+                      <li key={c._id}>• {c.title}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
@@ -1058,10 +1720,24 @@ export default function AdminCoupons() {
             <input
               type="checkbox"
               checked={form.active}
+              disabled={
+                (form.pricingMode === 'fixed_price' && form.fixedFinalPrice === '') ||
+                (form.pricingMode === 'access_grant' &&
+                  form.couponTier === 'full_lms' &&
+                  form.externalPaymentAmount === '')
+              }
               onChange={(e) => setForm({ ...form, active: e.target.checked })}
-              className="h-4 w-4 rounded border-ink-300 text-primary-600"
+              className="h-4 w-4 rounded border-ink-300 text-primary-600 disabled:opacity-50"
             />
             Coupon Active
+            {((form.pricingMode === 'fixed_price' && form.fixedFinalPrice === '') ||
+              (form.pricingMode === 'access_grant' &&
+                form.couponTier === 'full_lms' &&
+                form.externalPaymentAmount === '')) && (
+              <span className="text-xs font-normal text-amber-700">
+                (Set external/package amount before activating)
+              </span>
+            )}
           </label>
 
           <div className="flex justify-end gap-2 border-t border-ink-100 pt-4">
@@ -1096,11 +1772,25 @@ export default function AdminCoupons() {
                 </span>
               </div>
               <div>
-                <span className="text-ink-500 block">Discount</span>
+                <span className="text-ink-500 block">Mode / Reference Amount</span>
                 <span className="font-semibold text-ink-900">
-                  {detailModal.coupon.discountType === 'percent'
+                  {detailModal.coupon.pricingMode === 'access_grant'
+                    ? detailModal.coupon.externalPaymentAmount != null
+                      ? `Access Code (Ext Ref ${formatMoney(detailModal.coupon.externalPaymentAmount)})`
+                      : 'Access Code (Amount Unconfigured Draft)'
+                    : detailModal.coupon.pricingMode === 'fixed_price'
+                    ? detailModal.coupon.fixedFinalPrice != null
+                      ? `Package ${formatMoney(detailModal.coupon.fixedFinalPrice)}`
+                      : 'Price Not Configured (Draft)'
+                    : detailModal.coupon.discountType === 'percent'
                     ? `${detailModal.coupon.discountValue}%${detailModal.coupon.maxDiscountAmount ? ` (max ${formatMoney(detailModal.coupon.maxDiscountAmount)})` : ''}`
                     : formatMoney(detailModal.coupon.discountValue)}
+                </span>
+              </div>
+              <div>
+                <span className="text-ink-500 block">Eligible Category</span>
+                <span className="font-semibold text-ink-900">
+                  {CATEGORY_LABELS[detailModal.coupon.eligibleCategory] || 'All Learners'}
                 </span>
               </div>
               <div>
@@ -1125,48 +1815,98 @@ export default function AdminCoupons() {
                 <span className="text-ink-500 block">Per-User Limit</span>
                 <span className="text-ink-800">{detailModal.coupon.perUserLimit || 'Unlimited'}</span>
               </div>
+              {detailModal.coupon.couponTier && (
+                <div>
+                  <span className="text-ink-500 block">Course Package Tier</span>
+                  <span className="font-semibold text-ink-900">
+                    {detailModal.coupon.programName || detailModal.coupon.couponTier}
+                  </span>
+                </div>
+              )}
             </div>
+
+            {detailModal.coupon.couponTier && reportsData?.packageMatrix?.[detailModal.coupon.couponTier] && (
+              <div className="grid gap-3 rounded-xl border border-ink-200 bg-white p-3.5 text-xs sm:grid-cols-2">
+                <div>
+                  <p className="font-bold text-emerald-700 flex items-center gap-1">
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Allowed Courses
+                  </p>
+                  <ul className="mt-1 space-y-0.5 text-ink-700">
+                    {reportsData.packageMatrix[detailModal.coupon.couponTier].eligibleCourses.map((c) => (
+                      <li key={c._id}>• {c.title}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div>
+                  <p className="font-bold text-amber-800 flex items-center gap-1">
+                    <Lock className="h-3.5 w-3.5" /> Restricted Courses / Portals
+                  </p>
+                  <ul className="mt-1 space-y-0.5 text-ink-500">
+                    {reportsData.packageMatrix[detailModal.coupon.couponTier].restrictedCourses.map((c) => (
+                      <li key={c._id}>• {c.title}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
 
             <div>
               <h4 className="mb-2 text-xs font-bold uppercase tracking-wider text-ink-600">
-                Redemption History ({detailModal.coupon.redemptions?.length || 0})
+                Redemption History ({(detailModal.coupon.redemptionRecords || detailModal.coupon.redemptions || []).length})
               </h4>
-              {!detailModal.coupon.redemptions?.length ? (
+              {!(detailModal.coupon.redemptionRecords?.length || detailModal.coupon.redemptions?.length) ? (
                 <p className="rounded-xl border border-dashed border-ink-200 p-6 text-center text-xs text-ink-500">
                   No verified redemptions recorded for this coupon yet.
                 </p>
               ) : (
-                <div className="max-h-64 overflow-y-auto rounded-xl border border-ink-200">
+                <div className="max-h-72 overflow-x-auto overflow-y-auto rounded-xl border border-ink-200">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-ink-50 text-ink-600">
                       <tr>
                         <th className="px-3 py-2">Date</th>
-                        <th className="px-3 py-2">Transaction</th>
-                        <th className="px-3 py-2">Learner</th>
-                        <th className="px-3 py-2 text-right">Discount</th>
-                        <th className="px-3 py-2 text-right">Final Paid</th>
+                        <th className="px-3 py-2">Learner ID &amp; Email</th>
+                        <th className="px-3 py-2">Package / Category</th>
+                        <th className="px-3 py-2">Reference</th>
+                        <th className="px-3 py-2">Status</th>
+                        <th className="px-3 py-2 text-right">Discount / Access</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-ink-100">
-                      {detailModal.coupon.redemptions.map((r, i) => (
-                        <tr key={r.transactionId || i}>
+                      {(detailModal.coupon.redemptionRecords?.length
+                        ? detailModal.coupon.redemptionRecords
+                        : detailModal.coupon.redemptions
+                      ).map((r, i) => (
+                        <tr key={r._id || r.transactionId || i}>
                           <td className="px-3 py-2 whitespace-nowrap text-ink-600">
-                            {formatDate(r.redeemedAt, true)}
+                            {formatDate(r.redeemedAt || r.createdAt, true)}
                           </td>
-                          <td className="px-3 py-2 font-mono text-primary-700">{r.transactionId || '—'}</td>
                           <td className="px-3 py-2">
-                            <span className="font-medium text-ink-900">
-                              {r.studentName || r.studentId?.name || 'Learner'}
-                            </span>
-                            <span className="block text-[11px] text-ink-500">
+                            <span className="font-medium text-ink-900 block">
                               {r.studentEmail || r.studentId?.email || ''}
                             </span>
+                            <span className="font-mono text-[10px] text-ink-500">
+                              {String(r.studentId?._id || r.studentId || '')}
+                            </span>
                           </td>
-                          <td className="px-3 py-2 text-right text-emerald-700 font-semibold">
-                            −{formatMoney(r.discountAmount)}
+                          <td className="px-3 py-2">
+                            <span className="font-medium text-ink-900 block">
+                              {r.couponPackageLabel || detailModal.coupon.programName || '—'}
+                            </span>
+                            <span className="text-[10.5px] text-ink-500">{r.enrollmentCategory || '—'}</span>
                           </td>
-                          <td className="px-3 py-2 text-right font-semibold text-ink-900">
-                            {formatMoney(r.finalAmount)}
+                          <td className="px-3 py-2 font-mono text-primary-700">
+                            {r.paymentReference || r.transactionId || '—'}
+                          </td>
+                          <td className="px-3 py-2 capitalize font-semibold">
+                            {r.status || 'redeemed'}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <span className="block font-semibold text-emerald-700">
+                              −{formatMoney(r.discountApplied ?? r.discountAmount ?? 0)}
+                            </span>
+                            <span className="block text-[10.5px] text-ink-600">
+                              {r.resultingAccessPackage || formatMoney(r.finalAmount)}
+                            </span>
                           </td>
                         </tr>
                       ))}

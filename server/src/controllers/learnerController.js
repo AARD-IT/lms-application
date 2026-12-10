@@ -25,6 +25,7 @@ const {
   syncLearnerProfileToSheets,
   migrateHistoricalLearners,
   backfillHistoricalSignups,
+  syncStudentSignupToSheets,
   testWorkbookConnection,
   getTargetSpreadsheetId,
   getServiceAccountEmail,
@@ -1123,10 +1124,47 @@ async function syncAllSignupsToSheets(req, res, next) {
   }
 }
 
+/** PATCH /api/admin/learners/:id/full-lms-coupon-approval — Admin approves/revokes Full LMS coupon eligibility */
+async function setFullLmsCouponApproval(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Learner not found' });
+    }
+    const learner = await User.findOne({ _id: id, ...LEARNER_FILTER });
+    if (!learner) return res.status(404).json({ error: 'Learner not found' });
+
+    const approved = req.body?.approved !== undefined ? Boolean(req.body.approved) : !learner.fullLmsCouponApproved;
+    learner.fullLmsCouponApproved = approved;
+    learner.fullLmsCouponApprovedBy = approved ? req.user._id : null;
+    learner.fullLmsCouponApprovedAt = approved ? new Date() : null;
+    await learner.save();
+
+    await activity.log(req, {
+      category: 'learner',
+      action: approved ? 'learner.full_lms_coupon_approved' : 'learner.full_lms_coupon_revoked',
+      summary: `${approved ? 'Approved' : 'Revoked'} Full LMS coupon eligibility for ${learner.name} (${learner.email})`,
+      entityType: 'user',
+      entityId: learner._id,
+    });
+
+    syncStudentSignupToSheets(learner).catch(() => {});
+
+    res.json({
+      id: learner._id,
+      fullLmsCouponApproved: learner.fullLmsCouponApproved,
+      fullLmsCouponApprovedAt: learner.fullLmsCouponApprovedAt,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   listLearners,
   getLearner,
   setLearnerFullAccess,
+  setFullLmsCouponApproval,
   setLearnerMaterials,
   setLearnerStatus,
   deleteLearner,

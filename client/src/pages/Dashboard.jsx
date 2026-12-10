@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertCircle,
@@ -12,6 +12,7 @@ import {
   Laptop,
   Lock,
   ShieldCheck,
+  Tag,
   Trophy,
 } from 'lucide-react';
 import { usePageMeta } from '../components/layout/DashboardLayout.jsx';
@@ -28,7 +29,7 @@ import { ErrorState } from '../components/States.jsx';
 import useLearningData from '../hooks/useLearningData.js';
 import useWishlist from '../hooks/useWishlist.js';
 import { useAuth } from '../context/AuthContext.jsx';
-import { getActivationStatus, getOrCreateDeviceId, toErrorMessage } from '../api/client.js';
+import { activateWithCoupon, getActivationStatus, toErrorMessage } from '../api/client.js';
 import { formatWatchTime, recommendFrom } from '../utils/course.js';
 
 function DashboardSkeleton() {
@@ -46,7 +47,7 @@ function DashboardSkeleton() {
 }
 
 export default function Dashboard() {
-  const { student, activateWithPin } = useAuth();
+  const { student } = useAuth();
   const { ids: wishlist, toggle: toggleWishlist } = useWishlist();
 
   const {
@@ -69,11 +70,10 @@ export default function Dashboard() {
 
   const [activationStatus, setActivationStatus] = useState(null);
   const [activationLoading, setActivationLoading] = useState(false);
-  const [pinDigits, setPinDigits] = useState(['', '', '', '']);
-  const [pinSubmitting, setPinSubmitting] = useState(false);
-  const [pinError, setPinError] = useState('');
-  const [pinSuccess, setPinSuccess] = useState('');
-  const digitRefs = [useRef(null), useRef(null), useRef(null), useRef(null)];
+  const [activationCode, setActivationCode] = useState('');
+  const [couponSubmitting, setCouponSubmitting] = useState(false);
+  const [couponError, setCouponError] = useState('');
+  const [couponSuccess, setCouponSuccess] = useState('');
 
   useEffect(() => {
     if (!student || student.role === 'admin') {
@@ -95,70 +95,29 @@ export default function Dashboard() {
     };
   }, [student]);
 
-  const handleDigitChange = (idx, value) => {
-    const cleaned = value.replace(/\D/g, '').slice(-1);
-    const next = [...pinDigits];
-    next[idx] = cleaned;
-    setPinDigits(next);
-    setPinError('');
-    if (cleaned && idx < 3) {
-      digitRefs[idx + 1]?.current?.focus();
-    }
-  };
-
-  const handleDigitKeyDown = (idx, e) => {
-    if (e.key === 'Backspace' && !pinDigits[idx] && idx > 0) {
-      digitRefs[idx - 1]?.current?.focus();
-    } else if (e.key === 'ArrowLeft' && idx > 0) {
-      digitRefs[idx - 1]?.current?.focus();
-    } else if (e.key === 'ArrowRight' && idx < 3) {
-      digitRefs[idx + 1]?.current?.focus();
-    }
-  };
-
-  const handlePinPaste = (e) => {
+  const handleActivateCouponSubmit = async (e) => {
     e.preventDefault();
-    const pasted = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 4);
-    if (!pasted) return;
-    const next = ['', '', '', ''];
-    for (let i = 0; i < pasted.length; i++) next[i] = pasted[i];
-    setPinDigits(next);
-    setPinError('');
-    digitRefs[Math.min(pasted.length, 3)]?.current?.focus();
-  };
-
-  const handleActivatePinSubmit = async (e) => {
-    e.preventDefault();
-    const fullPin = pinDigits.join('');
-    if (fullPin.length !== 4) {
-      setPinError('Please enter all 4 digits of your category activation PIN.');
+    const cleanCode = activationCode.trim().toUpperCase();
+    if (!cleanCode) {
+      setCouponError('Please enter your verified coupon code.');
       return;
     }
-    setPinError('');
-    setPinSuccess('');
-    setPinSubmitting(true);
+    setCouponError('');
+    setCouponSuccess('');
+    setCouponSubmitting(true);
     try {
-      const result = await activateWithPin({
-        email: student.email,
-        pin: fullPin,
-        deviceId: getOrCreateDeviceId(),
-        deviceInfo: {
-          userAgent: navigator.userAgent,
-          platform: navigator.platform || '',
-          screen: `${window.screen.width}x${window.screen.height}`,
-        },
-      });
-      setPinSuccess(result?.message || 'Package activated! Your authorized courses are unlocked.');
-      setPinDigits(['', '', '', '']);
+      const result = await activateWithCoupon({ code: cleanCode });
+      setCouponSuccess(result?.message || 'Courses activated! Your permitted courses are unlocked.');
+      setActivationCode('');
       try {
         const fresh = await getActivationStatus();
         setActivationStatus(fresh);
       } catch {}
       reload();
     } catch (err) {
-      setPinError(toErrorMessage(err, 'Activation failed. Verify your category PIN and eligibility.'));
+      setCouponError(toErrorMessage(err, 'Activation failed. Verify your coupon code and eligibility.'));
     } finally {
-      setPinSubmitting(false);
+      setCouponSubmitting(false);
     }
   };
 
@@ -354,22 +313,21 @@ export default function Dashboard() {
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-amber-900">
-                    <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-                    PIN Activation Required
+                    <Tag className="h-3.5 w-3.5" aria-hidden="true" />
+                    Coupon Activation Available
                   </span>
                   {activationStatus.packageName && (
                     <span className="rounded-full bg-primary-50 px-2.5 py-0.5 text-[11px] font-semibold text-primary-700">
                       {activationStatus.packageName}
-                      {activationStatus.pinCategory ? ` (Category ${activationStatus.pinCategory})` : ''}
                     </span>
                   )}
                 </div>
 
                 <h2 className="text-lg font-bold text-ink-900">
-                  Activate Your Course Category Inside the Dashboard
+                  Activate Courses with Coupon Code
                 </h2>
                 <p className="text-sm leading-relaxed text-ink-600">
-                  If you are an enrolled candidate, enter your assigned 4-digit Category Activation PIN to unlock your courses and bind your active device session. Your access remains restricted to one active device at a time.
+                  After external Razorpay payment verification by our team, enter your admin-issued coupon code below to unlock your authorized courses immediately.
                 </p>
 
                 {activationStatus.authorizedCourses?.length > 0 && (
@@ -394,7 +352,7 @@ export default function Dashboard() {
                 <div className="flex flex-wrap items-center gap-3 pt-1 text-xs text-ink-500">
                   <span className="inline-flex items-center gap-1.5">
                     <Laptop className="h-3.5 w-3.5 text-primary-600" aria-hidden="true" />
-                    Single-device protection active (log out before switching devices)
+                    Single-device session security active
                   </span>
                   <Link
                     to="/activate"
@@ -406,46 +364,40 @@ export default function Dashboard() {
               </div>
 
               <form
-                onSubmit={handleActivatePinSubmit}
+                onSubmit={handleActivateCouponSubmit}
                 className="space-y-3 rounded-xl border border-ink-200 bg-surface-muted/70 p-4"
               >
                 <div className="flex items-center gap-1.5">
                   <ShieldCheck className="h-4 w-4 text-primary-600" aria-hidden="true" />
-                  <span className="text-xs font-bold text-ink-900">Enter 4-Digit Category PIN</span>
+                  <span className="text-xs font-bold text-ink-900">Activate Courses with Coupon Code</span>
                 </div>
                 <p className="text-[11px] text-ink-500">
                   Signed in as <span className="font-medium text-ink-700">{student.email}</span>
                 </p>
 
-                <div className="grid grid-cols-4 gap-2" onPaste={handlePinPaste}>
-                  {pinDigits.map((digit, idx) => (
-                    <input
-                      key={idx}
-                      ref={digitRefs[idx]}
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      maxLength={1}
-                      value={digit}
-                      onChange={(e) => handleDigitChange(idx, e.target.value)}
-                      onKeyDown={(e) => handleDigitKeyDown(idx, e)}
-                      disabled={pinSubmitting}
-                      aria-label={`Dashboard activation PIN digit ${idx + 1}`}
-                      className="h-11 w-full rounded-lg border border-ink-200 bg-white text-center font-mono text-lg font-bold text-ink-900 transition focus:border-primary-600 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:opacity-50"
-                    />
-                  ))}
-                </div>
+                <input
+                  type="text"
+                  value={activationCode}
+                  onChange={(e) => {
+                    setActivationCode(e.target.value.toUpperCase());
+                    if (couponError) setCouponError('');
+                  }}
+                  disabled={couponSubmitting}
+                  placeholder="Enter your coupon code"
+                  aria-label="Coupon code"
+                  className="h-11 w-full rounded-lg border border-ink-200 bg-white px-3 font-mono text-sm font-bold uppercase tracking-wider text-ink-900 placeholder:font-sans placeholder:font-normal placeholder:normal-case placeholder:tracking-normal transition focus:border-primary-600 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:opacity-50"
+                />
 
-                {pinError && (
+                {couponError && (
                   <p role="alert" className="flex items-start gap-1.5 text-xs font-medium text-red-600">
                     <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{pinError}</span>
+                    <span>{couponError}</span>
                   </p>
                 )}
-                {pinSuccess && (
+                {couponSuccess && (
                   <p className="flex items-start gap-1.5 text-xs font-medium text-emerald-700">
                     <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{pinSuccess}</span>
+                    <span>{couponSuccess}</span>
                   </p>
                 )}
 
@@ -454,11 +406,11 @@ export default function Dashboard() {
                     type="submit"
                     size="sm"
                     fullWidth
-                    loading={pinSubmitting}
-                    disabled={pinSubmitting}
+                    loading={couponSubmitting}
+                    disabled={couponSubmitting}
                   >
                     <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-                    Activate Access
+                    Activate My Courses
                   </Button>
                   <Button to="/courses?tab=packages" size="sm" variant="secondary" fullWidth>
                     View Packages

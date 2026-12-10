@@ -1,13 +1,16 @@
 const Course = require('../models/Course');
 const CourseAccess = require('../models/CourseAccess');
+const Coupon = require('../models/Coupon');
+const CouponRedemption = require('../models/CouponRedemption');
 const DeviceActivation = require('../models/DeviceActivation');
 const Enrollment = require('../models/Enrollment');
 const User = require('../models/User');
 const settingsService = require('./settingsService');
 const packageService = require('./packageService');
 const couponService = require('./couponService');
+const entitlementService = require('./entitlementService');
 const { notifyUser, notifyAdmins, activeLearnerIds } = require('./notificationService');
-const { syncLearnerProfileToSheets } = require('./learnerSheetsSyncService');
+const { syncLearnerProfileToSheets, syncStudentSignupToSheets } = require('./learnerSheetsSyncService');
 const { ACTIVATION_STATUS, PAYMENT_STATUS, resolveCategoryByInput } = require('../constants');
 
 /**
@@ -71,67 +74,48 @@ async function courseAccessFor(user, courseId) {
   if (!user || !courseId) return { allowed: false, reason: 'none' };
   if (user.role === 'admin') return { allowed: true, via: 'staff' };
 
-  // 1. Explicit course-specific suspension check
-  const grant = await CourseAccess.findOne({ studentId: user._id, courseId });
-  if (grant?.suspended) {
+  const key = String(courseId);
+  const effective = await entitlementService.resolveEffectiveStudentAccess(user);
+
+  // Explicit course suspension blocks even full access
+  if (effective.suspendedCourseIdSet.has(key)) {
+    const grant = await CourseAccess.findOne({ studentId: user._id, courseId }).lean();
     return {
       allowed: false,
       reason: 'suspended',
-      suspensionReason: grant.suspensionReason || 'Your access to this course has been suspended.',
-      suspendedAt: grant.suspendedAt || null,
+      suspensionReason: grant?.suspensionReason || 'Your access to this course has been suspended.',
+      suspendedAt: grant?.suspendedAt || null,
       grant,
     };
   }
 
-  // 2. Full Access: User.fullAccess opens every non-suspended course
-  if (user.fullAccess) {
-    return { allowed: true, via: 'full' };
+  if (effective.allowedCourseIdSet.has(key)) {
+    const src = effective.courseSourceMap.get(key) || 'grant';
+    const via =
+      src === 'pin'
+        ? 'activation'
+        : src === 'coupon'
+        ? 'coupon'
+        : src === 'full'
+        ? 'full'
+        : src === 'enrollment'
+        ? 'enrollment'
+        : 'grant';
+    return { allowed: true, via, source: src };
   }
 
-  // 3. Direct non-package CourseAccess grant check (manual admin grant, razorpay grant, complimentary)
-  if (grant && isGrantLive(grant) && grant.source !== 'package') {
-    return { allowed: true, via: 'grant', grant };
+  // Distinguish revoked PIN activation vs expired grant when no live entitlement remains
+  if (effective.pinState?.isRevoked) {
+    return {
+      allowed: false,
+      reason: 'suspended',
+      suspensionReason:
+        effective.pinState.activation?.revocationReason || 'Your course activation has been revoked.',
+    };
   }
 
-  // 4. Completed Enrollment check (verified individual Razorpay payment or admin enrollment)
-  const enrollment = await Enrollment.findOne({
-    studentId: user._id,
-    courseId,
-    status: 'completed',
-  });
-  if (enrollment) {
-    return { allowed: true, via: 'enrollment', enrollment };
-  }
-
-  // 5. Centralized PIN / Package activation check
-  const activation = await DeviceActivation.findOne({
-    $or: [{ studentId: user._id }, { email: user.email }],
-  });
-  if (activation) {
-    if (activation.status === ACTIVATION_STATUS.REVOKED) {
-      return {
-        allowed: false,
-        reason: 'suspended',
-        suspensionReason: activation.revocationReason || 'Your course activation has been revoked.',
-      };
-    }
-    if (
-      activation.isActivated &&
-      activation.status === ACTIVATION_STATUS.ACTIVATED &&
-      activation.paymentStatus === PAYMENT_STATUS.VERIFIED
-    ) {
-      const packageCourseIds = await resolvePackageCourseIdsForActivation(activation);
-      const isIncluded =
-        packageCourseIds.includes(String(courseId)) ||
-        (grant && grant.source === 'package' && isGrantLive(grant));
-      if (isIncluded) {
-        return { allowed: true, via: 'activation', activation };
-      }
-    }
-  }
-
-  // Check if grant exists but has expired
-  if (grant && !isGrantLive(grant) && grant.expiresAt && new Date(grant.expiresAt) <= new Date()) {
+  const grant = await CourseAccess.findOne({ studentId: user._id, courseId }).lean();
+  if ((grant && !isGrantLive(grant) && grant.expiresAt && new Date(grant.expiresAt) <= new Date()) || effective.effectiveAccessStatus === 'Expired') {
     return { allowed: false, reason: 'expired', grant };
   }
 
@@ -160,63 +144,8 @@ async function learnerIdsWithAccess(courseId) {
  * manual authorizations, or activated PIN/packages.
  */
 async function grantedCourseIds(studentId) {
-  const user = await User.findById(studentId);
-  if (!user) return [];
-  if (user.role === 'admin' || user.fullAccess) {
-    const allPublished = await Course.find({ published: { $ne: false } }).select('_id');
-    return allPublished.map((c) => c._id);
-  }
-
-  const courseIdSet = new Set();
-
-  // 1. Live non-package CourseAccess grants (manual admin authorization, razorpay, bulk, free)
-  const grants = await CourseAccess.find({
-    studentId,
-    active: true,
-    suspended: { $ne: true },
-  }).select('courseId source active suspended expiresAt');
-  for (const g of grants.filter((item) => isGrantLive(item) && item.source !== 'package')) {
-    courseIdSet.add(String(g.courseId));
-  }
-
-  // 2. Completed Enrollments (verified Razorpay payments)
-  const enrollments = await Enrollment.find({
-    studentId,
-    status: 'completed',
-  }).select('courseId');
-  for (const e of enrollments) {
-    if (e.courseId) courseIdSet.add(String(e.courseId));
-  }
-
-  // 3. Activated DeviceActivation / Fixed-Category PIN
-  const activation = await DeviceActivation.findOne({
-    $or: [{ studentId }, { email: user.email }],
-  });
-  if (
-    activation &&
-    activation.isActivated &&
-    activation.status === ACTIVATION_STATUS.ACTIVATED &&
-    activation.paymentStatus === PAYMENT_STATUS.VERIFIED
-  ) {
-    const packageCourseIds = await resolvePackageCourseIdsForActivation(activation);
-    for (const cId of packageCourseIds) {
-      courseIdSet.add(String(cId));
-    }
-    for (const g of grants.filter((item) => isGrantLive(item) && item.source === 'package')) {
-      courseIdSet.add(String(g.courseId));
-    }
-  }
-
-  // Exclude any explicitly suspended courses
-  const suspendedGrants = await CourseAccess.find({
-    studentId,
-    suspended: true,
-  }).select('courseId');
-  for (const sg of suspendedGrants) {
-    courseIdSet.delete(String(sg.courseId));
-  }
-
-  return Array.from(courseIdSet);
+  const effective = await entitlementService.resolveEffectiveStudentAccess(studentId);
+  return Array.from(effective.allowedCourseIdSet);
 }
 
 /**
@@ -244,6 +173,11 @@ async function setFullAccess(student, enabled, { by } = {}) {
         message: 'Your all-course access has ended. Courses you were enrolled in or paid for individually are still available.',
         link: '/my-courses',
       });
+  if (student.role === 'student') {
+    syncStudentSignupToSheets(student).catch((err) => {
+      console.error('[sheets-signup] full-access sync error:', err?.message || err);
+    });
+  }
   return true;
 }
 
@@ -390,6 +324,12 @@ async function grantCourseAccess(studentId, course, { by, source = 'manual', lea
     );
   }
 
+  if (user && user.role === 'student') {
+    syncStudentSignupToSheets(user).catch((err) => {
+      console.error('[sheets-signup] Course grant sync error:', err?.message || err);
+    });
+  }
+
   return { grant, alreadyActive: alreadyLive };
 }
 
@@ -429,6 +369,11 @@ async function revokeCourseAccess(studentId, course) {
     message: `Your access to "${course.title}" was revoked`,
     courseId: course._id,
   });
+
+  User.findById(studentId)
+    .then((u) => (u && u.role === 'student' ? syncStudentSignupToSheets(u) : null))
+    .catch((err) => console.error('[sheets-signup] revoke sync error:', err?.message || err));
+
   return grant;
 }
 
@@ -449,89 +394,44 @@ async function loadParties(enrollment) {
  */
 async function grantCustomProgramAccess(student, enrollment, { by, source = 'razorpay' } = {}) {
   const snapshot = enrollment?.programSnapshot || {};
-  const configuredIds = (snapshot.grantCourseIds || []).map((id) => String(id)).filter(Boolean);
-  if (!configuredIds.length) return false;
+  const couponDoc = enrollment?.couponCode
+    ? await Coupon.findOne({ code: String(enrollment.couponCode).trim().toUpperCase() })
+    : null;
 
-  const courses = await Course.find({
-    _id: { $in: configuredIds },
-    published: { $ne: false },
-  }).select('_id title');
-  const courseIds = courses.map((c) => c._id);
-
-  let activation = await DeviceActivation.findOne({ studentId: student._id });
-  if (!activation) {
-    activation = new DeviceActivation({
-      studentId: student._id,
-      email: student.email,
+  if (couponDoc) {
+    const entitlement = await entitlementService.grantCouponEntitlement({
+      student,
+      coupon: couponDoc,
+      enrollment,
+      grantedBy: by,
+      externalProgramEnrolledAtGrant: student.programEnrolled === 'Enrolled',
     });
-  }
-
-  // Combine previously authorized courses if already activated with another grant, keeping access strictly scoped
-  const mergedCourseIdSet = new Set([
-    ...((activation.authorizedCourses || []).map((id) => String(id))),
-    ...courseIds.map((id) => String(id)),
-  ]);
-
-  activation.packageId = enrollment.packageId || activation.packageId || null;
-  activation.packageIdentifier = '';
-  activation.packageName = snapshot.programName || enrollment.packageName || activation.packageName;
-  activation.authorizedCourses = Array.from(mergedCourseIdSet);
-  activation.paymentStatus = 'verified';
-  activation.paymentVerifiedAt = new Date();
-  if (by) activation.paymentVerifiedBy = by;
-  if (enrollment?.amount != null) activation.paymentAmount = enrollment.amount;
-  if (enrollment?.reference || enrollment?.transactionId) {
-    activation.paymentReference = enrollment.reference || enrollment.transactionId;
-  }
-  activation.status = 'activated';
-  activation.isActivated = true;
-  activation.activatedAt = activation.activatedAt || new Date();
-  activation.programBenefitsSnapshot = {
-    programName: snapshot.programName || enrollment.packageName || '',
-    couponCode: enrollment.couponCode || '',
-    programDomains: Array.isArray(snapshot.programDomains) ? snapshot.programDomains : [],
-    programBenefits: Array.isArray(snapshot.programBenefits) ? snapshot.programBenefits : [],
-    hasInternship: Boolean(snapshot.hasInternship),
-    internshipDurationDays: snapshot.internshipDurationDays ?? null,
-    hasPlacementSupport: Boolean(snapshot.hasPlacementSupport),
-    hasCertificates: snapshot.hasCertificates !== false,
-    hasDoubtSupport: snapshot.hasDoubtSupport !== false,
-  };
-
-  activation.auditLog.push({
-    action: 'program_coupon_payment_activated',
-    performedBy: by || student._id,
-    performedAt: new Date(),
-    details: {
-      couponCode: enrollment.couponCode,
-      programName: activation.packageName,
-      coursesCount: courseIds.length,
-      source,
-      transactionId: enrollment?.transactionId,
-    },
-  });
-  await activation.save();
-
-  const grantSource = source === 'razorpay' ? 'razorpay' : 'payment';
-  for (const cId of courseIds) {
-    await CourseAccess.findOneAndUpdate(
-      { studentId: student._id, courseId: cId },
-      {
-        $set: {
-          active: true,
-          suspended: false,
-          suspensionReason: '',
-          source: grantSource,
-        },
-        $setOnInsert: { studentId: student._id, courseId: cId },
-      },
-      { upsert: true, new: true }
-    );
-  }
-
-  if (snapshot.grantsFullAccess === true) {
-    student.fullAccess = true;
-    await student.save();
+    if (entitlement?._id) {
+      await CouponRedemption.updateMany(
+        { studentId: student._id, enrollmentId: enrollment._id },
+        {
+          $set: {
+            entitlementId: entitlement._id,
+            resultingAccessPackage: entitlement.packageName || '',
+          },
+        }
+      ).catch(() => {});
+    }
+  } else {
+    const configuredIds = (snapshot.grantCourseIds || []).map((id) => String(id)).filter(Boolean);
+    if (!configuredIds.length) return false;
+    const courses = await Course.find({
+      _id: { $in: configuredIds },
+      published: { $ne: false },
+    }).select('_id title');
+    for (const c of courses) {
+      await grantCourseAccess(student._id, c, {
+        by,
+        source: source === 'razorpay' ? 'razorpay' : 'payment',
+        learnerNotice: false,
+        notifyStaff: false,
+      });
+    }
   }
 
   try {
@@ -539,6 +439,10 @@ async function grantCustomProgramAccess(student, enrollment, { by, source = 'raz
   } catch (syncErr) {
     console.error('[sheets-sync] custom program enrollment sync error:', syncErr?.message || syncErr);
   }
+
+  syncStudentSignupToSheets(student).catch((syncErr) => {
+    console.error('[sheets-signup] coupon redemption sync error:', syncErr?.message || syncErr);
+  });
 
   return true;
 }
@@ -628,6 +532,10 @@ async function grantPackageAccess(student, pkgOrIdentifier, { by, enrollment, so
     console.error('[sheets-sync] package enrollment sync error:', syncErr?.message || syncErr);
   }
 
+  syncStudentSignupToSheets(student).catch((syncErr) => {
+    console.error('[sheets-signup] package enrollment sync error:', syncErr?.message || syncErr);
+  });
+
   return true;
 }
 
@@ -681,7 +589,11 @@ async function markPaymentSuccessful(enrollment, { reference = '', by, note = ''
 
   if (!course && enrollment.packageIdentifier) {
     let granted = false;
-    const hasScopedProgramCoupon = Boolean(enrollment.programSnapshot?.grantCourseIds?.length);
+    const hasScopedProgramCoupon = Boolean(
+      enrollment.couponCode ||
+        enrollment.programSnapshot?.couponTier ||
+        enrollment.programSnapshot?.grantCourseIds?.length
+    );
     if (shouldEnrol) {
       granted = hasScopedProgramCoupon
         ? await grantCustomProgramAccess(student, enrollment, {
@@ -771,6 +683,25 @@ async function markPaymentFailed(enrollment, { reason = '', by } = {}) {
   enrollment.failureReason = String(reason || '').slice(0, 300);
   enrollment.history.push({ status: 'failed', note: enrollment.failureReason, by });
   await enrollment.save();
+
+  if (enrollment.couponCode && student) {
+    const couponDoc = await Coupon.findOne({ code: String(enrollment.couponCode).trim().toUpperCase() }).lean();
+    await couponService
+      .recordCouponAttempt({
+        student,
+        coupon: couponDoc,
+        code: enrollment.couponCode,
+        status: 'failed',
+        originalAmount: enrollment.originalAmount || enrollment.amount || 0,
+        discountApplied: enrollment.discountAmount || 0,
+        finalAmount: enrollment.amount || 0,
+        paymentReference: enrollment.reference || enrollment.transactionId || '',
+        enrollmentId: enrollment._id,
+        reason: enrollment.failureReason || 'Payment failed',
+      })
+      .catch(() => {});
+    syncStudentSignupToSheets(student).catch(() => {});
+  }
 
   if (!student || (!course && !enrollment.packageIdentifier)) return enrollment;
   const itemTitle = course?.title || enrollment.packageName || 'Full LMS Package';

@@ -113,6 +113,51 @@ const FIXED_PIN_CATEGORIES = Object.freeze({
 
 const FIXED_PIN_LIST = Object.freeze(Object.values(FIXED_PIN_CATEGORIES));
 
+/**
+ * Three-tier coupon package definitions used alongside existing PIN categories.
+ * Course permissions are resolved dynamically from database Course documents;
+ * Job Portal and Project Portal remain restricted for all three coupon tiers.
+ */
+const COUPON_PACKAGE_TIERS = Object.freeze({
+  full_lms: Object.freeze({
+    key: 'full_lms',
+    label: 'Full LMS',
+    packageIdentifier: 'full-lms',
+    tier: 3,
+    portalAccess: Object.freeze({ jobPortal: false, projectPortal: false }),
+  }),
+  partial_lms: Object.freeze({
+    key: 'partial_lms',
+    label: 'Partial LMS',
+    packageIdentifier: 'advanced-skills',
+    tier: 2,
+    portalAccess: Object.freeze({ jobPortal: false, projectPortal: false }),
+  }),
+  basic_lms: Object.freeze({
+    key: 'basic_lms',
+    label: 'Basic LMS',
+    packageIdentifier: 'core-skills',
+    tier: 1,
+    portalAccess: Object.freeze({ jobPortal: false, projectPortal: false }),
+  }),
+});
+
+function resolveCouponTierByInput(value) {
+  const raw = String(value || '').trim().toLowerCase().replace(/[–—-]+/g, '_').replace(/\s+/g, '_');
+  if (!raw) return null;
+  if (COUPON_PACKAGE_TIERS[raw]) return COUPON_PACKAGE_TIERS[raw];
+  if (raw === 'full' || raw === 'full_lms_package' || raw === 'tier_3') return COUPON_PACKAGE_TIERS.full_lms;
+  if (raw === 'partial' || raw === 'partial_lms_package' || raw === 'advanced_skills' || raw === 'tier_2') {
+    return COUPON_PACKAGE_TIERS.partial_lms;
+  }
+  if (raw === 'basic' || raw === 'basic_lms_package' || raw === 'core_skills' || raw === 'tier_1') {
+    return COUPON_PACKAGE_TIERS.basic_lms;
+  }
+  return null;
+}
+
+const RESTRICTED_COURSE_MESSAGE = 'Upgrade your learning package to access this course.';
+
 function resolveCategoryByPin(pin) {
   const cleanPin = String(pin || '').trim();
   return FIXED_PIN_LIST.find((c) => c.pin === cleanPin) || null;
@@ -171,8 +216,11 @@ module.exports = {
   ENROLLMENT_GATEWAYS,
   FIXED_PIN_CATEGORIES,
   FIXED_PIN_LIST,
+  COUPON_PACKAGE_TIERS,
+  RESTRICTED_COURSE_MESSAGE,
   resolveCategoryByPin,
   resolveCategoryByInput,
+  resolveCouponTierByInput,
   SESSION_TTL_MS,
   SESSION_STALE_MS,
 };

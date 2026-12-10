@@ -15,7 +15,9 @@ const settingsService = require('../services/settingsService');
 const {
   verifyStudentClassEligibility,
   syncLearnerProfileToSheets,
+  syncStudentSignupToSheets,
 } = require('../services/learnerSheetsSyncService');
+const { resolveEffectiveStudentAccess } = require('../services/entitlementService');
 const { applyCategoryAuthorization } = require('../services/packageAuthorizationService');
 
 const activationStatusSyncCooldown = new Map();
@@ -363,6 +365,9 @@ async function verifyPayment(req, res, next) {
     );
 
     await syncStudentSheetsSafely(student, req);
+    syncStudentSignupToSheets(student).catch((syncErr) => {
+      console.error('[sheets-signup] pin activation sync error:', syncErr?.message || syncErr);
+    });
 
     const populated = await DeviceActivation.findById(activation._id)
       .populate('authorizedCourses', 'title thumbnail accent price category')
@@ -603,6 +608,9 @@ async function authorizeCategory(req, res, next) {
     );
 
     await syncStudentSheetsSafely(student, req);
+    syncStudentSignupToSheets(student).catch((syncErr) => {
+      console.error('[sheets-signup] pin activation sync error:', syncErr?.message || syncErr);
+    });
 
     res.json({
       message: `Payment ${isVerified ? 'verified' : 'recorded'} and Category ${catConfig.category} (${pkg.name}) authorized for ${student.name}.`,
@@ -1309,6 +1317,9 @@ async function activateDevice(req, res, next) {
     );
 
     await syncStudentSheetsSafely(student, req);
+    syncStudentSignupToSheets(student).catch((syncErr) => {
+      console.error('[sheets-signup] pin activation sync error:', syncErr?.message || syncErr);
+    });
 
     res.json({
       message: 'Device activation successful! Your course access is unlocked.',
@@ -1429,6 +1440,8 @@ async function getActivationStatus(req, res, next) {
       }
     }
 
+    const effectiveAccess = await resolveEffectiveStudentAccess(student);
+
     res.json({
       hasActivation: Boolean(activation),
       status: currentStatus,
@@ -1445,10 +1458,27 @@ async function getActivationStatus(req, res, next) {
       activatedAt: activation?.activatedAt || null,
       isCurrentDevice,
       pinCategory: activation?.pinCategory || null,
-      packageName: activation?.packageName || activation?.packageId?.name || null,
+      packageName:
+        activation?.packageName ||
+        activation?.packageId?.name ||
+        effectiveAccess.effectiveAccessPackage ||
+        null,
       packageIdentifier: activation?.packageIdentifier || activation?.packageId?.identifier || null,
       package: activation?.packageId || null,
       enrolledProgram,
+      programEnrolled: student.programEnrolled || '',
+      portalAccess: effectiveAccess.portalAccess,
+      activeSources: effectiveAccess.activeSources,
+      effectiveAccessPackage: effectiveAccess.effectiveAccessPackage,
+      effectiveAccessStatus: effectiveAccess.effectiveAccessStatus,
+      activeCoupon: effectiveAccess.activeCouponEntitlement
+        ? {
+            tier: effectiveAccess.activeCouponEntitlement.packageTier || '',
+            label: effectiveAccess.activeCouponEntitlement.packageName || '',
+            code: effectiveAccess.activeCouponEntitlement.couponCode || '',
+            expiresAt: effectiveAccess.activeCouponEntitlement.expiresAt || null,
+          }
+        : null,
       authorizedCourses: activation?.authorizedCourses || [],
       onboardingDetailsSubmittedAt: activation?.onboardingDetailsSubmittedAt || student.onboardingSubmittedAt || null,
       authorizationSource: activation?.authorizationSource || '',
