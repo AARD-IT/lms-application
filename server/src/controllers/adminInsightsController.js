@@ -84,19 +84,27 @@ async function getOverview(req, res, next) {
   }
 }
 
-/** GET /api/admin/activity?category=&search=&from=&to=&page= */
+/** GET /api/admin/activity?group=all|admin|learner|security&actorType=&category=&search=&from=&to=&page=&limit= */
 async function listActivity(req, res, next) {
   try {
-    const { category, search, from, to } = req.query;
+    const { group = 'all', actorType, category, search, from, to } = req.query;
     const page = Math.max(1, Number(req.query.page) || 1);
-    const pageSize = 50;
+    const pageSize = Math.min(100, Math.max(10, Number(req.query.limit) || 50));
 
-    const filter = {};
-    if (category && ActivityLog.CATEGORIES.includes(category)) filter.category = category;
-    if (search) {
+    const baseFilter = {};
+    if (category && ActivityLog.CATEGORIES.includes(category)) baseFilter.category = category;
+    if (actorType && ActivityLog.ACTOR_TYPES.includes(actorType)) baseFilter.actorType = actorType;
+    if (search && String(search).trim()) {
       const pattern = new RegExp(escapeRegex(String(search).trim()), 'i');
-      filter.$or = [{ summary: pattern }, { actorName: pattern }, { actorEmail: pattern }];
+      baseFilter.$or = [
+        { summary: pattern },
+        { actorName: pattern },
+        { actorEmail: pattern },
+        { action: pattern },
+        { entityType: pattern },
+      ];
     }
+
     const range = {};
     if (from && !Number.isNaN(new Date(from).getTime())) range.$gte = new Date(from);
     if (to && !Number.isNaN(new Date(to).getTime())) {
@@ -104,14 +112,42 @@ async function listActivity(req, res, next) {
       end.setHours(23, 59, 59, 999);
       range.$lte = end;
     }
-    if (Object.keys(range).length) filter.createdAt = range;
+    if (Object.keys(range).length) baseFilter.createdAt = range;
 
-    const [entries, total] = await Promise.all([
+    const filter = { ...baseFilter };
+    if (group && group !== 'all' && ActivityLog.ACTIVITY_GROUPS.includes(group)) {
+      filter.activityGroup = group;
+    }
+
+    const [entries, total, groupBreakdown, globalBreakdown] = await Promise.all([
       ActivityLog.find(filter).sort({ createdAt: -1 }).skip((page - 1) * pageSize).limit(pageSize),
       ActivityLog.countDocuments(filter),
+      ActivityLog.aggregate([
+        { $match: baseFilter },
+        { $group: { _id: '$activityGroup', count: { $sum: 1 } } },
+      ]),
+      ActivityLog.aggregate([{ $group: { _id: '$activityGroup', count: { $sum: 1 } } }]),
     ]);
 
-    res.json({ entries, total, page, pages: Math.max(1, Math.ceil(total / pageSize)) });
+    const toCountMap = (rows) => {
+      const map = { admin: 0, learner: 0, security: 0, all: 0 };
+      for (const row of rows) {
+        if (row._id && map[row._id] !== undefined) map[row._id] = row.count;
+        else map.admin += row.count;
+        map.all += row.count;
+      }
+      return map;
+    };
+
+    res.json({
+      entries,
+      total,
+      page,
+      pageSize,
+      pages: Math.max(1, Math.ceil(total / pageSize)),
+      counts: toCountMap(groupBreakdown),
+      globalCounts: toCountMap(globalBreakdown),
+    });
   } catch (err) {
     next(err);
   }

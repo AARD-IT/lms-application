@@ -53,7 +53,11 @@ export default function EventAnnouncement() {
   const starts = new Date(event.startsAt);
   const ends = event.endsAt ? new Date(event.endsAt) : null;
   const now = Date.now();
-  const isOngoing = starts.getTime() <= now && (!ends || ends.getTime() >= now);
+  const endsMs = ends && ends.getTime() > starts.getTime() ? ends.getTime() : starts.getTime();
+  const isPast = now >= endsMs;
+  const isOngoing = Boolean(ends && ends.getTime() > starts.getTime() && now >= starts.getTime() && now < ends.getTime());
+
+  if (isPast) return null;
 
   const dateStr = starts.toLocaleDateString('en-IN', {
     weekday: 'short',
@@ -193,7 +197,7 @@ export default function EventAnnouncement() {
             View Event Details &rarr;
           </Button>
 
-          {event.joinUrl && (
+          {isOngoing && event.joinUrl && (
             <Button
               href={event.joinUrl}
               target="_blank"
