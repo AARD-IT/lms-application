@@ -51,7 +51,8 @@ const RESOURCE_LABEL = { pdf: 'PDF', doc: 'Document', slides: 'Slides', link: 'L
 /** Exact live lesson percentage matching backend `lessonProgressService.applyWatchReport`. */
 function computeLessonPercent(watchedSeconds, duration) {
   if (!duration || watchedSeconds <= 0) return 0;
-  if (duration - watchedSeconds <= 1) return 100;
+  const endTolerance = Math.max(1.5, Math.min(5, duration * 0.002));
+  if (duration - watchedSeconds <= endTolerance) return 100;
   return Math.min(99, Math.max(1, Math.round((watchedSeconds / duration) * 100)));
 }
 
@@ -70,8 +71,8 @@ export default function CourseLearning() {
   const [resources, setResources] = useState([]);
   const [resourcesError, setResourcesError] = useState('');
   const [tab, setTab] = useState('resources');
-  // Live watched duration and percentage merged with saved server ranges while playing.
-  const [liveSnapshot, setLiveSnapshot] = useState({ percent: 0, watchedSeconds: 0 });
+  // Live watched duration, percentage, and playback position merged with saved server ranges while playing.
+  const [liveSnapshot, setLiveSnapshot] = useState({ percent: 0, watchedSeconds: 0, position: 0 });
 
   const lessonsRef = useRef([]);
   const lastSavedAt = useRef(0);
@@ -94,7 +95,7 @@ export default function CourseLearning() {
   useEffect(() => {
     let cancelled = false;
     setStatus('loading');
-    setLiveSnapshot({ percent: 0, watchedSeconds: 0 });
+    setLiveSnapshot({ percent: 0, watchedSeconds: 0, position: 0 });
     lastSavedAt.current = 0;
     pendingRetryRef.current = null;
     if (retryTimerRef.current) {
@@ -225,16 +226,17 @@ export default function CourseLearning() {
               const prevProg = l.progress || {};
               const nextWatchedSeconds = Math.max(prevProg.watchedSeconds || 0, saved.watchedSeconds || 0);
               const nextPercent = Math.max(prevProg.percent || 0, saved.percent || 0);
+              const nextWatchedRanges =
+                totalRangeSeconds(saved.watchedRanges || []) >= totalRangeSeconds(prevProg.watchedRanges || [])
+                  ? saved.watchedRanges
+                  : prevProg.watchedRanges || [];
               return {
                 ...l,
                 progress: {
                   position: isStaleResponse ? prevProg.position ?? saved.position : saved.position,
                   percent: nextPercent,
                   watchedSeconds: nextWatchedSeconds,
-                  watchedRanges:
-                    (saved.watchedRanges?.length || 0) >= (prevProg.watchedRanges?.length || 0)
-                      ? saved.watchedRanges
-                      : prevProg.watchedRanges || [],
+                  watchedRanges: nextWatchedRanges,
                   completed: Boolean(prevProg.completed || saved.completed),
                   updatedAt: saved.updatedAt || prevProg.updatedAt,
                 },
@@ -284,8 +286,15 @@ export default function CourseLearning() {
       setLiveSnapshot((prev) => {
         const nextSeconds = Math.max(prev.watchedSeconds, mergedSeconds, activeLesson?.progress?.watchedSeconds || 0);
         const nextPercent = Math.max(prev.percent, computedPercent, activeLesson?.progress?.percent || 0);
-        if (nextSeconds === prev.watchedSeconds && nextPercent === prev.percent) return prev;
-        return { watchedSeconds: nextSeconds, percent: nextPercent };
+        const nextPosition = Number.isFinite(position) ? Math.max(0, position) : prev.position;
+        if (
+          nextSeconds === prev.watchedSeconds &&
+          nextPercent === prev.percent &&
+          nextPosition === prev.position
+        ) {
+          return prev;
+        }
+        return { watchedSeconds: nextSeconds, percent: nextPercent, position: nextPosition };
       });
 
       const now = Date.now();
@@ -373,6 +382,14 @@ export default function CourseLearning() {
   const previous = index > 0 ? lessons[index - 1] : null;
   const next = index < lessons.length - 1 ? lessons[index + 1] : null;
   const isCompleted = Boolean(lesson.progress?.completed);
+  const lessonDuration = Math.max(Number(lesson.duration) || 0, Number(lesson.progress?.duration) || 0);
+  const lessonPosition = isCompleted
+    ? lessonDuration
+    : liveSnapshot.position > 0
+      ? liveSnapshot.position
+      : Number(lesson.progress?.position) || 0;
+  const positionPercent =
+    lessonDuration > 0 ? Math.min(100, Math.round((lessonPosition / lessonDuration) * 100)) : 0;
   // Live lesson values (monotonic across saved DB progress + current playback session).
   const lessonPercent = isCompleted ? 100 : Math.max(lesson.progress?.percent || 0, liveSnapshot.percent);
   const lessonWatchedSeconds = isCompleted
@@ -520,9 +537,16 @@ export default function CourseLearning() {
                 </div>
 
                 <div className="mt-5">
-                  <div className="mb-1.5 flex items-center justify-between text-xs">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-medium text-ink-600">Video progress</span>
-                    <span className="font-semibold tabular-nums text-ink-900">{lessonPercent}% watched</span>
+                    <div className="flex flex-wrap items-center gap-3">
+                      {lessonPosition > 0 && lessonDuration > 0 && (
+                        <span className="tabular-nums text-ink-500">
+                          Position {formatDuration(lessonPosition)} / {formatDuration(lessonDuration)} ({positionPercent}%)
+                        </span>
+                      )}
+                      <span className="font-semibold tabular-nums text-ink-900">{lessonPercent}% watched</span>
+                    </div>
                   </div>
                   <ProgressBar
                     value={lessonPercent}
