@@ -321,7 +321,7 @@ export default function VideoPlayer({
       return;
     }
     const spans = collectPlayedRanges(video);
-    if (video.duration && spans.length) {
+    if (video.duration) {
       onProgress?.(video.currentTime, video.duration, false, spans);
     }
   };

@@ -183,8 +183,9 @@ function applyWatchReport(existing, report, lesson, now = Date.now()) {
   }));
   const watchedSeconds = Math.min(duration, totalLength(watchedRanges));
   const rawPercent = duration > 0 ? (watchedSeconds / duration) * 100 : 0;
+  const endTolerance = Math.max(1.5, Math.min(5, duration * 0.002));
   let percent = 0;
-  if (duration - watchedSeconds <= END_TOLERANCE_SECONDS) {
+  if (duration - watchedSeconds <= endTolerance) {
     percent = 100;
   } else if (watchedSeconds > 0) {
     percent = Math.min(99, Math.max(1, Math.round(rawPercent)));
