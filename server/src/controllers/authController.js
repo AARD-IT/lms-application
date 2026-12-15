@@ -116,6 +116,19 @@ async function register(req, res, next) {
       console.error('[sheets-signup] Background signup sync error:', err.message);
     });
 
+    await activity.log(
+      { user, ip: req.ip },
+      {
+        category: 'learner',
+        action: 'learner.registered',
+        actorType: 'learner',
+        activityGroup: 'learner',
+        summary: `${user.name} (${user.email}) registered a new learner account`,
+        entityType: 'user',
+        entityId: user._id,
+      }
+    );
+
     const token = generateToken(user, sessionId);
     res.status(201).json({ student: user, token });
   } catch (err) {
@@ -164,6 +177,18 @@ async function login(req, res, next) {
         }
       }
       await user.save();
+      await activity.log(
+        { user, ip: req.ip },
+        {
+          category: 'security',
+          action: 'auth.login_failed',
+          actorType: user.role === 'admin' ? 'admin' : 'learner',
+          activityGroup: 'security',
+          summary: `Failed sign-in attempt for ${user.email}`,
+          entityType: 'user',
+          entityId: user._id,
+        }
+      );
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
@@ -174,6 +199,18 @@ async function login(req, res, next) {
     }
 
     if (user.status === 'suspended') {
+      await activity.log(
+        { user, ip: req.ip },
+        {
+          category: 'security',
+          action: 'auth.login_blocked_suspended',
+          actorType: user.role === 'admin' ? 'admin' : 'learner',
+          activityGroup: 'security',
+          summary: `Suspended account sign-in attempt blocked for ${user.email}`,
+          entityType: 'user',
+          entityId: user._id,
+        }
+      );
       return res.status(403).json({ error: 'Your account is suspended. Please contact support.' });
     }
 
@@ -264,7 +301,22 @@ async function login(req, res, next) {
         {
           category: 'security',
           action: 'auth.admin_login',
+          actorType: 'admin',
+          activityGroup: 'security',
           summary: `${responseUser.name} signed in to the admin panel`,
+          entityType: 'user',
+          entityId: responseUser._id,
+        }
+      );
+    } else {
+      await activity.log(
+        { user: responseUser, ip: req.ip },
+        {
+          category: 'learner',
+          action: 'auth.learner_login',
+          actorType: 'learner',
+          activityGroup: 'learner',
+          summary: `${responseUser.name} signed in to LMS`,
           entityType: 'user',
           entityId: responseUser._id,
         }
@@ -581,6 +633,15 @@ async function updateMe(req, res, next) {
       syncLearnerProfileToSheets(req.user).catch((err) => {
         console.error('[sheets-sync] updateMe error:', err.message);
       });
+      await activity.log(req, {
+        category: 'learner',
+        action: 'learner.profile_updated',
+        actorType: 'learner',
+        activityGroup: 'learner',
+        summary: `${req.user.name} updated their learner profile`,
+        entityType: 'user',
+        entityId: req.user._id,
+      });
     }
 
     res.json(req.user);
@@ -654,6 +715,18 @@ async function forgotPassword(req, res, next) {
     if (Date.now() - issuedAt < 60000) return res.json(generic);
 
     await sendResetLink(user);
+    await activity.log(
+      { user, ip: req.ip },
+      {
+        category: 'security',
+        action: 'auth.password_reset_requested',
+        actorType: user.role === 'admin' ? 'admin' : 'learner',
+        activityGroup: 'security',
+        summary: `Password reset requested for ${user.email}`,
+        entityType: 'user',
+        entityId: user._id,
+      }
+    );
     res.json(generic);
   } catch (err) {
     next(err);
@@ -779,6 +852,15 @@ async function logout(req, res) {
           }
         );
         disconnectUserSockets(req.user._id, req.sessionId);
+        await activity.log(req, {
+          category: req.user.role === 'admin' ? 'security' : 'learner',
+          action: 'auth.logout',
+          actorType: req.user.role === 'admin' ? 'admin' : 'learner',
+          activityGroup: req.user.role === 'admin' ? 'security' : 'learner',
+          summary: `${req.user.name} signed out`,
+          entityType: 'user',
+          entityId: req.user._id,
+        });
       }
     }
   } catch (err) {

@@ -15,10 +15,15 @@ const CATEGORIES = [
   'learner',
   'certificate',
   'task',
+  'support',
+  'auth',
   'settings',
   'team',
   'security',
 ];
+
+const ACTOR_TYPES = ['admin', 'learner', 'system', 'unknown'];
+const ACTIVITY_GROUPS = ['admin', 'learner', 'security'];
 
 const activityLogSchema = new mongoose.Schema(
   {
@@ -26,6 +31,8 @@ const activityLogSchema = new mongoose.Schema(
     // Denormalised so the log still reads correctly after an account is removed.
     actorName: { type: String, default: 'System' },
     actorEmail: { type: String, default: '' },
+    actorType: { type: String, enum: ACTOR_TYPES, default: 'unknown', index: true },
+    activityGroup: { type: String, enum: ACTIVITY_GROUPS, default: 'admin', index: true },
 
     category: { type: String, enum: CATEGORIES, required: true, index: true },
     action: { type: String, required: true },
@@ -41,6 +48,8 @@ const activityLogSchema = new mongoose.Schema(
 );
 
 activityLogSchema.index({ createdAt: -1 });
+activityLogSchema.index({ activityGroup: 1, createdAt: -1 });
+activityLogSchema.index({ actorType: 1, createdAt: -1 });
 
 activityLogSchema.set('toJSON', {
   transform(_doc, ret) {
@@ -53,5 +62,7 @@ activityLogSchema.set('toJSON', {
 
 const ActivityLog = mongoose.model('ActivityLog', activityLogSchema);
 ActivityLog.CATEGORIES = CATEGORIES;
+ActivityLog.ACTOR_TYPES = ACTOR_TYPES;
+ActivityLog.ACTIVITY_GROUPS = ACTIVITY_GROUPS;
 
 module.exports = ActivityLog;

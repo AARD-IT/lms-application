@@ -346,7 +346,11 @@ export default function EventManager({ courses = [], onChanged }) {
         <div className="divide-y divide-ink-100">
           {events.map((event) => {
             const starts = new Date(event.startsAt);
-            const isPast = starts.getTime() < now;
+            const ends = event.endsAt ? new Date(event.endsAt) : null;
+            const hasValidEnd = Boolean(ends && ends.getTime() > starts.getTime());
+            const isUpcoming = starts.getTime() > now;
+            const isOngoing = hasValidEnd && starts.getTime() <= now && now < ends.getTime();
+            const isPast = !isUpcoming && !isOngoing;
             const mode = (event.mode || 'online').toLowerCase();
 
             return (
@@ -361,11 +365,14 @@ export default function EventManager({ courses = [], onChanged }) {
                       {mode.toUpperCase()}
                     </Badge>
                     {event.published === false && <Badge tone="neutral">Draft</Badge>}
+                    {isOngoing && <Badge tone="success">LIVE NOW</Badge>}
+                    {isUpcoming && <Badge tone="primary">Upcoming</Badge>}
                     {isPast && <Badge tone="neutral">Past</Badge>}
                   </div>
                   <p className="mt-0.5 text-xs text-ink-500">
                     {TYPES.find((t) => t.value === event.type)?.label || 'Event'} ·{' '}
                     {starts.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}
+                    {hasValidEnd ? ` – ${ends.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : ''}
                     {event.location ? ` · ${event.location}` : ''}
                   </p>
                 </div>

@@ -4,6 +4,32 @@ const { notifyUsers, activeLearnerIds } = require('../services/notificationServi
 const activity = require('../services/activityService');
 const { learnerIdsWithAccess } = require('../services/enrolmentService');
 
+const APP_TIMEZONE = process.env.APP_TIMEZONE || 'Asia/Kolkata';
+const ALLOWED_EVENT_TYPES = ['webinar', 'workshop', 'program', 'placement', 'other'];
+
+/**
+ * Authoritative timestamp-based event lifecycle calculation.
+ * Never trusts stale manual status strings when event timing dictates status.
+ *
+ * - UPCOMING: now < startsAt
+ * - ONGOING:  now >= startsAt && endsAt && now < endsAt
+ * - PAST:     (endsAt && now >= endsAt) || (!endsAt && now >= startsAt)
+ */
+function computeEventLifecycle(event, now = new Date()) {
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  const startsMs = event?.startsAt ? new Date(event.startsAt).getTime() : NaN;
+  const endsMs = event?.endsAt ? new Date(event.endsAt).getTime() : NaN;
+
+  if (!Number.isFinite(startsMs)) return 'past';
+  if (nowMs < startsMs) return 'upcoming';
+  if (Number.isFinite(endsMs) && endsMs > startsMs) {
+    return nowMs < endsMs ? 'ongoing' : 'past';
+  }
+  return 'past';
+}
+
+const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 /** Fields the admin dashboard may set on an event. */
 function buildFields(body = {}) {
   const fields = {};
@@ -56,14 +82,32 @@ function buildFields(body = {}) {
  */
 const JOIN_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-function forStudent(event) {
+function forStudent(event, now = new Date()) {
   const json = event.toJSON ? event.toJSON() : { ...event };
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
   const startsAt = new Date(json.startsAt).getTime();
-  const withinWindow = startsAt - Date.now() <= JOIN_WINDOW_MS;
+  const lifecycleStatus = computeEventLifecycle(json, nowMs);
+  const withinWindow = startsAt - nowMs <= JOIN_WINDOW_MS;
 
-  if (!withinWindow) {
+  json.status = lifecycleStatus;
+  json.lifecycleStatus = lifecycleStatus;
+  json.isUpcoming = lifecycleStatus === 'upcoming';
+  json.isOngoing = lifecycleStatus === 'ongoing';
+  json.isPast = lifecycleStatus === 'past';
+
+  if (lifecycleStatus === 'past') {
+    delete json.joinUrl;
+    delete json.joinUrlAvailableAt;
+    json.joinAvailable = false;
+    json.joinExpired = true;
+  } else if (!withinWindow) {
     delete json.joinUrl;
     json.joinUrlAvailableAt = new Date(startsAt - JOIN_WINDOW_MS);
+    json.joinAvailable = false;
+    json.joinExpired = false;
+  } else {
+    json.joinAvailable = lifecycleStatus === 'ongoing' && Boolean(json.joinUrl);
+    json.joinExpired = false;
   }
 
   if (!json.mode) {
@@ -87,18 +131,21 @@ async function sendEventNotification(event) {
 
     const starts = new Date(event.startsAt);
     const dateStr = starts.toLocaleDateString('en-IN', {
+      timeZone: APP_TIMEZONE,
       weekday: 'short',
       day: 'numeric',
       month: 'short',
       year: 'numeric',
     });
     const startTimeStr = starts.toLocaleTimeString('en-IN', {
+      timeZone: APP_TIMEZONE,
       hour: '2-digit',
       minute: '2-digit',
       hour12: true,
     });
     const endTimeStr = event.endsAt
       ? new Date(event.endsAt).toLocaleTimeString('en-IN', {
+          timeZone: APP_TIMEZONE,
           hour: '2-digit',
           minute: '2-digit',
           hour12: true,
@@ -125,30 +172,44 @@ async function sendEventNotification(event) {
 }
 
 /**
- * GET /api/events?scope=upcoming|ongoing|past|all
+ * GET /api/events?scope=upcoming|ongoing|past|all&type=&search=
  * Public: the events list is part of the marketing surface.
  */
 async function listEvents(req, res, next) {
   try {
-    const scope = req.query.scope || 'upcoming';
+    const scope = String(req.query.scope || 'upcoming').toLowerCase();
+    const typeFilter = req.query.type ? String(req.query.type).toLowerCase() : '';
+    const search = req.query.search ? String(req.query.search).trim() : '';
     const now = new Date();
 
     const filter = { published: true };
     let sort = { startsAt: 1 };
 
     if (scope === 'upcoming') {
-      filter.$or = [{ startsAt: { $gte: now } }, { endsAt: { $gte: now } }];
+      filter.startsAt = { $gt: now };
     } else if (scope === 'ongoing') {
       filter.startsAt = { $lte: now };
-      filter.$or = [{ endsAt: { $gte: now } }, { endsAt: null }];
+      filter.endsAt = { $gt: now };
     } else if (scope === 'past') {
       filter.$or = [
-        { endsAt: { $lt: now } },
-        { endsAt: null, startsAt: { $lt: now } },
+        { endsAt: { $lte: now } },
+        { endsAt: null, startsAt: { $lte: now } },
+        { endsAt: { $exists: false }, startsAt: { $lte: now } },
       ];
       sort = { startsAt: -1 };
     } else if (scope === 'all') {
       sort = { startsAt: -1 };
+    }
+
+    if (typeFilter && ALLOWED_EVENT_TYPES.includes(typeFilter)) {
+      filter.type = typeFilter;
+    }
+
+    if (search) {
+      const pattern = new RegExp(escapeRegex(search), 'i');
+      filter.$and = (filter.$and || []).concat([
+        { $or: [{ title: pattern }, { summary: pattern }, { host: pattern }, { location: pattern }] },
+      ]);
     }
 
     const events = await Event.find(filter)
@@ -156,7 +217,7 @@ async function listEvents(req, res, next) {
       .sort(sort)
       .limit(100);
 
-    res.json(events.map(forStudent));
+    res.json(events.map((event) => forStudent(event, now)));
   } catch (err) {
     next(err);
   }
@@ -169,16 +230,19 @@ async function listEvents(req, res, next) {
 async function getLatestAnnouncement(_req, res, next) {
   try {
     const now = new Date();
-    // Prioritize newest active upcoming or ongoing event
+    // Only surface strictly upcoming or currently live ongoing events (never past events)
     const event = await Event.findOne({
       published: true,
-      $or: [{ startsAt: { $gte: now } }, { endsAt: { $gte: now } }],
+      $or: [
+        { startsAt: { $gt: now } },
+        { startsAt: { $lte: now }, endsAt: { $gt: now } },
+      ],
     })
       .populate('courseId', 'title')
       .sort({ createdAt: -1, startsAt: 1 });
 
     if (!event) return res.json({ event: null });
-    res.json({ event: forStudent(event) });
+    res.json({ event: forStudent(event, now) });
   } catch (err) {
     next(err);
   }
@@ -189,7 +253,7 @@ async function getEvent(req, res, next) {
   try {
     const event = await Event.findById(req.params.id);
     if (!event || !event.published) return res.status(404).json({ error: 'Event not found' });
-    res.json(forStudent(event));
+    res.json(forStudent(event, new Date()));
   } catch (err) {
     next(err);
   }
@@ -197,11 +261,18 @@ async function getEvent(req, res, next) {
 
 /* ---------------------------------------------------------------- admin */
 
-/** GET /api/admin/events — includes drafts and full join links. */
+/** GET /api/admin/events — includes drafts, full join links, and calculated lifecycle status. */
 async function listAllEvents(_req, res, next) {
   try {
+    const now = new Date();
     const events = await Event.find().sort({ startsAt: -1 }).limit(200);
-    res.json(events);
+    res.json(
+      events.map((event) => {
+        const json = event.toJSON();
+        json.lifecycleStatus = computeEventLifecycle(json, now);
+        return json;
+      })
+    );
   } catch (err) {
     next(err);
   }
@@ -213,6 +284,9 @@ async function createEvent(req, res, next) {
     const fields = buildFields(req.body);
     if (!fields.title) return res.status(400).json({ error: 'title is required' });
     if (!fields.startsAt) return res.status(400).json({ error: 'A valid start date/time is required' });
+    if (fields.endsAt && fields.endsAt.getTime() <= fields.startsAt.getTime()) {
+      return res.status(400).json({ error: 'End date/time must be after start date/time' });
+    }
 
     const event = await Event.create({ ...fields, createdBy: req.user._id });
 
@@ -229,7 +303,9 @@ async function createEvent(req, res, next) {
       entityId: event._id,
     });
 
-    res.status(201).json(event);
+    const json = event.toJSON();
+    json.lifecycleStatus = computeEventLifecycle(json);
+    res.status(201).json(json);
   } catch (err) {
     next(err);
   }
@@ -243,6 +319,11 @@ async function updateEvent(req, res, next) {
 
     const wasPublished = existing.published;
     const fields = buildFields(req.body);
+    const effectiveStartsAt = fields.startsAt || existing.startsAt;
+    const effectiveEndsAt = fields.endsAt !== undefined ? fields.endsAt : existing.endsAt;
+    if (effectiveEndsAt && effectiveStartsAt && new Date(effectiveEndsAt).getTime() <= new Date(effectiveStartsAt).getTime()) {
+      return res.status(400).json({ error: 'End date/time must be after start date/time' });
+    }
 
     const event = await Event.findByIdAndUpdate(req.params.id, fields, {
       new: true,
@@ -261,7 +342,9 @@ async function updateEvent(req, res, next) {
       entityId: event._id,
     });
 
-    res.json(event);
+    const json = event.toJSON();
+    json.lifecycleStatus = computeEventLifecycle(json);
+    res.json(json);
   } catch (err) {
     next(err);
   }
@@ -279,6 +362,8 @@ async function deleteEvent(req, res, next) {
 }
 
 module.exports = {
+  computeEventLifecycle,
+  forStudent,
   listEvents,
   getEvent,
   getLatestAnnouncement,

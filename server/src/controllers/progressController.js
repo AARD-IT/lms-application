@@ -5,6 +5,7 @@ const { notifyUser } = require('../services/notificationService');
 const certificateService = require('../services/certificateService');
 const settingsService = require('../services/settingsService');
 const lessonProgress = require('../services/lessonProgressService');
+const activity = require('../services/activityService');
 
 const MILESTONES = [50, 100];
 
@@ -152,6 +153,20 @@ async function saveProgress(req, res, next) {
       await certificateService
         .issueForCourse(req.student.id, lesson.courseId)
         .catch((err) => console.error('[progress] certificate issue failed:', err.message));
+
+      await activity.log(
+        { user: req.user || req.student, ip: req.ip },
+        {
+          category: 'course',
+          action: 'lesson.completed',
+          actorType: 'learner',
+          activityGroup: 'learner',
+          summary: `Completed lesson "${lesson.title}"`,
+          entityType: 'lesson',
+          entityId: lesson._id,
+          meta: { courseId: String(lesson.courseId) },
+        }
+      );
     }
 
     const [courseLessons, courseProgressRows] = await Promise.all([

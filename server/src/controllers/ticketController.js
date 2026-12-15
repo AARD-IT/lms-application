@@ -6,6 +6,7 @@ const {
   STATUS_LABELS,
 } = require('../services/ticketEmailService');
 const { notifyAdmins, notifyUser } = require('../services/notificationService');
+const activity = require('../services/activityService');
 
 const GOOGLE_DRIVE_REGEX = /https?:\/\/(drive|docs)\.google\.com\/[^\s]+/i;
 
@@ -87,6 +88,16 @@ async function createTicket(req, res, next) {
       message: `${req.user.name} submitted a ticket for ${ticket.technology}: "${cleanDesc.slice(0, 80)}${cleanDesc.length > 80 ? '...' : ''}"`,
       link: `/admin/tickets/${ticket._id}`,
     }).catch((err) => console.error('[TicketNotify] Failed to notify admins:', err.message));
+
+    await activity.log(req, {
+      category: 'support',
+      action: 'ticket.created',
+      actorType: 'learner',
+      activityGroup: 'learner',
+      summary: `Submitted support ticket ${ticket.ticketId} (${ticket.technology})`,
+      entityType: 'ticket',
+      entityId: ticket._id,
+    });
 
     res.status(201).json({
       success: true,
@@ -223,6 +234,16 @@ async function studentReply(req, res, next) {
       message: `${req.user.name} replied on ticket ${ticket.ticketId}: "${cleanMsg.slice(0, 80)}"`,
       link: `/admin/tickets/${ticket._id}`,
     }).catch((err) => console.error('[TicketNotify] Failed to notify admins of reply:', err.message));
+
+    await activity.log(req, {
+      category: 'support',
+      action: 'ticket.replied',
+      actorType: 'learner',
+      activityGroup: 'learner',
+      summary: `Replied on support ticket ${ticket.ticketId}`,
+      entityType: 'ticket',
+      entityId: ticket._id,
+    });
 
     res.json({
       success: true,

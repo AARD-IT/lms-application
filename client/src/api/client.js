@@ -495,8 +495,8 @@ export const assignCouponToExternalPayment = (id, payload) =>
   api.post(`/admin/external-payments/${id}/assign-coupon`, payload).then((r) => r.data);
 
 // --- upcoming events --------------------------------------------------------
-export const getEvents = (scope = 'upcoming') =>
-  api.get('/events', { params: { scope } }).then((r) => r.data);
+export const getEvents = (scope = 'upcoming', params = {}) =>
+  api.get('/events', { params: { scope, ...params } }).then((r) => r.data);
 export const getLatestEventAnnouncement = () =>
   api.get('/events/announcement').then((r) => r.data);
 export const getEvent = (id) => api.get(`/events/${id}`).then((r) => r.data);
