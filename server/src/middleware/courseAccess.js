@@ -1,7 +1,6 @@
 const mongoose = require('mongoose');
 const Lesson = require('../models/Lesson');
 const { courseAccessFor } = require('../services/enrolmentService');
-const lessonProgress = require('../services/lessonProgressService');
 
 /**
  * Gate for a course's lessons, video stream, progress and reviews. Lets
@@ -41,34 +40,12 @@ function requireCourseAccess(resolveCourseId) {
 }
 
 /**
- * Sequential unlocking: refuses a lesson the learner has not reached yet —
- * its details, its video stream (so a copied stream URL does not work either)
- * and progress saves for it. Runs after requireCourseAccess, which supplies
- * req.courseId and req.courseAccess. Staff are never locked out.
+ * Legacy no-op guard kept for compatibility — sequential lesson locking is removed.
+ * Course/package-level authorization remains enforced by `requireCourseAccess`.
  */
-function requireLessonUnlocked(resolveLessonId) {
-  return async function (req, res, next) {
-    try {
-      const lessonId = await resolveLessonId(req);
-      // Missing or malformed ids are left for the handler to 404.
-      if (!lessonId || !mongoose.isValidObjectId(lessonId)) return next();
-
-      const locked = await lessonProgress.isLessonLocked({
-        studentId: req.user.id,
-        courseId: req.courseId,
-        lessonId,
-        access: req.courseAccess,
-      });
-      if (locked) {
-        return res.status(403).json({
-          error: 'This lesson is locked. Finish the previous lesson to unlock it.',
-          code: 'LESSON_LOCKED',
-        });
-      }
-      next();
-    } catch (err) {
-      next(err);
-    }
+function requireLessonUnlocked() {
+  return function (_req, _res, next) {
+    next();
   };
 }
 

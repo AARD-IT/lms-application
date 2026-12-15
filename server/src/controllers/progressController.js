@@ -9,6 +9,30 @@ const lessonProgress = require('../services/lessonProgressService');
 const MILESTONES = [50, 100];
 
 /**
+ * Per-(studentId, lessonId) in-process promise queue and latest client timestamp map
+ * so overlapping progress requests (`timeupdate`, `pause`, `pagehide`) never race
+ * on read-modify-write or let an older delayed request overwrite a newer position.
+ */
+const saveLocks = new Map();
+const latestClientTs = new Map();
+
+async function withLessonSaveLock(key, fn) {
+  const prev = saveLocks.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  saveLocks.set(key, prev.then(() => current, () => current));
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (saveLocks.get(key) === current) saveLocks.delete(key);
+  }
+}
+
+/**
  * After a lesson is newly marked complete, checks whether the student's
  * overall course completion just crossed a milestone (50%/100%) and, if so,
  * notifies them. Completing one lesson can only move the percentage up, so
@@ -47,6 +71,7 @@ function progressPayload(lessonId, progress) {
     duration: progress?.duration || 0,
     percent: progress?.percent || 0,
     watchedSeconds: progress?.watchedSeconds || 0,
+    watchedRanges: Array.isArray(progress?.watchedRanges) ? progress.watchedRanges : [],
     completed: Boolean(progress?.completed),
     updatedAt: progress?.updatedAt || null,
   };
@@ -68,30 +93,54 @@ async function saveProgress(req, res, next) {
     const lesson = await Lesson.findById(lessonId);
     if (!lesson) return res.status(404).json({ error: 'Lesson not found' });
 
-    const existing = await Progress.findOne({ studentId: req.student.id, lessonId });
-    const report = lessonProgress.applyWatchReport(existing, req.body, lesson);
-    if (report.error) return res.status(400).json({ error: report.error });
+    const lockKey = `${req.student.id}:${String(lessonId)}`;
+    const { progress, completed, wasCompleted, error: saveErr } = await withLessonSaveLock(
+      lockKey,
+      async () => {
+        const existing = await Progress.findOne({ studentId: req.student.id, lessonId });
+        const report = lessonProgress.applyWatchReport(existing, req.body, lesson);
+        if (report.error) return { error: report.error };
 
-    // "Watched enough" threshold — Settings → Learning rules.
-    const { learning } = await settingsService.get();
-    const wasCompleted = existing?.completed ?? false;
-    const completed = wasCompleted || report.percent >= learning.lessonCompletePercent;
+        // Prevent an older delayed asynchronous request from overwriting a newer position.
+        const reqClientTs = Number(req.body?.clientTs);
+        const prevClientTs = latestClientTs.get(lockKey) || 0;
+        const isStalePosition =
+          Number.isFinite(reqClientTs) && reqClientTs > 0 && reqClientTs < prevClientTs;
+        if (Number.isFinite(reqClientTs) && reqClientTs > prevClientTs) {
+          if (latestClientTs.size >= 5000) {
+            latestClientTs.delete(latestClientTs.keys().next().value);
+          }
+          latestClientTs.set(lockKey, reqClientTs);
+        }
 
-    const progress = await Progress.findOneAndUpdate(
-      { studentId: req.student.id, lessonId },
-      {
-        studentId: req.student.id,
-        lessonId,
-        courseId: lesson.courseId,
-        position: report.position,
-        duration: report.duration,
-        percent: report.percent,
-        watchedSeconds: report.watchedSeconds,
-        watchedRanges: report.watchedRanges,
-        completed,
-      },
-      { new: true, upsert: true }
+        // "Watched enough" threshold — Settings → Learning rules.
+        const { learning } = await settingsService.get();
+        const priorCompleted = existing?.completed ?? false;
+        const finalPercent = Math.max(Number(existing?.percent) || 0, report.percent);
+        const finalWatchedSeconds = Math.max(Number(existing?.watchedSeconds) || 0, report.watchedSeconds);
+        const finalPosition = isStalePosition && existing ? existing.position : report.position;
+        const nextCompleted = priorCompleted || finalPercent >= learning.lessonCompletePercent;
+
+        const saved = await Progress.findOneAndUpdate(
+          { studentId: req.student.id, lessonId },
+          {
+            studentId: req.student.id,
+            lessonId,
+            courseId: lesson.courseId,
+            position: finalPosition,
+            duration: report.duration,
+            percent: finalPercent,
+            watchedSeconds: finalWatchedSeconds,
+            watchedRanges: report.watchedRanges,
+            completed: nextCompleted,
+          },
+          { new: true, upsert: true }
+        );
+        return { progress: saved, completed: nextCompleted, wasCompleted: priorCompleted };
+      }
     );
+
+    if (saveErr) return res.status(400).json({ error: saveErr });
 
     if (completed && !wasCompleted) {
       await checkCourseMilestone(req.student.id, lesson.courseId);
@@ -105,9 +154,19 @@ async function saveProgress(req, res, next) {
         .catch((err) => console.error('[progress] certificate issue failed:', err.message));
     }
 
+    const [courseLessons, courseProgressRows] = await Promise.all([
+      Lesson.find({ courseId: lesson.courseId }).select('_id duration').lean(),
+      Progress.find({ studentId: req.student.id, courseId: lesson.courseId })
+        .select('lessonId duration watchedSeconds percent completed')
+        .lean(),
+    ]);
+    const courseProgress = lessonProgress.computeCourseProgress(courseLessons, courseProgressRows);
+
     res.json({
       ...progressPayload(progress.lessonId, progress),
-      // Completing a lesson unlocks the next one; the player refreshes its list.
+      courseProgress: courseProgress.progress,
+      completedLessons: courseProgress.completedLessons,
+      lessonCount: courseProgress.lessonCount,
       justCompleted: completed && !wasCompleted,
     });
   } catch (err) {

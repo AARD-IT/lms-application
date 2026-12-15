@@ -29,8 +29,6 @@ const { requireAuth, optionalAuth, requireAdmin, requireSuperAdmin } = require('
 const {
   requireCourseAccess,
   resolveCourseId,
-  requireLessonUnlocked,
-  resolveLessonId,
 } = require('../middleware/courseAccess');
 const { uploadThumbnail } = require('../middleware/upload');
 const { uploadDocument } = require('../middleware/fileUpload');
@@ -225,7 +223,6 @@ router.get(
   '/lessons/:id',
   requireAuth,
   requireCourseAccess(resolveCourseId.fromLessonParam('id')),
-  requireLessonUnlocked(resolveLessonId.fromParam('id')),
   lessonController.getLesson
 );
 
@@ -295,16 +292,12 @@ router.get(
   '/videos/:lessonId/stream',
   requireAuth,
   requireCourseAccess(resolveCourseId.fromLessonParam('lessonId')),
-  // Sequential unlocking applies to the stream itself, so a copied URL for a
-  // locked lesson does not play either.
-  requireLessonUnlocked(resolveLessonId.fromParam('lessonId')),
   videoController.streamLessonVideo
 );
 router.get(
   '/videos/:lessonId/info',
   requireAuth,
   requireCourseAccess(resolveCourseId.fromLessonParam('lessonId')),
-  requireLessonUnlocked(resolveLessonId.fromParam('lessonId')),
   videoController.getVideoInfo
 );
 
@@ -313,7 +306,6 @@ router.post(
   '/progress',
   requireAuth,
   requireCourseAccess(resolveCourseId.fromLessonBody('lessonId')),
-  requireLessonUnlocked(resolveLessonId.fromBody('lessonId')),
   progressController.saveProgress
 );
 router.get('/progress/:lessonId', requireAuth, progressController.getProgress);

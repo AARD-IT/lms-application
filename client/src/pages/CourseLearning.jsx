@@ -20,6 +20,7 @@ import {
   getCourseResources,
   getProgress,
   saveProgress,
+  saveProgressKeepalive,
   streamUrl,
   toErrorMessage,
 } from '../api/client';
@@ -35,9 +36,11 @@ import VideoPlayer from '../components/VideoPlayer.jsx';
 import { ErrorState, LoadingState } from '../components/States.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { formatDuration } from '../utils/format.js';
+import { computeCourseProgress, mergeWatchedRanges, totalRangeSeconds } from '../utils/course.js';
 
 /** Progress is pushed to the API at most this often while the video plays. */
 const SAVE_INTERVAL_MS = 8000;
+const RETRY_DELAY_MS = 2500;
 
 /** Per-lesson notes are local to the browser until a notes API exists. */
 const notesKey = (lessonId) => `lms.notes.${lessonId}`;
@@ -45,11 +48,11 @@ const notesKey = (lessonId) => `lms.notes.${lessonId}`;
 const RESOURCE_ICON = { pdf: FileText, doc: FileText, slides: Presentation, link: LinkIcon };
 const RESOURCE_LABEL = { pdf: 'PDF', doc: 'Document', slides: 'Slides', link: 'Link' };
 
-/** Share of the video covered by the played spans, 0–100. */
-function coveragePercent(watched, duration) {
-  if (!duration || !Array.isArray(watched)) return 0;
-  const seconds = watched.reduce((sum, [start, end]) => sum + Math.max(0, end - start), 0);
-  return Math.min(100, Math.floor((seconds / duration) * 100));
+/** Exact live lesson percentage matching backend `lessonProgressService.applyWatchReport`. */
+function computeLessonPercent(watchedSeconds, duration) {
+  if (!duration || watchedSeconds <= 0) return 0;
+  if (duration - watchedSeconds <= 1) return 100;
+  return Math.min(99, Math.max(1, Math.round((watchedSeconds / duration) * 100)));
 }
 
 export default function CourseLearning() {
@@ -67,19 +70,37 @@ export default function CourseLearning() {
   const [resources, setResources] = useState([]);
   const [resourcesError, setResourcesError] = useState('');
   const [tab, setTab] = useState('resources');
-  // How much of this video has been played in this visit — shown live,
-  // between the periodic saves that bring back the server's figure.
-  const [livePercent, setLivePercent] = useState(0);
+  // Live watched duration and percentage merged with saved server ranges while playing.
+  const [liveSnapshot, setLiveSnapshot] = useState({ percent: 0, watchedSeconds: 0 });
 
+  const lessonsRef = useRef([]);
   const lastSavedAt = useRef(0);
+  const saveSeqRef = useRef(0);
   const lastSave = useRef(Promise.resolve(null));
+  const pendingRetryRef = useRef(null);
+  const retryTimerRef = useRef(null);
   const tabsRef = useRef(null);
+
+  useEffect(() => {
+    lessonsRef.current = lessons;
+  }, [lessons]);
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     setStatus('loading');
-    setLivePercent(0);
+    setLiveSnapshot({ percent: 0, watchedSeconds: 0 });
     lastSavedAt.current = 0;
+    pendingRetryRef.current = null;
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
 
     Promise.all([getCourse(courseId), getCourseLessons(courseId), getProgress(lessonId)])
       .then(([courseData, lessonData, progressData]) => {
@@ -93,9 +114,24 @@ export default function CourseLearning() {
           setStatus('error');
           return;
         }
+        const mergedLessons = lessonData.map((l) =>
+          l._id === lessonId && progressData
+            ? {
+                ...l,
+                progress: {
+                  position: progressData.position ?? l.progress?.position ?? 0,
+                  percent: progressData.percent ?? l.progress?.percent ?? 0,
+                  watchedSeconds: progressData.watchedSeconds ?? l.progress?.watchedSeconds ?? 0,
+                  watchedRanges: progressData.watchedRanges ?? l.progress?.watchedRanges ?? [],
+                  completed: Boolean(progressData.completed ?? l.progress?.completed),
+                  updatedAt: progressData.updatedAt ?? l.progress?.updatedAt ?? null,
+                },
+              }
+            : l
+        );
         setCourse(courseData);
-        setLessons(lessonData);
-        // Finished lessons restart from the top; unfinished ones resume.
+        setLessons(mergedLessons);
+        // Finished lessons restart from the top; unfinished ones resume without counting resume seek.
         setResumeAt(progressData.completed ? 0 : progressData.position || 0);
         setStatus('ready');
       })
@@ -151,7 +187,7 @@ export default function CourseLearning() {
     }
   };
 
-  /** Re-reads the lesson list — after a completion, so the next lesson unlocks. */
+  /** Re-reads the lesson list to keep progress and completion status fresh. */
   const refreshLessons = useCallback(
     () =>
       getCourseLessons(courseId)
@@ -163,64 +199,110 @@ export default function CourseLearning() {
     [courseId]
   );
 
-  /**
-   * Throttled progress save: every 8s while playing, plus immediately on
-   * pause, on end and when leaving the lesson. `watched` is the spans of the
-   * video actually played; the server turns them into the lesson's percent.
-   */
-  const handleProgress = useCallback(
-    (position, duration, force = false, watched = []) => {
-      if (!duration || !Number.isFinite(duration)) return;
+  const flushProgressToServer = useCallback(
+    (payload, { keepalive = false } = {}) => {
+      const enrichedPayload = { ...payload, clientTs: payload.clientTs || Date.now() };
+      const reqSeq = ++saveSeqRef.current;
 
-      // Only re-render when the whole-number percentage moves.
-      const sessionPercent = coveragePercent(watched, duration);
-      setLivePercent((prev) => (sessionPercent > prev ? sessionPercent : prev));
+      if (keepalive) {
+        saveProgressKeepalive(enrichedPayload);
+      }
+      lastSavedAt.current = Date.now();
+      const targetLessonId = enrichedPayload.lessonId;
 
-      const now = Date.now();
-      if (!force && now - lastSavedAt.current < SAVE_INTERVAL_MS) return;
-      lastSavedAt.current = now;
-
-      lastSave.current = saveProgress({ lessonId, position, duration, watched })
+      lastSave.current = saveProgress(enrichedPayload)
         .then((saved) => {
+          pendingRetryRef.current = null;
+          if (retryTimerRef.current) {
+            clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+          }
+          // Ignore stale out-of-order response overwriting newer position, while preserving monotonic watch totals
+          const isStaleResponse = reqSeq < saveSeqRef.current;
           setLessons((prev) =>
-            prev.map((l) =>
-              l._id === lessonId
-                ? {
-                    ...l,
-                    progress: {
-                      position: saved.position,
-                      percent: saved.percent,
-                      watchedSeconds: saved.watchedSeconds,
-                      completed: saved.completed,
-                      updatedAt: saved.updatedAt,
-                    },
-                  }
-                : l
-            )
+            prev.map((l) => {
+              if (l._id !== targetLessonId) return l;
+              const prevProg = l.progress || {};
+              const nextWatchedSeconds = Math.max(prevProg.watchedSeconds || 0, saved.watchedSeconds || 0);
+              const nextPercent = Math.max(prevProg.percent || 0, saved.percent || 0);
+              return {
+                ...l,
+                progress: {
+                  position: isStaleResponse ? prevProg.position ?? saved.position : saved.position,
+                  percent: nextPercent,
+                  watchedSeconds: nextWatchedSeconds,
+                  watchedRanges:
+                    (saved.watchedRanges?.length || 0) >= (prevProg.watchedRanges?.length || 0)
+                      ? saved.watchedRanges
+                      : prevProg.watchedRanges || [],
+                  completed: Boolean(prevProg.completed || saved.completed),
+                  updatedAt: saved.updatedAt || prevProg.updatedAt,
+                },
+              };
+            })
           );
-          // Finishing this lesson unlocks the next — fetch the new lock states.
           if (saved.justCompleted) refreshLessons();
           return saved;
         })
         .catch(() => {
-          /* progress saving is best-effort — never interrupt playback */
+          // Allow immediate retry on next playback tick and schedule resilient background retry.
+          lastSavedAt.current = 0;
+          pendingRetryRef.current = enrichedPayload;
+          if (!retryTimerRef.current) {
+            retryTimerRef.current = setTimeout(() => {
+              retryTimerRef.current = null;
+              const pending = pendingRetryRef.current;
+              if (pending) flushProgressToServer(pending);
+            }, RETRY_DELAY_MS);
+          }
           return null;
         });
+
+      return lastSave.current;
     },
-    [lessonId, refreshLessons]
+    [refreshLessons]
   );
 
   /**
-   * At the end of the video, wait for the final save and move on — but only
-   * to a lesson that is unlocked. Reaching the end by skipping ahead leaves
-   * the lesson incomplete, so the learner stays put.
+   * Real-time progress handler: merges prior saved watched ranges with the
+   * current session's played spans (so resume/revisit never resets progress
+   * and skipped portions never count), updates UI live, and throttles server saves.
    */
+  const handleProgress = useCallback(
+    (position, duration, force = false, watched = [], options = {}) => {
+      if (!duration || !Number.isFinite(duration)) return;
+
+      const activeLesson = lessonsRef.current.find((l) => l._id === lessonId);
+      const savedRanges = Array.isArray(activeLesson?.progress?.watchedRanges)
+        ? activeLesson.progress.watchedRanges
+        : [];
+      const merged = mergeWatchedRanges([...savedRanges, ...(Array.isArray(watched) ? watched : [])]);
+      const mergedSeconds = Math.min(duration, Math.round(totalRangeSeconds(merged) * 100) / 100);
+      const effectiveDuration = Math.max(duration, Number(activeLesson?.duration) || 0);
+      const computedPercent = computeLessonPercent(mergedSeconds, effectiveDuration);
+
+      setLiveSnapshot((prev) => {
+        const nextSeconds = Math.max(prev.watchedSeconds, mergedSeconds, activeLesson?.progress?.watchedSeconds || 0);
+        const nextPercent = Math.max(prev.percent, computedPercent, activeLesson?.progress?.percent || 0);
+        if (nextSeconds === prev.watchedSeconds && nextPercent === prev.percent) return prev;
+        return { watchedSeconds: nextSeconds, percent: nextPercent };
+      });
+
+      const now = Date.now();
+      if (!force && now - lastSavedAt.current < SAVE_INTERVAL_MS) return;
+
+      flushProgressToServer({ lessonId, position, duration, watched }, options);
+    },
+    [lessonId, flushProgressToServer]
+  );
+
+  /** At the end of the video, flush final progress save and advance to the next lesson. */
   const handleEnded = async () => {
     await lastSave.current;
     const fresh = (await refreshLessons()) || lessons;
     const at = fresh.findIndex((l) => l._id === lessonId);
     const upcoming = at >= 0 ? fresh[at + 1] : null;
-    if (upcoming && !upcoming.locked) navigate(`/learn/${courseId}/${upcoming._id}`);
+    if (upcoming) navigate(`/learn/${courseId}/${upcoming._id}`);
   };
 
   const completedCount = useMemo(
@@ -291,16 +373,25 @@ export default function CourseLearning() {
   const previous = index > 0 ? lessons[index - 1] : null;
   const next = index < lessons.length - 1 ? lessons[index + 1] : null;
   const isCompleted = Boolean(lesson.progress?.completed);
-  const coursePercent = lessons.length ? Math.round((completedCount / lessons.length) * 100) : 0;
-  // This video's progress: the saved figure, or what has been played since
-  // the last save if that is further along.
-  const lessonPercent = isCompleted ? 100 : Math.max(lesson.progress?.percent || 0, livePercent);
-  // The lesson the learner is up to — where a locked lesson sends them.
-  const currentLesson = lessons.find((l) => !l.locked && !l.progress?.completed) || lessons.find((l) => !l.locked);
-  // The curriculum shows the live percentage for the video that is playing.
+  // Live lesson values (monotonic across saved DB progress + current playback session).
+  const lessonPercent = isCompleted ? 100 : Math.max(lesson.progress?.percent || 0, liveSnapshot.percent);
+  const lessonWatchedSeconds = isCompleted
+    ? Math.max(Number(lesson.duration) || 0, Number(lesson.progress?.watchedSeconds) || 0)
+    : Math.max(Number(lesson.progress?.watchedSeconds) || 0, liveSnapshot.watchedSeconds);
+  // The curriculum and course progress reflect live watched seconds immediately without page refresh.
   const listedLessons = lessons.map((l) =>
-    l._id === lessonId && !isCompleted ? { ...l, progress: { ...l.progress, percent: lessonPercent } } : l
+    l._id === lessonId && !isCompleted
+      ? {
+          ...l,
+          progress: {
+            ...l.progress,
+            percent: lessonPercent,
+            watchedSeconds: lessonWatchedSeconds,
+          },
+        }
+      : l
   );
+  const coursePercent = computeCourseProgress(listedLessons);
 
   const goTo = (target) => navigate(`/learn/${courseId}/${target._id}`);
 
@@ -337,13 +428,12 @@ export default function CourseLearning() {
         />
       </div>
 
-      {/* The list re-uses the shared Curriculum in its dark theme. */}
+      {/* The list re-uses the shared Curriculum in its dark theme with all lessons immediately open. */}
       <div className="scrollbar-slim flex-1 overflow-y-auto">
         <Curriculum
           lessons={listedLessons}
           courseId={courseId}
           activeLessonId={lessonId}
-          isLocked={(l) => Boolean(l.locked)}
           theme="dark"
         />
       </div>
@@ -391,37 +481,15 @@ export default function CourseLearning() {
         <div className="min-w-0 flex-1">
           <div className="bg-black">
             <div className="mx-auto max-w-5xl">
-              {lesson.locked ? (
-                // The API refuses this lesson's stream too; this explains why.
-                <div className="grid aspect-video w-full place-items-center bg-ink-900 px-6 text-center">
-                  <div className="max-w-md">
-                    <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-ink-800">
-                      <Lock className="h-6 w-6 text-ink-300" aria-hidden="true" />
-                    </span>
-                    <p className="mt-4 text-base font-semibold text-white">This lesson is locked</p>
-                    <p className="mt-2 text-sm leading-relaxed text-ink-300">
-                      Lessons unlock one at a time. Finish
-                      {previous ? <> &ldquo;{previous.title}&rdquo;</> : ' the previous lesson'} to open this one.
-                    </p>
-                    {currentLesson && currentLesson._id !== lesson._id && (
-                      <Button className="mt-5" onClick={() => goTo(currentLesson)}>
-                        Go to lesson {currentLesson.order}
-                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <VideoPlayer
-                  key={lesson._id}
-                  src={streamUrl(lesson._id)}
-                  startAt={resumeAt}
-                  watermark={{ name: student?.name, label: 'AnalyticsAvenue EduTech' }}
-                  onProgress={handleProgress}
-                  onEnded={handleEnded}
-                  showDetails={isAdmin}
-                />
-              )}
+              <VideoPlayer
+                key={lesson._id}
+                src={streamUrl(lesson._id)}
+                startAt={resumeAt}
+                watermark={{ name: student?.name, label: 'AnalyticsAvenue EduTech' }}
+                onProgress={handleProgress}
+                onEnded={handleEnded}
+                showDetails={isAdmin}
+              />
             </div>
           </div>
 
@@ -451,30 +519,23 @@ export default function CourseLearning() {
                   )}
                 </div>
 
-                {!lesson.locked && (
-                  <div className="mt-5">
-                    <div className="mb-1.5 flex items-center justify-between text-xs">
-                      <span className="font-medium text-ink-600">Video progress</span>
-                      <span className="font-semibold tabular-nums text-ink-900">{lessonPercent}% watched</span>
-                    </div>
-                    <ProgressBar
-                      value={lessonPercent}
-                      tone={isCompleted ? 'success' : 'primary'}
-                      label={`${lesson.title} watched`}
-                    />
-                    {!isCompleted && next?.locked && (
-                      <p className="mt-2 text-xs text-ink-500">
-                        Finish watching this video to unlock the next lesson — parts you skip do not count.
-                      </p>
-                    )}
+                <div className="mt-5">
+                  <div className="mb-1.5 flex items-center justify-between text-xs">
+                    <span className="font-medium text-ink-600">Video progress</span>
+                    <span className="font-semibold tabular-nums text-ink-900">{lessonPercent}% watched</span>
                   </div>
-                )}
+                  <ProgressBar
+                    value={lessonPercent}
+                    tone={isCompleted ? 'success' : 'primary'}
+                    label={`${lesson.title} watched`}
+                  />
+                </div>
 
                 <div className="mt-6 flex items-center justify-between gap-3 border-t border-ink-100 pt-5">
                   <Button
                     variant="secondary"
-                    onClick={() => previous && !previous.locked && goTo(previous)}
-                    disabled={!previous || previous.locked}
+                    onClick={() => previous && goTo(previous)}
+                    disabled={!previous}
                   >
                     <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                     <span className="hidden sm:inline">Previous</span>
@@ -489,11 +550,9 @@ export default function CourseLearning() {
                   </Button>
 
                   <Button
-                    onClick={() => next && !next.locked && goTo(next)}
-                    disabled={!next || next.locked}
-                    title={next?.locked ? 'Complete this lesson to unlock the next one' : undefined}
+                    onClick={() => next && goTo(next)}
+                    disabled={!next}
                   >
-                    {next?.locked && <Lock className="h-4 w-4" aria-hidden="true" />}
                     <span className="hidden sm:inline">Next lesson</span>
                     <span className="sm:hidden">Next</span>
                     <ArrowRight className="h-4 w-4" aria-hidden="true" />

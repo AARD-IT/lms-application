@@ -18,6 +18,7 @@ const User = require('../models/User');
 const activity = require('../services/activityService');
 const mailService = require('../services/mailService');
 const settingsService = require('../services/settingsService');
+const lessonProgress = require('../services/lessonProgressService');
 const { grantCourseAccess, revokeCourseAccess, isGrantLive, setFullAccess } = require('../services/enrolmentService');
 const { notifyUser } = require('../services/notificationService');
 const { sendResetLink } = require('./authController');
@@ -80,22 +81,14 @@ async function listLearners(req, res, next) {
     const learners = await User.find(filter).sort({ createdAt: -1 }).limit(1000);
     const ids = learners.map((l) => l._id);
 
-    const [grants, enrollments, submissions, progressRows, lessonCounts, assignments, materialCounts, activations] = await Promise.all([
+    const [grants, enrollments, submissions, progressRows, allLessonsList, assignments, materialCounts, activations] = await Promise.all([
       CourseAccess.find({ studentId: { $in: ids }, active: true }).select('studentId courseId expiresAt active suspended'),
       Enrollment.find({ studentId: { $in: ids }, amount: { $gt: 0 } }).select('studentId status amount'),
       Submission.find({ studentId: { $in: ids } }).select('studentId assignmentId courseId status'),
-      // Progress.studentId is a string column, so match on the string form.
-      Progress.aggregate([
-        { $match: { studentId: { $in: ids.map(String) } } },
-        {
-          $group: {
-            _id: { student: '$studentId', course: '$courseId' },
-            completed: { $sum: { $cond: ['$completed', 1, 0] } },
-            at: { $max: '$updatedAt' },
-          },
-        },
-      ]),
-      Lesson.aggregate([{ $group: { _id: '$courseId', count: { $sum: 1 } } }]),
+      Progress.find({ studentId: { $in: ids.map(String) } })
+        .select('studentId courseId lessonId duration watchedSeconds percent completed updatedAt')
+        .lean(),
+      Lesson.find().select('_id courseId duration').lean(),
       Assignment.find({ published: true }).select('courseId dueDate'),
       ResourceAccess.aggregate([
         { $match: { studentId: { $in: ids } } },
@@ -106,7 +99,13 @@ async function listLearners(req, res, next) {
       ),
     ]);
 
-    const lessonsIn = new Map(lessonCounts.map((r) => [String(r._id), r.count]));
+    const lessonsByCourseMap = new Map();
+    for (const lesson of allLessonsList) {
+      const cKey = String(lesson.courseId);
+      const arr = lessonsByCourseMap.get(cKey) || [];
+      arr.push(lesson);
+      lessonsByCourseMap.set(cKey, arr);
+    }
     const materialsBy = new Map(materialCounts.map((r) => [String(r._id), r.count]));
     const activationBy = new Map(activations.map((a) => [String(a.studentId), a]));
 
@@ -118,12 +117,17 @@ async function listLearners(req, res, next) {
       coursesBy.get(key).add(String(grant.courseId));
     }
 
-    // studentId → courseId → { completed, at }
+    // studentId → courseId → { rows, at }
     const progressBy = new Map();
     for (const row of progressRows) {
-      const key = String(row._id.student);
+      const key = String(row.studentId);
       if (!progressBy.has(key)) progressBy.set(key, new Map());
-      progressBy.get(key).set(String(row._id.course), row);
+      const byCourse = progressBy.get(key);
+      const cKey = String(row.courseId);
+      const entry = byCourse.get(cKey) || { rows: [], at: null };
+      entry.rows.push(row);
+      if (!entry.at || row.updatedAt > entry.at) entry.at = row.updatedAt;
+      byCourse.set(cKey, entry);
     }
 
     const payments = new Map();
@@ -164,25 +168,31 @@ async function listLearners(req, res, next) {
       else if (learner.fullAccess) scope = [...new Set([...granted, ...progressRowsFor.keys()])].filter((c) => !suspendedForStudent.has(c));
       else scope = [...granted];
 
-      let totalLessons = 0;
-      let completedLessons = 0;
+      const scopedLessons = [];
+      const scopedProgressRows = [];
       let coursesCompleted = 0;
       let lastActiveAt = null;
       for (const course of scope) {
-        const lessons = lessonsIn.get(course) || 0;
-        const done = Math.min(progressRowsFor.get(course)?.completed || 0, lessons);
-        totalLessons += lessons;
-        completedLessons += done;
-        if (lessons > 0 && done >= lessons) coursesCompleted += 1;
+        const courseLessons = lessonsByCourseMap.get(course) || [];
+        const entry = progressRowsFor.get(course);
+        const courseProgress = lessonProgress.computeCourseProgress(courseLessons, entry?.rows || []);
+        scopedLessons.push(...courseLessons);
+        if (entry?.rows?.length) scopedProgressRows.push(...entry.rows);
+        if (courseLessons.length > 0 && courseProgress.completedLessons >= courseLessons.length) {
+          coursesCompleted += 1;
+        }
       }
-      for (const row of progressRowsFor.values()) {
-        if (!lastActiveAt || row.at > lastActiveAt) lastActiveAt = row.at;
+      for (const entry of progressRowsFor.values()) {
+        if (!lastActiveAt || entry.at > lastActiveAt) lastActiveAt = entry.at;
       }
-      const progressPercent = totalLessons ? Math.round((completedLessons / totalLessons) * 100) : 0;
+      const overallCourseProg = lessonProgress.computeCourseProgress(scopedLessons, scopedProgressRows);
+      const totalLessons = overallCourseProg.lessonCount;
+      const completedLessons = overallCourseProg.completedLessons;
+      const progressPercent = overallCourseProg.progress;
       // Full Access means every course is open, so "not started" rather than "no course yet".
       const progressState = !scope.length && !(learner.fullAccess && !scopedCourse)
         ? 'not_enrolled'
-        : completedLessons === 0
+        : progressPercent <= 0
           ? 'not_started'
           : progressPercent >= 100
             ? 'completed'
@@ -288,7 +298,7 @@ async function getLearner(req, res, next) {
         .populate('assignmentId', 'title maxScore dueDate')
         .sort({ createdAt: -1 }),
       Certificate.find({ userId: id, kind: 'course' }).sort({ issuedAt: -1 }),
-      Progress.find({ studentId: String(id) }).select('courseId completed updatedAt').lean(),
+      Progress.find({ studentId: String(id) }).select('courseId lessonId duration watchedSeconds percent completed updatedAt').lean(),
       ResourceAccess.find({ studentId: id })
         .populate('resourceId', 'title type url')
         .populate('courseId', 'title')
@@ -302,17 +312,20 @@ async function getLearner(req, res, next) {
     const fullAccessCourses = allCourses.filter((c) => !grantedIds.has(String(c._id)));
 
     const courseIds = [...grants.map((g) => g.courseId?._id).filter(Boolean), ...fullAccessCourses.map((c) => c._id)];
-    const lessonCounts = await Lesson.aggregate([
-      { $match: { courseId: { $in: courseIds } } },
-      { $group: { _id: '$courseId', count: { $sum: 1 } } },
-    ]);
-    const lessonsBy = new Map(lessonCounts.map((r) => [String(r._id), r.count]));
+    const allLessons = await Lesson.find({ courseId: { $in: courseIds } }).select('_id courseId duration').lean();
+    const lessonsByCourse = new Map();
+    for (const l of allLessons) {
+      const k = String(l.courseId);
+      const arr = lessonsByCourse.get(k) || [];
+      arr.push(l);
+      lessonsByCourse.set(k, arr);
+    }
 
     const progressBy = new Map();
     for (const row of progressRows) {
       const key = String(row.courseId);
-      const entry = progressBy.get(key) || { completed: 0, lastActivity: null };
-      if (row.completed) entry.completed += 1;
+      const entry = progressBy.get(key) || { rows: [], lastActivity: null };
+      entry.rows.push(row);
       if (!entry.lastActivity || row.updatedAt > entry.lastActivity) entry.lastActivity = row.updatedAt;
       progressBy.set(key, entry);
     }
@@ -321,16 +334,19 @@ async function getLearner(req, res, next) {
 
     const describe = (course, extra) => {
       const key = String(course._id);
-      const lessonCount = lessonsBy.get(key) || 0;
-      const progress = progressBy.get(key) || { completed: 0, lastActivity: null };
+      const courseLessons = lessonsByCourse.get(key) || [];
+      const entry = progressBy.get(key) || { rows: [], lastActivity: null };
+      const computed = lessonProgress.computeCourseProgress(courseLessons, entry.rows);
       return {
         courseId: course._id,
         title: course.title,
         thumbnail: course.thumbnail,
-        lessonCount,
-        completedLessons: progress.completed,
-        progress: lessonCount ? Math.round((progress.completed / lessonCount) * 100) : 0,
-        lastActivity: progress.lastActivity,
+        lessonCount: computed.lessonCount,
+        completedLessons: computed.completedLessons,
+        watchedSeconds: computed.watchedSeconds,
+        totalDuration: computed.totalDuration,
+        progress: computed.progress,
+        lastActivity: entry.lastActivity,
         certificateSerial: certificateBy.get(key)?.serial || null,
         ...extra,
       };

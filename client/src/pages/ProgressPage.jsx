@@ -26,6 +26,7 @@ export default function ProgressPage() {
     totalLessons,
     completedLessonCount,
     watchedSeconds,
+    overallProgress,
     completedCourses,
   } = useLearningData();
 
@@ -46,7 +47,7 @@ export default function ProgressPage() {
     );
   }
 
-  const overall = totalLessons ? Math.round((completedLessonCount / totalLessons) * 100) : 0;
+  const overall = overallProgress ?? (totalLessons ? Math.round((completedLessonCount / totalLessons) * 100) : 0);
 
   return (
     <div className="space-y-6">
