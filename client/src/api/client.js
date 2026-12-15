@@ -552,6 +552,25 @@ export const reviewSubmission = (id, payload) =>
 // --- progress -------------------------------------------------------------
 export const getProgress = (lessonId) => api.get(`/progress/${lessonId}`).then((r) => r.data);
 export const saveProgress = (payload) => api.post('/progress', payload).then((r) => r.data);
+export const saveProgressKeepalive = (payload) => {
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    const auth = api.defaults.headers.common.Authorization;
+    if (auth) headers.Authorization = auth;
+    const deviceId = getOrCreateDeviceId();
+    if (deviceId) headers['x-device-id'] = deviceId;
+
+    return fetch(`${API_ORIGIN}/api/progress`, {
+      method: 'POST',
+      credentials: 'include',
+      keepalive: true,
+      headers,
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  } catch {
+    return Promise.resolve();
+  }
+};
 
 /**
  * The video element's src. Always our own API — never a drive.google.com URL.

@@ -37,7 +37,8 @@ export default function RaiseTicket() {
   const [error, setError] = useState('');
   const [createdTicket, setCreatedTicket] = useState(null);
 
-  const isValidDriveLink = GOOGLE_DRIVE_REGEX.test(proofDriveLink.trim());
+  const trimmedProofLink = proofDriveLink.trim();
+  const isValidDriveLink = Boolean(trimmedProofLink) && GOOGLE_DRIVE_REGEX.test(trimmedProofLink);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -52,7 +53,7 @@ export default function RaiseTicket() {
       setError('Please provide a detailed description of the issue (at least 10 characters).');
       return;
     }
-    if (!proofDriveLink.trim() || !isValidDriveLink) {
+    if (trimmedProofLink && !isValidDriveLink) {
       setError('Please provide a valid Google Drive or Google Docs proof link.');
       return;
     }
@@ -62,7 +63,7 @@ export default function RaiseTicket() {
       const res = await createTicket({
         technology,
         issueDescription: issueDescription.trim(),
-        proofDriveLink: proofDriveLink.trim(),
+        ...(trimmedProofLink ? { proofDriveLink: trimmedProofLink } : { proofDriveLink: '' }),
       });
 
       if (res?.ticket) {
@@ -210,15 +211,15 @@ export default function RaiseTicket() {
               />
             </div>
 
-            {/* Field 3: Attach Proof (Google Drive Link) */}
+            {/* Field 3: Attach Proof (Google Drive Link) (Optional) */}
             <div>
               <div className="flex items-center justify-between">
                 <label htmlFor="proofDriveLink" className="block text-sm font-semibold text-ink-800">
-                  Attach Proof (Google Drive Link) <span className="text-red-500">*</span>
+                  Attach Proof (Google Drive Link) (Optional)
                 </label>
                 {isValidDriveLink && (
                   <a
-                    href={proofDriveLink.trim()}
+                    href={trimmedProofLink}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-xs font-semibold text-primary-600 hover:text-primary-700 hover:underline"
@@ -229,7 +230,7 @@ export default function RaiseTicket() {
                 )}
               </div>
               <p className="mt-0.5 text-xs text-ink-500">
-                Paste the Google Drive document, folder, or screenshot link proving the issue.
+                Optionally provide a Google Drive document, folder, or screenshot link to help us investigate your issue.
               </p>
               <div className="relative mt-2">
                 <input
@@ -237,7 +238,6 @@ export default function RaiseTicket() {
                   id="proofDriveLink"
                   value={proofDriveLink}
                   onChange={(e) => setProofDriveLink(e.target.value)}
-                  required
                   placeholder="https://drive.google.com/file/d/..."
                   className="block w-full rounded-xl border border-ink-200 bg-white px-3.5 py-2.5 pr-10 text-sm text-ink-900 shadow-sm transition placeholder:text-ink-400 focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
                 />

@@ -151,3 +151,74 @@ export function recommendFrom(courses = [], limit = 3) {
     })
     .slice(0, limit);
 }
+
+/** Merges [start, end] / { start, end } watched intervals identically to the backend. */
+export function mergeWatchedRanges(ranges = [], mergeGapSeconds = 0.5) {
+  const sorted = (Array.isArray(ranges) ? ranges : [])
+    .map((item) => ({
+      start: Number(Array.isArray(item) ? item[0] : item?.start),
+      end: Number(Array.isArray(item) ? item[1] : item?.end),
+    }))
+    .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)
+    .sort((a, b) => a.start - b.start);
+
+  const merged = [];
+  for (const r of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && r.start <= last.end + mergeGapSeconds) {
+      last.end = Math.max(last.end, r.end);
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged;
+}
+
+export function totalRangeSeconds(ranges = []) {
+  return ranges.reduce((sum, r) => sum + Math.max(0, Number(r.end) - Number(r.start)), 0);
+}
+
+/**
+ * Duration-based overall course progress matching backend `computeCourseProgress`:
+ *   (Effective Watched Duration across lessons / Total Course Duration) × 100
+ */
+export function computeCourseProgress(lessons = []) {
+  const list = Array.isArray(lessons) ? lessons : [];
+  if (!list.length) return 0;
+
+  let completedLessons = 0;
+  let totalDuration = 0;
+  let effectiveWatched = 0;
+  let sumFallbackPercent = 0;
+
+  for (const l of list) {
+    const p = l?.progress || null;
+    const dur = Math.max(0, Number(l?.duration) || Number(p?.duration) || 0);
+    const isDone = Boolean(p?.completed);
+    if (isDone) completedLessons += 1;
+
+    totalDuration += dur;
+
+    let watched = 0;
+    if (isDone) {
+      watched = dur;
+    } else if (p) {
+      const explicitWatched = Math.max(0, Number(p.watchedSeconds) || 0);
+      if (explicitWatched > 0) {
+        watched = dur > 0 ? Math.min(dur, explicitWatched) : explicitWatched;
+      } else if (Number(p.percent) > 0 && dur > 0) {
+        watched = Math.min(dur, (Number(p.percent) / 100) * dur);
+      }
+    }
+    effectiveWatched += watched;
+    sumFallbackPercent += isDone ? 100 : Math.max(0, Math.min(100, Number(p?.percent) || 0));
+  }
+
+  if (completedLessons >= list.length) return 100;
+  if (totalDuration > 0) {
+    if (effectiveWatched <= 0) return 0;
+    return Math.min(99, Math.max(1, Math.round((effectiveWatched / totalDuration) * 100)));
+  }
+  if (sumFallbackPercent <= 0) return 0;
+  return Math.min(99, Math.max(1, Math.round(sumFallbackPercent / list.length)));
+}

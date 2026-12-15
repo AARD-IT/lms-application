@@ -49,7 +49,7 @@ const supportTicketSchema = new mongoose.Schema(
     studentEmail: { type: String, required: true, trim: true, lowercase: true },
     technology: { type: String, enum: TECHNOLOGIES, required: true, index: true },
     issueDescription: { type: String, required: true, trim: true },
-    proofDriveLink: { type: String, required: true, trim: true },
+    proofDriveLink: { type: String, required: false, default: '', trim: true },
     status: { type: String, enum: STATUSES, default: 'open', index: true },
     assignedAdminId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     messages: { type: [messageSchema], default: [] },

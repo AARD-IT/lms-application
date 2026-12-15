@@ -33,7 +33,7 @@ const MAX_DURATION_SECONDS = 24 * 60 * 60;
 // Total watched time a row may hold: this much, plus CREDIT_RATE seconds per
 // wall-clock second since its first report (2x playback speed plus jitter).
 // The player's first report goes out within a second of pressing play.
-const FIRST_REPORT_CREDIT_SECONDS = 30;
+const FIRST_REPORT_CREDIT_SECONDS = 45;
 const CREDIT_RATE = 2.2;
 
 /* --------------------------------------------------------------- ranges */
@@ -182,72 +182,124 @@ function applyWatchReport(existing, report, lesson, now = Date.now()) {
     end: round2(r.end),
   }));
   const watchedSeconds = Math.min(duration, totalLength(watchedRanges));
-  const percent =
-    duration - watchedSeconds <= END_TOLERANCE_SECONDS ? 100 : Math.min(100, Math.round((watchedSeconds / duration) * 100));
+  const rawPercent = duration > 0 ? (watchedSeconds / duration) * 100 : 0;
+  let percent = 0;
+  if (duration - watchedSeconds <= END_TOLERANCE_SECONDS) {
+    percent = 100;
+  } else if (watchedSeconds > 0) {
+    percent = Math.min(99, Math.max(1, Math.round(rawPercent)));
+  }
 
   return { position: round2(position), duration: round2(duration), watchedRanges, watchedSeconds: round2(watchedSeconds), percent };
+}
+
+/**
+ * Shared duration-based overall course progress calculation used consistently
+ * across course listings, learner dashboard, video player header/sidebar,
+ * and admin learner progress reports:
+ *
+ *   Course Progress % = (Effective Watched Duration across lessons / Total Course Duration) × 100
+ *
+ * - Incomplete lessons contribute their actual `watchedSeconds` (clamped to duration).
+ * - Completed lessons contribute full lesson duration so completing all lessons reaches 100%.
+ * - Whenever any valid watched progress exists (> 0s), returns at least 1% rather than 0%.
+ */
+function computeCourseProgress(lessons = [], progressRows = []) {
+  const lessonList = Array.isArray(lessons) ? lessons : [];
+  if (!lessonList.length) {
+    return {
+      lessonCount: 0,
+      completedLessons: 0,
+      watchedSeconds: 0,
+      totalDuration: 0,
+      progress: 0,
+    };
+  }
+
+  const byLesson = new Map();
+  for (const row of progressRows || []) {
+    if (row?.lessonId) byLesson.set(String(row.lessonId), row);
+  }
+
+  let completedLessons = 0;
+  let totalDuration = 0;
+  let effectiveWatched = 0;
+  let sumFallbackPercent = 0;
+
+  for (const lesson of lessonList) {
+    const p = byLesson.get(String(lesson._id)) || lesson.progress || null;
+    const dur = Math.max(0, Number(lesson.duration) || Number(p?.duration) || 0);
+    const isCompleted = Boolean(p?.completed);
+    if (isCompleted) completedLessons += 1;
+
+    totalDuration += dur;
+
+    let watchedForLesson = 0;
+    if (isCompleted) {
+      watchedForLesson = dur;
+    } else if (p) {
+      const explicitWatched = Math.max(0, Number(p.watchedSeconds) || 0);
+      if (explicitWatched > 0) {
+        watchedForLesson = dur > 0 ? Math.min(dur, explicitWatched) : explicitWatched;
+      } else if (Number(p.percent) > 0 && dur > 0) {
+        watchedForLesson = Math.min(dur, (Number(p.percent) / 100) * dur);
+      }
+    }
+    effectiveWatched += watchedForLesson;
+    sumFallbackPercent += isCompleted ? 100 : Math.max(0, Math.min(100, Number(p?.percent) || 0));
+  }
+
+  let progress = 0;
+  if (totalDuration > 0) {
+    if (completedLessons >= lessonList.length) {
+      progress = 100;
+    } else if (effectiveWatched > 0) {
+      const raw = (effectiveWatched / totalDuration) * 100;
+      progress = Math.min(99, Math.max(1, Math.round(raw)));
+    }
+  } else {
+    if (completedLessons >= lessonList.length) {
+      progress = 100;
+    } else if (sumFallbackPercent > 0) {
+      progress = Math.min(99, Math.max(1, Math.round(sumFallbackPercent / lessonList.length)));
+    }
+  }
+
+  return {
+    lessonCount: lessonList.length,
+    completedLessons,
+    watchedSeconds: round2(effectiveWatched),
+    totalDuration: round2(totalDuration),
+    progress,
+  };
 }
 
 /* ------------------------------------------------------------ unlocking */
 
 /**
- * Given the completed flag of each lesson in course order, which are locked:
- * everything after the first incomplete lesson that is not itself complete.
+ * Sequential lesson locking is disabled across the LMS: all lessons in any
+ * authorized course are immediately accessible in any order.
  */
 function lockedFlags(completedFlags) {
-  const firstOpen = completedFlags.findIndex((done) => !done);
-  if (firstOpen === -1) return completedFlags.map(() => false);
-  return completedFlags.map((done, index) => index > firstOpen && !done);
+  return completedFlags.map(() => false);
 }
 
-/** Whether sequential unlocking applies to this request. */
-async function enforcesSequence(access) {
-  if (access?.via === 'staff') return false;
-  const { learning } = await settingsService.get();
-  return learning.sequentialLessons !== false;
+/** Sequential unlocking is disabled. */
+async function enforcesSequence() {
+  return false;
 }
 
 /** Course order — `order`, then creation, so ties are stable everywhere. */
 const COURSE_ORDER = { order: 1, _id: 1 };
 
-/**
- * A lesson, once unlocked, never locks again (completion is permanent), so
- * "unlocked" answers are cached briefly. The video stream asks on every byte
- * range the browser requests; this keeps that to one lookup per lesson.
- */
-const unlockedCache = new Map();
-const UNLOCKED_TTL_MS = 10 * 60 * 1000;
-const UNLOCKED_CACHE_LIMIT = 5000;
-
-function rememberUnlocked(key) {
-  if (unlockedCache.size >= UNLOCKED_CACHE_LIMIT) unlockedCache.delete(unlockedCache.keys().next().value);
-  unlockedCache.set(key, Date.now() + UNLOCKED_TTL_MS);
-}
-
-/** True when this learner may not open the lesson yet. */
-async function isLessonLocked({ studentId, courseId, lessonId, access }) {
-  if (!(await enforcesSequence(access))) return false;
-
-  const key = `${studentId}:${lessonId}`;
-  const cachedUntil = unlockedCache.get(key);
-  if (cachedUntil && cachedUntil > Date.now()) return false;
-
-  const [lessons, rows] = await Promise.all([
-    Lesson.find({ courseId }).sort(COURSE_ORDER).select('_id').lean(),
-    Progress.find({ studentId: String(studentId), courseId, completed: true }).select('lessonId').lean(),
-  ]);
-  const done = new Set(rows.map((r) => String(r.lessonId)));
-  const flags = lockedFlags(lessons.map((l) => done.has(String(l._id))));
-  const index = lessons.findIndex((l) => String(l._id) === String(lessonId));
-
-  // A lesson that is not in this course is not ours to lock; the route 404s it.
-  if (index === -1) return false;
-  if (!flags[index]) rememberUnlocked(key);
-  return flags[index];
+/** Always returns false — lessons in authorized courses are never sequentially locked. */
+async function isLessonLocked() {
+  return false;
 }
 
 module.exports = {
   applyWatchReport,
+  computeCourseProgress,
   lockedFlags,
   enforcesSequence,
   isLessonLocked,

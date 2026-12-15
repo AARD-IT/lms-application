@@ -459,7 +459,7 @@ export default function CourseDetails() {
                         ? `/learn/${cid}/${lid}`
                         : '/login'
                   }
-                  isLocked={(lesson) => !isAccessGranted || Boolean(lesson.locked)}
+                  isLocked={() => !isAccessGranted}
                 />
               )}
             </section>

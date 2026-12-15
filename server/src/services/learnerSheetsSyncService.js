@@ -1635,20 +1635,26 @@ async function buildSignupTrackingExtra(user, { programResult = null, existingRo
       ? 'Admin Approved'
       : 'Not Enrolled';
 
+  const activeCoupon = effective.activeCouponEntitlement;
   const latestCoupon = effective.latestCouponEntitlement;
   let couponApplied = '';
   let couponCode = '';
   let couponRedemptionStatus = 'Not Redeemed';
 
-  if (latestCoupon) {
-    const tierDef = latestCoupon.packageTier ? resolveCouponTierByInput(latestCoupon.packageTier) : null;
-    couponApplied = tierDef?.label || latestCoupon.packageName || '';
-    couponCode = latestCoupon.couponCode || '';
+  if (activeCoupon) {
+    const tierDef = activeCoupon.packageTier ? resolveCouponTierByInput(activeCoupon.packageTier) : null;
+    couponApplied = tierDef?.label || activeCoupon.packageName || '';
+    couponCode = activeCoupon.couponCode || '';
     couponRedemptionStatus = 'Redeemed';
-  } else if (latestAttempt?.status === 'redeemed') {
+  } else if (latestAttempt?.status === 'redeemed' && effective.effectiveAccessStatus === 'Active') {
     couponApplied = latestAttempt.couponPackageLabel || '';
     couponCode = latestAttempt.couponCode || '';
     couponRedemptionStatus = 'Redeemed';
+  } else if (latestCoupon && latestCoupon.status && latestCoupon.status !== 'active') {
+    const tierDef = latestCoupon.packageTier ? resolveCouponTierByInput(latestCoupon.packageTier) : null;
+    couponApplied = tierDef?.label || latestCoupon.packageName || '';
+    couponCode = latestCoupon.couponCode || '';
+    couponRedemptionStatus = latestCoupon.status === 'revoked' ? 'Revoked' : 'Expired';
   } else if (latestAttempt?.status === 'not_eligible') {
     couponRedemptionStatus = 'Not Eligible';
   } else if (latestAttempt?.status === 'invalid') {
@@ -1683,9 +1689,45 @@ async function buildSignupTrackingExtra(user, { programResult = null, existingRo
 }
 
 /**
- * Builds targeted range update entries for a Signup row, preserving any existing
- * spreadsheet `=IF(...)` formula in the Program Enrolled column while keeping
- * RAW encoding on all backend-controlled data cells.
+ * Builds the Google Sheets formula for `Program Enrolled` so Class A / Class B
+ * matches in `Enrollment Lookup` are preserved AND active redeemed LMS package
+ * coupons evaluate to `Enrolled`.
+ */
+function buildProgramEnrolledFormula({ rowNumber, columnMap = [] }) {
+  const colLetter = (canonicalName, fallbackLetter) => {
+    const idx = columnMap.findIndex((k) => k === canonicalName);
+    return idx !== -1 ? columnIndexToA1(idx) : fallbackLetter;
+  };
+  const emailCol = colLetter('Email Address', 'E');
+  const lmsStatusCol = colLetter('LMS Access Status', 'P');
+  const couponCodeCol = colLetter('Coupon Code', 'Q');
+  const couponStatusCol = colLetter('Coupon Redemption Status', 'T');
+
+  return (
+    `=IF(${emailCol}${rowNumber}="","",` +
+    `IF(COUNTIF('Enrollment Lookup'!A:A,${emailCol}${rowNumber})>0,"Enrolled - Category A",` +
+    `IF(COUNTIF('Enrollment Lookup'!B:B,${emailCol}${rowNumber})>0,"Enrolled - Category B",` +
+    `IF(AND(${couponStatusCol}${rowNumber}="Redeemed",${lmsStatusCol}${rowNumber}="Active",${couponCodeCol}${rowNumber}<>""),"Enrolled","Not Enrolled"))))`
+  );
+}
+
+/**
+ * Only upgrade `Program Enrolled` when the cell is blank, static text (e.g. a
+ * previously raw-appended row), or the legacy `Enrollment Lookup`-only formula.
+ * Returns false if already equal to `targetFormula` or if an unrelated custom
+ * formula is present.
+ */
+function shouldWriteProgramEnrolledFormula(existingCell, targetFormula) {
+  const existing = String(existingCell ?? '').trim();
+  if (existing === targetFormula) return false;
+  if (!existing || !existing.startsWith('=')) return true;
+  return existing.includes("'Enrollment Lookup'!A:A") && existing.includes("'Enrollment Lookup'!B:B");
+}
+
+/**
+ * Builds targeted range update entries for a Signup row, preserving `RAW`
+ * encoding on all user/backend data cells and applying `USER_ENTERED` solely
+ * for the `Program Enrolled` formula cell.
  */
 function buildSignupRowUpdateRequests({
   targetSheet,
@@ -1697,22 +1739,43 @@ function buildSignupRowUpdateRequests({
 }) {
   const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
   const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
-  const existingKCell = programColIdx !== -1 ? String(existingRowData[programColIdx] ?? '') : '';
-  const hasFormulaInK = existingKCell.startsWith('=');
+  const rawRequests = [];
+  const formulaRequests = [];
 
-  if (!hasFormulaInK) {
-    if (rowsEqualShallow(existingRowData, updatedRow)) return [];
-    return [{ range: `'${targetSheet}'!A${rowNumber}`, values: [updatedRow] }];
+  if (programColIdx === -1) {
+    if (!rowsEqualShallow(existingRowData, updatedRow)) {
+      rawRequests.push({ range: `'${targetSheet}'!A${rowNumber}`, values: [updatedRow] });
+    }
+    return { rawRequests, formulaRequests };
   }
 
-  // Preserve the existing formula cell at `programColIdx` by splitting into left & right spans
-  const requests = [];
+  const targetFormula = buildProgramEnrolledFormula({ rowNumber, columnMap });
+  const existingKCell = String(existingRowData[programColIdx] ?? '');
+  const needsFormulaUpgrade = shouldWriteProgramEnrolledFormula(existingKCell, targetFormula);
+  const preserveKAsFormula = existingKCell.trim().startsWith('=') || needsFormulaUpgrade;
+
+  if (needsFormulaUpgrade) {
+    const programColLetter = columnIndexToA1(programColIdx);
+    formulaRequests.push({
+      range: `'${targetSheet}'!${programColLetter}${rowNumber}`,
+      values: [[targetFormula]],
+    });
+  }
+
+  if (!preserveKAsFormula) {
+    if (!rowsEqualShallow(existingRowData, updatedRow)) {
+      rawRequests.push({ range: `'${targetSheet}'!A${rowNumber}`, values: [updatedRow] });
+    }
+    return { rawRequests, formulaRequests };
+  }
+
+  // Split RAW updates around `Program Enrolled` so formula cells are never overwritten with RAW strings
   if (programColIdx > 0) {
     const leftExisting = existingRowData.slice(0, programColIdx);
     const leftNext = updatedRow.slice(0, programColIdx);
     if (!rowsEqualShallow(leftExisting, leftNext)) {
       const endCol = columnIndexToA1(programColIdx - 1);
-      requests.push({
+      rawRequests.push({
         range: `'${targetSheet}'!A${rowNumber}:${endCol}${rowNumber}`,
         values: [leftNext],
       });
@@ -1723,13 +1786,14 @@ function buildSignupRowUpdateRequests({
     const rightExisting = existingRowData.slice(programColIdx + 1);
     const rightNext = updatedRow.slice(programColIdx + 1);
     if (!rowsEqualShallow(rightExisting, rightNext)) {
-      requests.push({
+      rawRequests.push({
         range: `'${targetSheet}'!${startCol}${rowNumber}`,
         values: [rightNext],
       });
     }
   }
-  return requests;
+
+  return { rawRequests, formulaRequests };
 }
 
 function buildSignupColumnMap(headers = []) {
@@ -1879,21 +1943,27 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
     });
     const existingRows = dataRes.data.values || [];
 
+    const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
     const learnerIdStr = String(user._id || user.id || '').trim();
     const learnerEmailStr = String(user.email || '').trim().toLowerCase();
 
+    // Prefer LMS User ID first; fall back to normalized Email Address
     let targetRowIndex = -1;
+    let emailFallbackRowIndex = -1;
     for (let i = 0; i < existingRows.length; i++) {
       const r = existingRows[i];
       const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
       const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
-      if (
-        (learnerIdStr && rowUserId && rowUserId === learnerIdStr) ||
-        (learnerEmailStr && rowEmail && rowEmail === learnerEmailStr)
-      ) {
+      if (learnerIdStr && rowUserId && rowUserId === learnerIdStr) {
         targetRowIndex = i + 2;
         break;
       }
+      if (emailFallbackRowIndex === -1 && learnerEmailStr && rowEmail && rowEmail === learnerEmailStr) {
+        emailFallbackRowIndex = i + 2;
+      }
+    }
+    if (targetRowIndex === -1 && emailFallbackRowIndex !== -1) {
+      targetRowIndex = emailFallbackRowIndex;
     }
 
     const existingRowData = targetRowIndex > 0 ? existingRows[targetRowIndex - 2] || [] : [];
@@ -1920,7 +1990,7 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
     let action = 'unchanged';
 
     if (targetRowIndex > 0) {
-      const updateRequests = buildSignupRowUpdateRequests({
+      const { rawRequests, formulaRequests } = buildSignupRowUpdateRequests({
         targetSheet,
         rowNumber: targetRowIndex,
         headers,
@@ -1928,18 +1998,31 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
         rowDict,
         existingRowData,
       });
-      if (updateRequests.length > 0) {
+      if (rawRequests.length > 0) {
         await sheets.spreadsheets.values.batchUpdate({
           spreadsheetId,
           requestBody: {
             valueInputOption: 'RAW',
-            data: updateRequests,
+            data: rawRequests,
+          },
+        });
+        action = 'updated';
+      }
+      if (formulaRequests.length > 0) {
+        await sheets.spreadsheets.values.batchUpdate({
+          spreadsheetId,
+          requestBody: {
+            valueInputOption: 'USER_ENTERED',
+            data: formulaRequests,
           },
         });
         action = 'updated';
       }
     } else {
       const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
+      if (programColIdx !== -1) {
+        newRow[programColIdx] = '';
+      }
       const appendRes = await sheets.spreadsheets.values.append({
         spreadsheetId,
         range: `'${targetSheet}'!A1`,
@@ -1954,6 +2037,23 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
         targetRowIndex = parseInt(rowMatch[1], 10);
       } else {
         targetRowIndex = existingRows.length + 2;
+      }
+
+      if (programColIdx !== -1 && targetRowIndex > 0) {
+        const programColLetter = columnIndexToA1(programColIdx);
+        const formula = buildProgramEnrolledFormula({ rowNumber: targetRowIndex, columnMap });
+        await sheets.spreadsheets.values.batchUpdate({
+          spreadsheetId,
+          requestBody: {
+            valueInputOption: 'USER_ENTERED',
+            data: [
+              {
+                range: `'${targetSheet}'!${programColLetter}${targetRowIndex}`,
+                values: [[formula]],
+              },
+            ],
+          },
+        });
       }
     }
 
@@ -2085,7 +2185,9 @@ async function backfillHistoricalSignups(options = {}) {
 
     const students = await User.find(query).sort({ createdAt: 1, _id: 1 }).lean();
 
+    const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
     const batchUpdates = [];
+    const formulaUpdates = [];
     const updateLearnerMeta = [];
     const unchangedLearnerMeta = [];
     const newRowsToAppend = [];
@@ -2126,7 +2228,7 @@ async function backfillHistoricalSignups(options = {}) {
       const rowDict = prepareSignupSpreadsheetRow(student, extraFields);
 
       if (existingRowIdx) {
-        const rowUpdateRequests = buildSignupRowUpdateRequests({
+        const { rawRequests, formulaRequests } = buildSignupRowUpdateRequests({
           targetSheet,
           rowNumber: existingRowIdx,
           headers,
@@ -2134,14 +2236,18 @@ async function backfillHistoricalSignups(options = {}) {
           rowDict,
           existingRowData,
         });
-        if (rowUpdateRequests.length === 0) {
+        if (rawRequests.length === 0 && formulaRequests.length === 0) {
           unchangedLearnerMeta.push({ student, rowIndex: existingRowIdx, programResult });
         } else {
-          batchUpdates.push(...rowUpdateRequests);
+          if (rawRequests.length > 0) batchUpdates.push(...rawRequests);
+          if (formulaRequests.length > 0) formulaUpdates.push(...formulaRequests);
           updateLearnerMeta.push({ student, rowIndex: existingRowIdx, programResult });
         }
       } else {
         const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
+        if (programColIdx !== -1) {
+          newRow[programColIdx] = '';
+        }
         newRowsToAppend.push(newRow);
         appendLearnerMeta.push({ student, programResult });
       }
@@ -2149,7 +2255,7 @@ async function backfillHistoricalSignups(options = {}) {
 
     const now = new Date();
 
-    // Update changed existing rows in chunks
+    // Update changed existing rows in chunks (RAW data + USER_ENTERED formula)
     const UPDATE_CHUNK = 250;
     for (let i = 0; i < batchUpdates.length; i += UPDATE_CHUNK) {
       const chunk = batchUpdates.slice(i, i + UPDATE_CHUNK);
@@ -2157,6 +2263,16 @@ async function backfillHistoricalSignups(options = {}) {
         spreadsheetId,
         requestBody: {
           valueInputOption: 'RAW',
+          data: chunk,
+        },
+      });
+    }
+    for (let i = 0; i < formulaUpdates.length; i += UPDATE_CHUNK) {
+      const chunk = formulaUpdates.slice(i, i + UPDATE_CHUNK);
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          valueInputOption: 'USER_ENTERED',
           data: chunk,
         },
       });
@@ -2200,6 +2316,24 @@ async function backfillHistoricalSignups(options = {}) {
       const updatedRange = appendRes.data.updates?.updatedRange || '';
       const rowMatch = updatedRange.match(/!A(\d+)/);
       const chunkStartRow = rowMatch ? parseInt(rowMatch[1], 10) : nextAppendRow + appendedOffset;
+
+      if (programColIdx !== -1 && metaChunk.length > 0) {
+        const programColLetter = columnIndexToA1(programColIdx);
+        const appendedFormulaUpdates = metaChunk.map((_, j) => {
+          const rowNum = chunkStartRow + j;
+          return {
+            range: `'${targetSheet}'!${programColLetter}${rowNum}`,
+            values: [[buildProgramEnrolledFormula({ rowNumber: rowNum, columnMap })]],
+          };
+        });
+        await sheets.spreadsheets.values.batchUpdate({
+          spreadsheetId,
+          requestBody: {
+            valueInputOption: 'USER_ENTERED',
+            data: appendedFormulaUpdates,
+          },
+        });
+      }
 
       for (let j = 0; j < metaChunk.length; j++) {
         const item = metaChunk[j];
@@ -2285,6 +2419,9 @@ module.exports = {
   getSignupSpreadsheetId,
   getServiceAccountEmail,
   getAuthClient,
+  buildProgramEnrolledFormula,
+  shouldWriteProgramEnrolledFormula,
+  buildSignupColumnMap,
   DEFAULT_SPREADSHEET_ID,
   DEFAULT_TAB_NAME,
   SIGNUP_SPREADSHEET_ID,

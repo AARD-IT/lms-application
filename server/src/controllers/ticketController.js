@@ -35,8 +35,8 @@ async function createTicket(req, res, next) {
       });
     }
 
-    const cleanLink = String(proofDriveLink || '').trim();
-    if (!cleanLink || !GOOGLE_DRIVE_REGEX.test(cleanLink)) {
+    const cleanLink = proofDriveLink === null || proofDriveLink === undefined ? '' : String(proofDriveLink).trim();
+    if (cleanLink && !GOOGLE_DRIVE_REGEX.test(cleanLink)) {
       return res.status(400).json({
         error: 'Please provide a valid Google Drive or Google Docs URL for the proof.',
       });

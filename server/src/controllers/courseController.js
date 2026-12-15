@@ -8,6 +8,7 @@ const ResourceAccess = require('../models/ResourceAccess');
 const Review = require('../models/Review');
 const { isGrantLive } = require('../services/enrolmentService');
 const { resolveEffectiveStudentAccess } = require('../services/entitlementService');
+const lessonProgress = require('../services/lessonProgressService');
 const {
   COURSE_ACCESS_STATUS,
   ACTIVATION_STATUS,
@@ -37,11 +38,8 @@ async function decorateCourses(courses, student) {
   const hasFullAccess = Boolean(student?.fullAccess);
   const studentId = student?._id || student?.id;
 
-  const [lessonCounts, progressRows, accessRows, materialRows, reviewStats, activation, enrollments, effectiveAccess] = await Promise.all([
-    Lesson.aggregate([
-      { $match: { courseId: { $in: courseIds } } },
-      { $group: { _id: '$courseId', count: { $sum: 1 } } },
-    ]),
+  const [allCourseLessons, progressRows, accessRows, materialRows, reviewStats, activation, enrollments, effectiveAccess] = await Promise.all([
+    Lesson.find({ courseId: { $in: courseIds } }).select('_id courseId duration').lean(),
     studentId ? Progress.find({ studentId, courseId: { $in: courseIds } }).lean() : [],
     studentId
       ? CourseAccess.find({ studentId, courseId: { $in: courseIds } }).lean()
@@ -58,12 +56,19 @@ async function decorateCourses(courses, student) {
 
   const reviewsByCourse = new Map(reviewStats.map((r) => [String(r._id), r]));
   const materialCourses = new Set(materialRows.map(String));
-  const countByCourse = new Map(lessonCounts.map((r) => [String(r._id), r.count]));
-  const completedByCourse = new Map();
+  const lessonsByCourse = new Map();
+  for (const lesson of allCourseLessons) {
+    const key = String(lesson.courseId);
+    const list = lessonsByCourse.get(key) || [];
+    list.push(lesson);
+    lessonsByCourse.set(key, list);
+  }
+  const progressByCourse = new Map();
   for (const row of progressRows) {
-    if (!row.completed) continue;
     const key = String(row.courseId);
-    completedByCourse.set(key, (completedByCourse.get(key) || 0) + 1);
+    const list = progressByCourse.get(key) || [];
+    list.push(row);
+    progressByCourse.set(key, list);
   }
   const accessByCourse = new Map(accessRows.map((r) => [String(r.courseId), r]));
   const enrollmentByCourse = new Map(enrollments.map((e) => [String(e.courseId), e]));
@@ -77,8 +82,11 @@ async function decorateCourses(courses, student) {
 
   return courses.map((course) => {
     const key = String(course._id);
-    const lessonCount = countByCourse.get(key) || 0;
-    const completed = completedByCourse.get(key) || 0;
+    const courseLessons = lessonsByCourse.get(key) || [];
+    const courseProgressRows = progressByCourse.get(key) || [];
+    const courseProg = lessonProgress.computeCourseProgress(courseLessons, courseProgressRows);
+    const lessonCount = courseProg.lessonCount;
+    const completed = courseProg.completedLessons;
     const grant = accessByCourse.get(key);
     const enrollment = enrollmentByCourse.get(key);
     const isEntitledViaUnifiedSources = Boolean(
@@ -161,7 +169,9 @@ async function decorateCourses(courses, student) {
       ...(reviews ? { rating: Math.round(reviews.average * 10) / 10, ratingCount: reviews.count } : {}),
       lessonCount,
       completedLessons: completed,
-      progress: lessonCount ? Math.round((completed / lessonCount) * 100) : 0,
+      watchedSeconds: courseProg.watchedSeconds,
+      totalDuration: courseProg.totalDuration,
+      progress: courseProg.progress,
       hasAccess,
       accessStatus,
       accessVia,

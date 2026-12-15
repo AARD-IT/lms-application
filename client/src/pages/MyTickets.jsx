@@ -412,25 +412,27 @@ export default function MyTickets() {
             {/* Scrollable Body */}
             <div className="flex-1 space-y-6 overflow-y-auto p-6">
               {/* Proof Attachment Card */}
-              <div className="flex flex-col gap-2 rounded-xl border border-primary-100 bg-primary-50/40 p-4 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <span className="text-xs font-semibold uppercase tracking-wider text-primary-700">
-                    Google Drive Proof Link
-                  </span>
-                  <p className="mt-0.5 truncate text-xs text-ink-600 max-w-md" title={selectedTicket.proofDriveLink}>
-                    {selectedTicket.proofDriveLink}
-                  </p>
+              {selectedTicket.proofDriveLink && (
+                <div className="flex flex-col gap-2 rounded-xl border border-primary-100 bg-primary-50/40 p-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <span className="text-xs font-semibold uppercase tracking-wider text-primary-700">
+                      Google Drive Proof Link
+                    </span>
+                    <p className="mt-0.5 truncate text-xs text-ink-600 max-w-md" title={selectedTicket.proofDriveLink}>
+                      {selectedTicket.proofDriveLink}
+                    </p>
+                  </div>
+                  <a
+                    href={selectedTicket.proofDriveLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-primary-700"
+                  >
+                    <span>Open Proof</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
                 </div>
-                <a
-                  href={selectedTicket.proofDriveLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-primary-700"
-                >
-                  <span>Open Proof</span>
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
-              </div>
+              )}
 
               {/* Initial Issue Description */}
               <div className="rounded-xl border border-ink-100 bg-ink-50/40 p-4">

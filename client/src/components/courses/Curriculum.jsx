@@ -6,10 +6,9 @@ import { formatDuration } from '../../utils/format.js';
  * Course contents list, shared by the course details page and the learning
  * sidebar.
  *
- * States: ✓ completed · ▶ playing now · ○ available · 🔒 locked
- * A lesson is only ever locked when `isLocked` says so. The learner pages pass
- * the API's `lesson.locked` flag (lessons unlock one at a time); the API
- * refuses locked lessons itself, so this is display, not the enforcement.
+ * States: ✓ completed · ▶ playing now · ○ available · 🔒 course locked (when
+ * the course itself is not enrolled/authorized). Sequential lesson locking is
+ * removed so all lessons in an authorized course are open immediately.
  *
  * Each started lesson shows how much of its video has been watched.
  *
@@ -93,7 +92,7 @@ export default function Curriculum({
                 {isDone
                   ? 'Completed · 100%'
                   : locked
-                    ? 'Locked — complete the previous lesson'
+                    ? 'Enroll to unlock course'
                     : watched > 0
                       ? `${watched}% watched`
                       : 'Not started · 0%'}
@@ -122,7 +121,7 @@ export default function Curriculum({
               <div
                 className={`${rowClass} cursor-not-allowed opacity-60`}
                 aria-disabled="true"
-                title="Complete the previous lesson to unlock this one"
+                title="Enroll in this course to unlock lessons"
               >
                 {content}
               </div>

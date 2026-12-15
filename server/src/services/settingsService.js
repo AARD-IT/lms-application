@@ -141,9 +141,8 @@ const DEFAULTS = {
     accessDurationDays: 0,
     // When off, enrolling in a free course waits for an admin like a paid one.
     freeCourseSelfEnrol: true,
-    // Lessons unlock one at a time: the next video opens once the previous
-    // one is completed. Staff can always open every lesson.
-    sequentialLessons: true,
+    // All lessons in authorized courses are immediately accessible (no sequential lock).
+    sequentialLessons: false,
   },
   activation: {
     systemEnabled: true,

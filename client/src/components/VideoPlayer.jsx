@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
   Loader2,
   Maximize,
   Minimize,
@@ -11,6 +12,19 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { formatDuration } from '../utils/format.js';
+import { mergeWatchedRanges } from '../utils/course.js';
+
+const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const PLAYBACK_SPEED_KEY = 'lms.video.playbackRate';
+
+function readSessionPlaybackRate() {
+  try {
+    const raw = Number(sessionStorage.getItem(PLAYBACK_SPEED_KEY));
+    return PLAYBACK_SPEEDS.includes(raw) ? raw : 1;
+  } catch {
+    return 1;
+  }
+}
 
 /**
  * Reusable HTML5 player.
@@ -96,35 +110,51 @@ export default function VideoPlayer({
 }) {
   const videoRef = useRef(null);
   const shellRef = useRef(null);
+  const speedMenuRef = useRef(null);
   const hideControlsTimer = useRef(null);
   const resumeApplied = useRef(false);
+  const seekingInitGuard = useRef(false);
+  const sessionRangesRef = useRef([]);
   const onProgressRef = useRef(onProgress);
 
   useEffect(() => {
     onProgressRef.current = onProgress;
   }, [onProgress]);
 
+  const collectPlayedRanges = useCallback((video) => {
+    const raw = playedRanges(video);
+    if (raw.length > 0) {
+      const merged = mergeWatchedRanges([...sessionRangesRef.current, ...raw]);
+      sessionRangesRef.current = merged.map((r) => [r.start, r.end]);
+    }
+    return sessionRangesRef.current;
+  }, []);
+
   /**
-   * Report what was watched when the learner switches tab or leaves the
-   * lesson (Next, a curriculum link, Back), so the last few seconds since the
-   * periodic save are not lost. The element is captured up front because the
-   * ref is already cleared by the time an unmount cleanup runs.
+   * Report what was watched when the learner switches tab, closes the page,
+   * or leaves the lesson (Next, curriculum link, Back), so the latest
+   * seconds since the periodic save are never lost.
    */
   useEffect(() => {
-    const video = videoRef.current;
-    const flush = () => {
-      if (!video || !video.played?.length || !Number.isFinite(video.duration) || !video.duration) return;
-      onProgressRef.current?.(video.currentTime, video.duration, true, playedRanges(video));
+    const flush = (keepalive = false) => {
+      const video = videoRef.current;
+      if (!video || !Number.isFinite(video.duration) || !video.duration) return;
+      const spans = collectPlayedRanges(video);
+      if (!spans.length) return;
+      onProgressRef.current?.(video.currentTime, video.duration, true, spans, { keepalive });
     };
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flush();
+      if (document.visibilityState === 'hidden') flush(true);
     };
+    const onPageHide = () => flush(true);
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
-      flush();
+      window.removeEventListener('pagehide', onPageHide);
+      flush(false);
     };
-  }, []);
+  }, [collectPlayedRanges, src]);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isWaiting, setIsWaiting] = useState(true);
@@ -135,16 +165,64 @@ export default function VideoPlayer({
   const [muted, setMuted] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
+  const [playbackRate, setPlaybackRate] = useState(readSessionPlaybackRate);
+  const [speedOpen, setSpeedOpen] = useState(false);
   const [error, setError] = useState(null);
 
-  // A new lesson means a new stream — reset the resume guard.
+  // A new lesson means a new stream — reset the resume guard and session watched buffer while preserving speed.
   useEffect(() => {
     resumeApplied.current = false;
+    seekingInitGuard.current = false;
+    sessionRangesRef.current = [];
+    setSpeedOpen(false);
     setError(null);
     setIsWaiting(true);
     setCurrent(0);
     setDuration(0);
   }, [src]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.defaultPlaybackRate = playbackRate;
+    if (video.playbackRate !== playbackRate) {
+      video.playbackRate = playbackRate;
+    }
+  }, [playbackRate, src]);
+
+  useEffect(() => {
+    if (!speedOpen) return undefined;
+    const onOutside = (event) => {
+      if (speedMenuRef.current && !speedMenuRef.current.contains(event.target)) {
+        setSpeedOpen(false);
+      }
+    };
+    const onEscape = (event) => {
+      if (event.key === 'Escape') setSpeedOpen(false);
+    };
+    document.addEventListener('pointerdown', onOutside);
+    window.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('pointerdown', onOutside);
+      window.removeEventListener('keydown', onEscape);
+    };
+  }, [speedOpen]);
+
+  const selectPlaybackRate = useCallback((nextRate) => {
+    const valid = PLAYBACK_SPEEDS.includes(nextRate) ? nextRate : 1;
+    setPlaybackRate(valid);
+    setSpeedOpen(false);
+    try {
+      sessionStorage.setItem(PLAYBACK_SPEED_KEY, String(valid));
+    } catch {
+      /* ignore private mode storage errors */
+    }
+    const video = videoRef.current;
+    if (video) {
+      video.defaultPlaybackRate = valid;
+      video.playbackRate = valid;
+    }
+  }, []);
 
   const togglePlay = useCallback(() => {
     const video = videoRef.current;
@@ -212,9 +290,14 @@ export default function VideoPlayer({
     setDuration(video.duration || 0);
     setIsWaiting(false);
 
+    // Apply chosen session playback speed once metadata is ready.
+    video.defaultPlaybackRate = playbackRate;
+    video.playbackRate = playbackRate;
+
     // Resume where the student stopped. Works because the backend answers
     // Range requests, so the browser can jump straight to that byte offset.
     if (!resumeApplied.current && startAt > 0 && startAt < video.duration - 5) {
+      seekingInitGuard.current = true;
       video.currentTime = startAt;
     }
     resumeApplied.current = true;
@@ -223,10 +306,23 @@ export default function VideoPlayer({
   const handleTimeUpdate = (event) => {
     const video = event.currentTarget;
     setCurrent(video.currentTime);
-    onProgress?.(video.currentTime, video.duration, false, playedRanges(video));
+    onProgress?.(video.currentTime, video.duration, false, collectPlayedRanges(video));
 
     if (video.buffered.length) {
       setBuffered(video.buffered.end(video.buffered.length - 1));
+    }
+  };
+
+  const handleSeeked = (event) => {
+    const video = event.currentTarget;
+    setCurrent(video.currentTime);
+    if (seekingInitGuard.current) {
+      seekingInitGuard.current = false;
+      return;
+    }
+    const spans = collectPlayedRanges(video);
+    if (video.duration && spans.length) {
+      onProgress?.(video.currentTime, video.duration, false, spans);
     }
   };
 
@@ -281,7 +377,13 @@ export default function VideoPlayer({
         onClick={togglePlay}
         onLoadedMetadata={handleLoadedMetadata}
         onTimeUpdate={handleTimeUpdate}
+        onSeeked={handleSeeked}
         onPlay={() => {
+          const video = videoRef.current;
+          if (video && video.playbackRate !== playbackRate) {
+            video.defaultPlaybackRate = playbackRate;
+            video.playbackRate = playbackRate;
+          }
           setIsPlaying(true);
           revealControls();
         }}
@@ -289,7 +391,7 @@ export default function VideoPlayer({
           setIsPlaying(false);
           setShowControls(true);
           const video = videoRef.current;
-          onProgress?.(video?.currentTime ?? 0, video?.duration ?? 0, true, playedRanges(video));
+          onProgress?.(video?.currentTime ?? 0, video?.duration ?? 0, true, collectPlayedRanges(video));
         }}
         onWaiting={() => setIsWaiting(true)}
         onPlaying={() => setIsWaiting(false)}
@@ -301,7 +403,7 @@ export default function VideoPlayer({
           // differ from the file) together with what was actually played —
           // reaching the end by skipping ahead does not complete the lesson.
           const video = videoRef.current;
-          if (video?.duration) onProgress?.(video.duration, video.duration, true, playedRanges(video));
+          if (video?.duration) onProgress?.(video.duration, video.duration, true, collectPlayedRanges(video));
           onEnded?.();
         }}
         onError={() => {
@@ -352,7 +454,7 @@ export default function VideoPlayer({
       {/* Controls */}
       <div
         className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${
-          showControls || !isPlaying ? 'opacity-100' : 'opacity-0'
+          showControls || !isPlaying || speedOpen ? 'opacity-100' : 'opacity-0'
         }`}
       >
         {/* Seek bar with buffered track underneath */}
@@ -407,13 +509,68 @@ export default function VideoPlayer({
             {formatDuration(current)} / {formatDuration(duration)}
           </span>
 
-          <button
-            onClick={toggleFullscreen}
-            className="ml-auto transition hover:text-primary-300"
-            aria-label="Fullscreen"
-          >
-            {fullscreen ? <Minimize className="h-5 w-5" /> : <Maximize className="h-5 w-5" />}
-          </button>
+          <div className="ml-auto flex items-center gap-2 sm:gap-3">
+            <div ref={speedMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowControls(true);
+                  setSpeedOpen((open) => !open);
+                }}
+                aria-haspopup="menu"
+                aria-expanded={speedOpen}
+                aria-label={`Playback speed ${playbackRate}x`}
+                className="inline-flex h-7 min-w-[44px] touch-manipulation items-center justify-center rounded-md border border-white/15 bg-white/10 px-2 text-xs font-semibold tabular-nums text-white transition hover:border-primary-400/60 hover:bg-white/20"
+              >
+                {playbackRate}x
+              </button>
+
+              {speedOpen && (
+                <div
+                  role="menu"
+                  aria-label="Playback speed options"
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute bottom-full right-0 z-30 mb-2 w-36 overflow-hidden rounded-xl border border-white/15 bg-ink-900/95 p-1 shadow-xl backdrop-blur"
+                >
+                  <p className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-ink-400">
+                    Playback speed
+                  </p>
+                  {PLAYBACK_SPEEDS.map((rate) => {
+                    const selected = playbackRate === rate;
+                    return (
+                      <button
+                        key={rate}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        onClick={() => selectPlaybackRate(rate)}
+                        className={`flex w-full touch-manipulation items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                          selected
+                            ? 'bg-primary-600/25 font-semibold text-primary-300'
+                            : 'text-white/90 hover:bg-white/10 hover:text-white'
+                        }`}
+                      >
+                        <span className="tabular-nums">
+                          {rate}x{rate === 1 ? ' (Normal)' : ''}
+                        </span>
+                        {selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary-400" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="touch-manipulation transition hover:text-primary-300"
+              aria-label="Fullscreen"
+            >
+              {fullscreen ? <Minimize className="h-5 w-5" /> : <Maximize className="h-5 w-5" />}
+            </button>
+          </div>
         </div>
       </div>
     </div>

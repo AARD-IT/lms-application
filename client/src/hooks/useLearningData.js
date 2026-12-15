@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getCourseLessons, getCourses, toErrorMessage } from '../api/client';
+import { computeCourseProgress } from '../utils/course.js';
 
 const HOUR = 3600;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -61,11 +62,15 @@ export default function useLearningData() {
       (lessonsByCourse[course._id] || []).map((lesson) => ({ ...lesson, course }))
     );
 
-    const watchedSeconds = allLessons.reduce(
-      (sum, lesson) => sum + (lesson.progress?.position || 0),
-      0
-    );
+    const watchedSeconds = allLessons.reduce((sum, lesson) => {
+      const p = lesson.progress;
+      if (!p) return sum;
+      if (p.watchedSeconds > 0) return sum + p.watchedSeconds;
+      if (p.completed && lesson.duration > 0) return sum + lesson.duration;
+      return sum;
+    }, 0);
 
+    const overallProgress = computeCourseProgress(allLessons);
     const completedLessons = allLessons.filter((l) => l.progress?.completed);
     const startedCourses = courses.filter((c) => c.progress > 0);
     const completedCourses = courses.filter((c) => c.progress >= 100);
@@ -108,6 +113,7 @@ export default function useLearningData() {
       lessonsRemaining: allLessons.length - completedLessons.length,
       watchedSeconds,
       hoursLearned: watchedSeconds / HOUR,
+      overallProgress,
       startedCourses,
       completedCourses,
       continueCourse,

@@ -183,6 +183,8 @@ async function sendNewTicketAdminNotification(ticket) {
     ['Submitted On', submittedTime],
   ];
 
+  const hasProof = Boolean(String(ticket.proofDriveLink || '').trim());
+
   const text = [
     `New Support Ticket Submitted – [${ticket.ticketId}]`,
     '',
@@ -191,7 +193,7 @@ async function sendNewTicketAdminNotification(ticket) {
     'Issue Description:',
     ticket.issueDescription,
     '',
-    `Proof (Google Drive): ${ticket.proofDriveLink}`,
+    `Proof (Google Drive): ${hasProof ? ticket.proofDriveLink : 'Not provided'}`,
     '',
     `Review Ticket in Admin LMS: ${reviewLink}`,
   ].join('\n');
@@ -206,6 +208,15 @@ async function sendNewTicketAdminNotification(ticket) {
     )
     .join('');
 
+  const proofBlockHtml = hasProof
+    ? `<div style="background:#EFF6FF;border:1px solid #BFDBFE;padding:12px 16px;border-radius:6px;margin-bottom:20px;">
+      <span style="font-size:13px;font-weight:600;color:#1D4ED8;">Attached Proof (Google Drive):</span><br>
+      <a href="${escapeHtml(ticket.proofDriveLink)}" target="_blank" style="color:#2563EB;font-size:13px;word-break:break-all;text-decoration:underline;">
+        ${escapeHtml(ticket.proofDriveLink)}
+      </a>
+    </div>`
+    : '';
+
   const contentHtml = `
     <p style="font-size:14px;color:#334155;margin:0 0 16px 0;">
       A student has submitted a new support ticket that requires review.
@@ -217,12 +228,7 @@ async function sendNewTicketAdminNotification(ticket) {
       <h3 style="margin:0 0 8px 0;font-size:13px;font-weight:700;color:#1E293B;text-transform:uppercase;letter-spacing:0.5px;">Issue Description</h3>
       <p style="margin:0;font-size:14px;color:#334155;white-space:pre-wrap;line-height:1.5;">${escapeHtml(ticket.issueDescription)}</p>
     </div>
-    <div style="background:#EFF6FF;border:1px solid #BFDBFE;padding:12px 16px;border-radius:6px;margin-bottom:20px;">
-      <span style="font-size:13px;font-weight:600;color:#1D4ED8;">Attached Proof (Google Drive):</span><br>
-      <a href="${escapeHtml(ticket.proofDriveLink)}" target="_blank" style="color:#2563EB;font-size:13px;word-break:break-all;text-decoration:underline;">
-        ${escapeHtml(ticket.proofDriveLink)}
-      </a>
-    </div>`;
+    ${proofBlockHtml}`;
 
   const html = wrapHtmlTemplate({
     title: subject,
