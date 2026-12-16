@@ -49,6 +49,7 @@ export default function AdminOverview() {
   }, []);
 
   const firstName = (student?.name || '').split(' ')[0];
+  const enrolments = data?.enrolments || {};
   const maxEnrolled = Math.max(1, ...stats.map((s) => s.enrolledCount));
 
   return (
@@ -56,7 +57,7 @@ export default function AdminOverview() {
       <PageHeader
         icon={LayoutDashboard}
         title={`Welcome back${firstName ? `, ${firstName}` : ''}`}
-        description="Learners, payments, reviews and certificates at a glance."
+        description="Enrolments, payments, reviews and certificates at a glance."
         actions={
           <>
             <Button to="/admin/learners" variant="secondary" size="sm">
@@ -80,16 +81,51 @@ export default function AdminOverview() {
             <StatTile
               featured
               icon={IndianRupee}
-              label="Revenue (successful payments)"
+              label="Total verified collections"
               value={formatMoney(data.payments.successfulAmount)}
-              hint={`${formatMoney(data.payments.monthAmount)} this month`}
-              to="/admin/payments?status=completed"
+              hint={`${formatMoney(data.payments.monthAmount)} this month · LMS Rzp ${formatMoney(data.payments.lmsRazorpayRevenue || 0)} · Ext ${formatMoney(data.payments.externalRazorpayRevenue || 0)}`}
+              to="/admin/payments"
+            />
+            <StatTile
+              icon={Users}
+              label="Overall enrolled learners"
+              value={enrolments.totalLearners ?? 0}
+              hint={`${enrolments.newLearnersThisMonth ?? 0} new this month`}
+              to="/admin/learners"
+            />
+            <StatTile
+              icon={Users}
+              label="Activated learners"
+              value={enrolments.activatedLearners ?? 0}
+              hint="Enrolled with active LMS access"
+              to="/admin/learners"
+            />
+            <StatTile
+              icon={Users}
+              label="Pending activation"
+              value={enrolments.pendingActivationLearners ?? 0}
+              hint="Enrolled, awaiting activation"
+              to="/admin/learners"
+            />
+            <StatTile
+              icon={BookOpen}
+              label="Total course enrolments"
+              value={enrolments.totalCourseEnrolments ?? 0}
+              hint={`${enrolments.monthCourseEnrolments ?? 0} new this month`}
+              to={isSuperAdmin ? '/admin/courses' : '/admin/learners'}
+            />
+            <StatTile
+              icon={UserPlus}
+              label="New enrolments this month"
+              value={enrolments.newLearnersThisMonth ?? 0}
+              hint={`${enrolments.monthCourseEnrolments ?? 0} course enrolments this month`}
+              to="/admin/learners"
             />
             <StatTile
               icon={Users}
               label="Registered learners"
               value={data.learners.total}
-              hint={`${data.learners.newThisMonth} new this month${data.learners.suspended ? ` · ${data.learners.suspended} suspended` : ''}`}
+              hint={`${data.learners.newThisMonth} signed up this month${data.learners.suspended ? ` · ${data.learners.suspended} suspended` : ''}`}
               to="/admin/learners"
             />
             <StatTile
@@ -103,6 +139,13 @@ export default function AdminOverview() {
                   : `${formatMoney(data.payments.pendingAmount)} awaiting confirmation`
               }
               to="/admin/payments?status=pending"
+            />
+            <StatTile
+              icon={TriangleAlert}
+              tone={data.payments.failedCount ? 'red' : 'soft'}
+              label="Failed payments"
+              value={data.payments.failedCount}
+              to="/admin/payments?status=failed"
             />
             <StatTile
               icon={ClipboardCheck}
@@ -119,23 +162,19 @@ export default function AdminOverview() {
               to={isSuperAdmin ? '/admin/courses' : undefined}
             />
             <StatTile icon={Award} tone="green" label="Certificates issued" value={data.certificates} to="/admin/certificates" />
-            <StatTile
-              icon={TriangleAlert}
-              tone={data.payments.failedCount ? 'red' : 'soft'}
-              label="Failed payments"
-              value={data.payments.failedCount}
-              to="/admin/payments?status=failed"
-            />
-            <StatTile
-              icon={UserPlus}
-              label="New learners this month"
-              value={data.learners.newThisMonth}
-              to="/admin/learners"
-            />
           </section>
 
           <div className="grid gap-6 xl:grid-cols-[1.4fr_1fr]">
-            <Panel icon={BarChart3} title="Enrolment by course" description="Learners with live access to each course.">
+            <Panel
+              icon={BarChart3}
+              title="Enrolment by course"
+              description="Unique enrolled learners per course across activated and pending accounts."
+              actions={
+                <span className="text-[12.5px] font-medium tabular-nums text-ink-500">
+                  {enrolments.totalCourseEnrolments ?? 0} course enrolments · {enrolments.totalLearners ?? 0} learners
+                </span>
+              }
+            >
               {stats.length === 0 ? (
                 <p className="text-sm text-ink-500">No courses yet.</p>
               ) : (

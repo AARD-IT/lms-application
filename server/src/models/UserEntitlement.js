@@ -94,6 +94,35 @@ const userEntitlementSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    isUpgrade: {
+      type: Boolean,
+      default: false,
+    },
+    upgradedFromPackage: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    upgradedFromEntitlementId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'UserEntitlement',
+      default: null,
+    },
+    paymentSource: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    verifiedPaymentRef: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    amountPaid: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
     metadata: {
       type: mongoose.Schema.Types.Mixed,
       default: undefined,

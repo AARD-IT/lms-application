@@ -776,9 +776,15 @@ export default function AdminLearners() {
                               )}
                             </p>
                             {learner.googleSheetsSyncStatus === 'synced' ? (
-                              <p className="mt-0.5 inline-flex items-center gap-1 text-[10.5px] font-medium text-emerald-600">
+                              <p
+                                className="mt-0.5 inline-flex items-center gap-1 text-[10.5px] font-medium text-emerald-600"
+                                title={learner.googleSheetsSyncedAt ? `Last synced at ${formatDate(learner.googleSheetsSyncedAt, true)}` : ''}
+                              >
                                 <Check className="h-2.5 w-2.5" />
-                                <span>Sheets (Row {learner.googleSheetsRowIndex || '—'})</span>
+                                <span>
+                                  Synced (Row {learner.googleSheetsRowIndex || '—'})
+                                  {learner.googleSheetsSyncedAt ? ` · ${formatDate(learner.googleSheetsSyncedAt, true)}` : ''}
+                                </span>
                               </p>
                             ) : learner.googleSheetsSyncStatus === 'failed' ? (
                               <p className="mt-0.5 inline-flex items-center gap-1 text-[10.5px] font-medium text-red-600" title={learner.googleSheetsSyncError}>
@@ -958,7 +964,7 @@ export default function AdminLearners() {
                                   className="flex w-full items-center gap-2.5 px-3.5 py-2 text-[13px] font-medium text-emerald-700 hover:bg-emerald-50 transition"
                                 >
                                   <FileSpreadsheet className={`h-3.5 w-3.5 text-emerald-600 ${rowSyncingId === (learner.id || learner._id) ? 'animate-spin' : ''}`} />
-                                  {rowSyncingId === (learner.id || learner._id) ? 'Syncing...' : 'Sync to Google Sheets'}
+                                  {rowSyncingId === (learner.id || learner._id) ? 'Syncing...' : 'Sync Now (Sheets)'}
                                 </button>
 
                                 <div className="my-1 border-t border-ink-100" />
@@ -1409,7 +1415,7 @@ export default function AdminLearners() {
                 ) : (
                   <>
                     <FileSpreadsheet className="h-3.5 w-3.5" />
-                    Start Sync
+                    Sync Now
                   </>
                 )}
               </button>

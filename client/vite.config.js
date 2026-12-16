@@ -1,6 +1,8 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
+const apiTarget = process.env.VITE_API_TARGET || 'http://127.0.0.1:5000';
+
 export default defineConfig({
   plugins: [react()],
   server: {
@@ -10,12 +12,12 @@ export default defineConfig({
       // only ever sees http://localhost:5173/api/videos/:lessonId/stream —
       // never a drive.google.com URL.
       '/api': {
-        target: 'http://127.0.0.1:5000',
+        target: apiTarget,
         changeOrigin: true,
       },
       // Real-time notifications (Socket.IO) — needs the websocket upgrade proxied too.
       '/socket.io': {
-        target: 'http://127.0.0.1:5000',
+        target: apiTarget,
         changeOrigin: true,
         ws: true,
       },
@@ -23,7 +25,7 @@ export default defineConfig({
       // served from /uploads. Without this they 404 against the dev server
       // and every uploaded thumbnail renders as a broken image.
       '/uploads': {
-        target: 'http://127.0.0.1:5000',
+        target: apiTarget,
         changeOrigin: true,
       },
     },

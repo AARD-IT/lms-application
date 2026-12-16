@@ -10,9 +10,11 @@ import {
   Hourglass,
   IndianRupee,
   KeyRound,
+  Layers,
   Pencil,
   RotateCcw,
   Search,
+  ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import {
@@ -28,8 +30,10 @@ import {
 } from '../../api/client';
 import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
 import Button from '../../components/common/Button.jsx';
+import AdminPackagePaymentsPanel from '../../components/admin/AdminPackagePaymentsPanel.jsx';
 import { useAuth } from '../../context/AuthContext.jsx';
 import {
+  AdminTabs,
   EmptyRow,
   FilterBar,
   FilterField,
@@ -37,6 +41,7 @@ import {
   PageHeader,
   Panel,
   PaymentStatus,
+  Pill,
   ReadOnlyNotice,
   StatTile,
   formatDate,
@@ -52,7 +57,7 @@ import {
  * enrol, retry the enrolment, re-check Razorpay).
  */
 
-const FILTER_KEYS = ['search', 'status', 'courseId', 'studentId', 'from', 'to', 'includeFree'];
+const FILTER_KEYS = ['search', 'status', 'courseId', 'studentId', 'from', 'to', 'includeFree', 'paymentSource'];
 
 export default function AdminPayments() {
   const { isSuperAdmin } = useAuth();
@@ -60,7 +65,9 @@ export default function AdminPayments() {
   const showError = flash.error; // stable (useCallback inside useFlash)
   const [params, setParams] = useSearchParams();
 
-  const [data, setData] = useState({ payments: [], summary: null });
+  const [view, setView] = useState(params.get('view') || 'packages');
+  const [data, setData] = useState({ payments: [], summary: null, revenueBreakdown: null });
+  const [revenueOverride, setRevenueOverride] = useState(null);
   const [courses, setCourses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
@@ -68,7 +75,7 @@ export default function AdminPayments() {
   const [downloading, setDownloading] = useState(false);
   const [query, setQuery] = useState(params.get('search') || '');
 
-  usePageMeta('Payments', 'Transactions, payment status and reports.');
+  usePageMeta('Payments', 'Package payments, source-separated revenue reports and transaction history.');
 
   const filters = Object.fromEntries(FILTER_KEYS.map((k) => [k, params.get(k) || '']));
   const activeFilters = Object.fromEntries(Object.entries(filters).filter(([, v]) => v));
@@ -154,7 +161,8 @@ export default function AdminPayments() {
     }
   };
 
-  const { payments, summary } = data;
+  const { payments, summary, revenueBreakdown } = data;
+  const rev = revenueOverride || revenueBreakdown;
   const learnerName = filters.studentId ? payments[0]?.studentId?.name : '';
 
   return (
@@ -162,7 +170,7 @@ export default function AdminPayments() {
       <PageHeader
         icon={CreditCard}
         title="Payment management"
-        description="Every transaction with its status, amount, date and reference. Marking a payment successful enrols the learner automatically."
+        description="Source-separated revenue analytics, Basic / Partial / Full LMS obligations, external company Razorpay verification, and transaction history."
         actions={
           <Button onClick={onDownload} loading={downloading} size="sm">
             <Download className="h-4 w-4" aria-hidden="true" />
@@ -174,15 +182,62 @@ export default function AdminPayments() {
       {!isSuperAdmin && <ReadOnlyNotice />}
       {flash.node}
 
-      {summary && (
-        <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          <StatTile featured icon={IndianRupee} label="Successful" value={formatMoney(summary.successfulAmount)} hint={`${summary.byStatus.completed} payments`} />
-          <StatTile icon={Hourglass} tone="amber" label="Pending" value={summary.byStatus.pending} hint={`${formatMoney(summary.pendingAmount)} awaiting confirmation`} />
-          <StatTile icon={XCircle} tone="red" label="Failed" value={summary.byStatus.failed} />
-          <StatTile icon={CreditCard} label="Transactions shown" value={summary.count} hint={summary.byStatus.cancelled ? `${summary.byStatus.cancelled} cancelled` : undefined} />
+      {rev && (
+        <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+          <StatTile
+            featured
+            icon={IndianRupee}
+            label="Total Verified Collections"
+            value={formatMoney(rev.totalVerifiedCollections)}
+            hint={`${rev.totalVerifiedCount} verified payments`}
+          />
+          <StatTile
+            icon={CreditCard}
+            label="LMS Razorpay Revenue"
+            value={formatMoney(rev.lmsRazorpayRevenue)}
+            hint={`${rev.lmsRazorpayCount} verified checkout(s)`}
+          />
+          <StatTile
+            icon={ShieldCheck}
+            label="External Company Razorpay"
+            value={formatMoney(rev.externalRazorpayRevenue)}
+            hint={`${rev.externalRazorpayCount} verified · ${rev.externalPendingVerificationCount} awaiting`}
+          />
+          <StatTile
+            icon={IndianRupee}
+            label="Manual Admin Verified"
+            value={formatMoney(rev.manualVerifiedRevenue)}
+            hint={`${rev.manualVerifiedCount} manual payments`}
+          />
+          <StatTile
+            icon={Hourglass}
+            tone={rev.pendingPayments?.count ? 'amber' : undefined}
+            label="Pending / Outstanding"
+            value={formatMoney(rev.outstandingBalances?.amount || rev.pendingPayments?.amount)}
+            hint={`${rev.pendingPayments?.count || 0} pending obligation(s)`}
+          />
+          <StatTile
+            icon={XCircle}
+            tone={rev.failedPayments?.count ? 'red' : undefined}
+            label="Failed / Refunded"
+            value={rev.failedPayments?.count || 0}
+            hint={`Refunded: ${formatMoney(rev.refundedPayments?.amount || 0)} (${rev.refundedPayments?.count || 0})`}
+          />
         </section>
       )}
 
+      <AdminTabs
+        value={view}
+        onChange={setView}
+        tabs={[
+          { value: 'packages', label: 'Package & Learner Payments', icon: Layers },
+          { value: 'transactions', label: 'All Transactions', icon: CreditCard, count: summary?.count },
+        ]}
+      />
+
+      {view === 'packages' ? (
+        <AdminPackagePaymentsPanel onRevenueSync={setRevenueOverride} />
+      ) : (
       <Panel
         icon={CreditCard}
         title={learnerName ? `Payment history — ${learnerName}` : 'Transactions'}
@@ -220,6 +275,15 @@ export default function AdminPayments() {
               <option value="pending">Pending</option>
               <option value="failed">Failed</option>
               <option value="cancelled">Cancelled</option>
+              <option value="refunded">Refunded</option>
+            </select>
+          </FilterField>
+          <FilterField label="Payment source" className="lg:w-48">
+            <select className="admin-field" value={filters.paymentSource} onChange={(e) => setFilter('paymentSource', e.target.value)}>
+              <option value="">All sources</option>
+              <option value="lms_razorpay">LMS Razorpay</option>
+              <option value="external_razorpay">External Company Razorpay</option>
+              <option value="manual_admin">Manual Admin Verified</option>
             </select>
           </FilterField>
           <FilterField label="Course" className="lg:w-56">
@@ -329,6 +393,11 @@ export default function AdminPayments() {
                         <td>
                           <div className="flex flex-col items-start gap-1">
                             <PaymentStatus status={payment.status} />
+                            {payment.paymentSourceLabel && payment.amount > 0 && (
+                              <Pill tone={payment.paymentSource === 'lms_razorpay' ? 'blue' : payment.paymentSource === 'external_razorpay' ? 'green' : 'gray'}>
+                                {payment.paymentSourceLabel}
+                              </Pill>
+                            )}
                             {notReflected && <span className="text-[11px] font-semibold text-amber-700">Access missing</span>}
                           </div>
                         </td>
@@ -427,6 +496,7 @@ export default function AdminPayments() {
           </div>
         )}
       </Panel>
+      )}
     </div>
   );
 }

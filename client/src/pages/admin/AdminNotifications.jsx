@@ -3,13 +3,17 @@ import { useNavigate } from 'react-router-dom';
 import {
   Award,
   Bell,
+  BellRing,
   CheckCheck,
   ClipboardCheck,
   CreditCard,
+  History,
   Inbox,
   Megaphone,
   PhoneCall,
   Send,
+  Settings,
+  Sparkles,
   Star,
   UserCheck,
   UserPlus,
@@ -17,6 +21,10 @@ import {
 import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
 import Button from '../../components/common/Button.jsx';
 import NotificationComposer from '../../components/admin/NotificationComposer.jsx';
+import PackageUpgradeCampaignPanel from '../../components/admin/PackageUpgradeCampaignPanel.jsx';
+import PaymentDueAlertsPanel from '../../components/admin/PaymentDueAlertsPanel.jsx';
+import PaymentReminderHistoryPanel from '../../components/admin/PaymentReminderHistoryPanel.jsx';
+import PaymentReminderSettingsPanel from '../../components/admin/PaymentReminderSettingsPanel.jsx';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { AdminTabs, EmptyRow, PageHeader, Panel, formatDate, timeAgo } from '../../components/admin/ui.jsx';
 
@@ -57,8 +65,9 @@ export default function AdminNotifications() {
   const navigate = useNavigate();
   const [view, setView] = useState('inbox');
   const [filter, setFilter] = useState('all');
+  const [historyLearnerFilter, setHistoryLearnerFilter] = useState(null);
 
-  usePageMeta('Notifications', 'Your alerts, and messages to learners.');
+  usePageMeta('Notifications', 'Admin inbox, learner announcements, and automated payment due reminders.');
 
   const counts = useMemo(() => {
     const tally = { all: notifications.length, unread: unreadCount, learners: 0, payments: 0, tasks: 0, certificates: 0, enquiries: 0, reviews: 0 };
@@ -85,20 +94,40 @@ export default function AdminNotifications() {
       <PageHeader
         icon={Bell}
         title="Notifications"
-        description="Alerts for the admin team, and announcements, dues reminders and updates for learners — delivered to their bell in real time."
+        description="Alerts for the admin team, manual learner broadcasts, and automated payment due reminder management."
       />
 
       <AdminTabs
         value={view}
         onChange={setView}
         tabs={[
-          { value: 'inbox', label: 'Admin inbox', icon: Inbox, count: unreadCount },
-          { value: 'send', label: 'Send to learners', icon: Send },
+          { value: 'inbox', label: 'Admin Inbox', icon: Inbox, count: unreadCount },
+          { value: 'send', label: 'Send to Learners', icon: Send },
+          { value: 'due_alerts', label: 'Payment Due Alerts', icon: BellRing },
+          { value: 'upgrades', label: 'Package Upgrades', icon: Sparkles },
+          { value: 'history', label: 'Reminder History', icon: History },
+          { value: 'settings', label: 'Reminder Settings', icon: Settings },
         ]}
       />
 
       {view === 'send' ? (
         <NotificationComposer />
+      ) : view === 'upgrades' ? (
+        <PackageUpgradeCampaignPanel />
+      ) : view === 'due_alerts' ? (
+        <PaymentDueAlertsPanel
+          onInspectHistory={(learner) => {
+            setHistoryLearnerFilter(learner);
+            setView('history');
+          }}
+        />
+      ) : view === 'history' ? (
+        <PaymentReminderHistoryPanel
+          learnerFilter={historyLearnerFilter}
+          onClearLearnerFilter={() => setHistoryLearnerFilter(null)}
+        />
+      ) : view === 'settings' ? (
+        <PaymentReminderSettingsPanel />
       ) : (
         <Panel
           icon={Inbox}

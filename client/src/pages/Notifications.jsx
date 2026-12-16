@@ -48,7 +48,9 @@ const TYPES = {
   task: { icon: ListChecks, tone: 'bg-violet-50 text-violet-600', label: 'Task' },
   task_review: { icon: ClipboardCheck, tone: 'bg-violet-50 text-violet-600', label: 'Task review' },
   event: { icon: CalendarClock, tone: 'bg-sky-50 text-sky-600', label: 'Event / session' },
-  payment: { icon: CreditCard, tone: 'bg-emerald-50 text-emerald-600', label: 'Payment' },
+  payment: { icon: CreditCard, tone: 'bg-emerald-50 text-emerald-600', label: 'Payment update' },
+  payment_reminder: { icon: CreditCard, tone: 'bg-[#4361EE]/10 text-[#4361EE]', label: 'Payment reminder' },
+  package_upgrade: { icon: Sparkles, tone: 'bg-[#7C3AED]/10 text-[#7C3AED]', label: 'Full LMS upgrade' },
   announcement: { icon: Megaphone, tone: 'bg-ink-100 text-ink-600', label: 'Announcement' },
 };
 
@@ -57,6 +59,7 @@ const FALLBACK = { icon: Bell, tone: 'bg-ink-100 text-ink-600', label: 'Update' 
 const FILTERS = [
   { value: 'all', label: 'All' },
   { value: 'unread', label: 'Unread' },
+  { value: 'payment_reminders', label: 'Payment reminders' },
   { value: 'course', label: 'Courses' },
   { value: 'tasks', label: 'Tasks' },
   { value: 'events', label: 'Events & sessions' },
@@ -66,6 +69,7 @@ const FILTERS = [
 
 /** Which filter tab a notification belongs under. */
 function groupOf(type) {
+  if (type === 'payment_reminder' || type === 'package_upgrade') return 'payment_reminders';
   if (['new_lesson', 'course_update', 'new_course', 'access_granted', 'access_revoked', 'progress_milestone'].includes(type)) {
     return 'course';
   }
@@ -102,7 +106,16 @@ export default function Notifications() {
   usePageMeta('Notifications', 'Course updates, tasks, payments, events and certificates.');
 
   const counts = useMemo(() => {
-    const tally = { all: notifications.length, unread: unreadCount, course: 0, tasks: 0, events: 0, certificate: 0, other: 0 };
+    const tally = {
+      all: notifications.length,
+      unread: unreadCount,
+      payment_reminders: 0,
+      course: 0,
+      tasks: 0,
+      events: 0,
+      certificate: 0,
+      other: 0,
+    };
     for (const notification of notifications) tally[groupOf(notification.type)] += 1;
     return tally;
   }, [notifications, unreadCount]);
@@ -211,9 +224,41 @@ export default function Notifications() {
                           <p className="mt-1 whitespace-pre-line text-[13px] leading-relaxed text-ink-600">
                             {notification.message}
                           </p>
+                          {notification.type === 'payment_reminder' && notification.meta && (
+                            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                              {(notification.meta.outstandingAmount ?? notification.meta.paymentAmount) != null && (
+                                <span className="rounded-md bg-[#F1F5F9] px-2 py-0.5 font-semibold text-[#101827] ring-1 ring-ink-200/70">
+                                  Amount: ₹{Number(notification.meta.outstandingAmount ?? notification.meta.paymentAmount).toLocaleString('en-IN')}
+                                </span>
+                              )}
+                              {notification.meta.courseOrPackageName && (
+                                <span className="rounded-md bg-[#F1F5F9] px-2 py-0.5 font-medium text-[#1E293B] ring-1 ring-ink-200/70">
+                                  {notification.meta.courseOrPackageName}
+                                </span>
+                              )}
+                              {notification.meta.dueDate && (
+                                <span className="rounded-md bg-[#F1F5F9] px-2 py-0.5 font-medium text-[#1E293B] ring-1 ring-ink-200/70">
+                                  Due: {new Date(notification.meta.dueDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                                </span>
+                              )}
+                              {notification.meta.paymentStatus && (
+                                <span
+                                  className={`rounded-md px-2 py-0.5 font-semibold capitalize ${
+                                    notification.meta.paymentStatus === 'overdue'
+                                      ? 'bg-red-50 text-red-700 ring-1 ring-red-200'
+                                      : notification.meta.paymentStatus === 'completed'
+                                      ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                                      : 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+                                  }`}
+                                >
+                                  Status: {notification.meta.paymentStatus}
+                                </span>
+                              )}
+                            </div>
+                          )}
                           <p className="mt-1.5 text-[11px] text-ink-400">
                             {label} · {timeOf(notification.createdAt)}
-                            {navigable ? ' · Tap to open' : ''}
+                            {navigable ? (notification.type === 'payment_reminder' ? ' · Tap to complete payment' : ' · Tap to open') : ''}
                           </p>
                         </div>
                       </button>

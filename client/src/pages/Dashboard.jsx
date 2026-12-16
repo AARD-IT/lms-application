@@ -29,7 +29,7 @@ import { ErrorState } from '../components/States.jsx';
 import useLearningData from '../hooks/useLearningData.js';
 import useWishlist from '../hooks/useWishlist.js';
 import { useAuth } from '../context/AuthContext.jsx';
-import { activateWithCoupon, getActivationStatus, toErrorMessage } from '../api/client.js';
+import { activateWithCoupon, getActivationStatus, getMyPaymentSummary, toErrorMessage } from '../api/client.js';
 import { formatWatchTime, recommendFrom } from '../utils/course.js';
 
 function DashboardSkeleton() {
@@ -70,6 +70,7 @@ export default function Dashboard() {
 
   const [activationStatus, setActivationStatus] = useState(null);
   const [activationLoading, setActivationLoading] = useState(false);
+  const [paymentSummary, setPaymentSummary] = useState(null);
   const [activationCode, setActivationCode] = useState('');
   const [couponSubmitting, setCouponSubmitting] = useState(false);
   const [couponError, setCouponError] = useState('');
@@ -78,15 +79,21 @@ export default function Dashboard() {
   useEffect(() => {
     if (!student || student.role === 'admin') {
       setActivationStatus(null);
+      setPaymentSummary(null);
       return undefined;
     }
     let cancelled = false;
     setActivationLoading(true);
-    getActivationStatus()
-      .then((data) => {
-        if (!cancelled) setActivationStatus(data);
+    Promise.all([
+      getActivationStatus().catch(() => null),
+      getMyPaymentSummary().catch(() => null),
+    ])
+      .then(([actData, payData]) => {
+        if (!cancelled) {
+          if (actData) setActivationStatus(actData);
+          if (payData) setPaymentSummary(payData);
+        }
       })
-      .catch(() => {})
       .finally(() => {
         if (!cancelled) setActivationLoading(false);
       });
@@ -417,6 +424,132 @@ export default function Dashboard() {
                   </Button>
                 </div>
               </form>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Package & Payment Summary (learner-safe view) */}
+      {student?.role !== 'admin' && paymentSummary && (
+        <section aria-label="Package and payment overview" className="card p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-ink-500">
+                Package &amp; Payment Summary
+              </p>
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-bold text-[#101827]">
+                  {paymentSummary.currentPackageLabel}
+                </h2>
+                <span className="rounded-full bg-[#4361EE]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[#4361EE]">
+                  {paymentSummary.unlockedCoursesCount} course(s) unlocked
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-3 text-sm">
+              <div className="rounded-xl border border-ink-100 bg-[#F1F5F9]/70 px-3.5 py-2">
+                <p className="text-[11px] text-ink-500">Verified Paid</p>
+                <p className="font-bold tabular-nums text-emerald-700">
+                  ₹{Number(paymentSummary.totalVerifiedPaid || 0).toLocaleString('en-IN')}
+                </p>
+              </div>
+              {paymentSummary.outstandingBalance > 0 && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2">
+                  <p className="text-[11px] text-amber-800">Outstanding Balance</p>
+                  <p className="font-bold tabular-nums text-amber-900">
+                    ₹{Number(paymentSummary.outstandingBalance).toLocaleString('en-IN')}
+                  </p>
+                </div>
+              )}
+              {paymentSummary.nextDueDate && (
+                <div className="rounded-xl border border-ink-100 bg-white px-3.5 py-2">
+                  <p className="text-[11px] text-ink-500">Next Due Date</p>
+                  <p className="font-bold text-[#101827]">
+                    {new Date(paymentSummary.nextDueDate).toLocaleDateString('en-IN', {
+                      day: 'numeric',
+                      month: 'short',
+                      year: 'numeric',
+                    })}
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Upgrade banner strictly only when learner is Basic / Partial LMS */}
+          {paymentSummary.upgradeOffer?.eligible && (
+            <div className="flex flex-col gap-3 rounded-xl border border-[#7C3AED]/25 bg-[#7C3AED]/5 p-4 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-[#7C3AED]">
+                  Full LMS Upgrade Available
+                </p>
+                <p className="mt-0.5 text-sm font-semibold text-[#101827]">
+                  {paymentSummary.upgradeOffer.targetPackageName} (₹
+                  {Number(paymentSummary.upgradeOffer.fullLmsPrice || 0).toLocaleString('en-IN')})
+                </p>
+                <p className="mt-0.5 text-xs text-ink-600">{paymentSummary.upgradeOffer.unlockSummary}</p>
+              </div>
+              <Button to={paymentSummary.upgradeOffer.ctaPath} size="sm" className="shrink-0 bg-[#7C3AED] hover:bg-[#6D28D9]">
+                Upgrade to Full LMS
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            </div>
+          )}
+
+          {(paymentSummary.verifiedTransactions?.length > 0 || paymentSummary.installments?.length > 0) && (
+            <div className="grid gap-4 lg:grid-cols-2">
+              {paymentSummary.verifiedTransactions?.length > 0 && (
+                <div className="rounded-xl border border-ink-100 bg-[#F1F5F9]/40 p-3.5">
+                  <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-ink-500">
+                    Verified Payment History
+                  </p>
+                  <ul className="space-y-2 text-xs">
+                    {paymentSummary.verifiedTransactions.slice(0, 4).map((tx) => (
+                      <li key={tx.id} className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 ring-1 ring-ink-100">
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-[#101827]">{tx.title}</p>
+                          <p className="text-[11px] text-ink-500">
+                            {tx.paymentSourceLabel}
+                            {tx.date ? ` · ${new Date(tx.date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}
+                          </p>
+                        </div>
+                        <span className="shrink-0 font-bold tabular-nums text-emerald-700">
+                          ₹{Number(tx.amount || 0).toLocaleString('en-IN')}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {paymentSummary.installments?.length > 0 && (
+                <div className="rounded-xl border border-ink-100 bg-[#F1F5F9]/40 p-3.5">
+                  <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-ink-500">
+                    Installment Schedule
+                  </p>
+                  <ul className="space-y-2 text-xs">
+                    {paymentSummary.installments.map((inst) => (
+                      <li key={inst.id} className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 ring-1 ring-ink-100">
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-[#101827]">{inst.label}</p>
+                          <p className="text-[11px] text-ink-500">
+                            Due {new Date(inst.dueDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })} · {inst.paymentSourceLabel}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className="font-bold tabular-nums text-[#101827]">
+                            ₹{Number(inst.amount || 0).toLocaleString('en-IN')}
+                          </p>
+                          <p className={`text-[10.5px] font-semibold capitalize ${inst.status === 'completed' ? 'text-emerald-700' : 'text-amber-700'}`}>
+                            {inst.status}
+                          </p>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
         </section>

@@ -4,6 +4,8 @@ const Course = require('../models/Course');
 const Enrollment = require('../models/Enrollment');
 const Submission = require('../models/Submission');
 const User = require('../models/User');
+const { computeAdminEnrolmentSummary } = require('../services/enrolmentService');
+const { computeSourceSeparatedRevenue } = require('../services/packagePaymentService');
 
 /**
  * Read-only admin views: the overview dashboard, the activity log and the
@@ -34,6 +36,8 @@ async function getOverview(req, res, next) {
       recentPayments,
       recentLearners,
       recentActivity,
+      enrolmentSummary,
+      revenueBreakdown,
     ] = await Promise.all([
       User.countDocuments(learnerFilter),
       User.countDocuments({ ...learnerFilter, createdAt: { $gte: monthStart } }),
@@ -58,20 +62,45 @@ async function getOverview(req, res, next) {
       User.find(learnerFilter).sort({ createdAt: -1 }).limit(6),
       // The activity log is Super-Admin-only, so its preview is too.
       req.user.staffRole() === 'super_admin' ? ActivityLog.find().sort({ createdAt: -1 }).limit(8) : [],
+      computeAdminEnrolmentSummary({ monthStart }),
+      computeSourceSeparatedRevenue({ monthStart }),
     ]);
 
     const byStatus = Object.fromEntries(paymentTotals.map((r) => [r._id, r]));
 
     res.json({
       learners: { total: learners, newThisMonth: newLearners, suspended },
+      enrolments: {
+        totalLearners: enrolmentSummary.totalLearners,
+        totalCourseEnrolments: enrolmentSummary.totalCourseEnrolments,
+        newLearnersThisMonth: enrolmentSummary.newLearnersThisMonth,
+        monthCourseEnrolments: enrolmentSummary.monthCourseEnrolments,
+        activatedLearners: enrolmentSummary.activatedLearners,
+        pendingActivationLearners: enrolmentSummary.pendingActivationLearners,
+      },
       courses: { total: courses, published: publishedCourses },
       payments: {
-        successfulAmount: byStatus.completed?.amount || 0,
-        successfulCount: byStatus.completed?.count || 0,
-        pendingCount: byStatus.pending?.count || 0,
-        pendingAmount: byStatus.pending?.amount || 0,
-        failedCount: byStatus.failed?.count || 0,
-        monthAmount: monthRevenue[0]?.amount || 0,
+        successfulAmount: revenueBreakdown.totalVerifiedCollections,
+        successfulCount: revenueBreakdown.totalVerifiedCount,
+        monthAmount: revenueBreakdown.monthVerifiedCollections,
+        lmsRazorpayRevenue: revenueBreakdown.lmsRazorpayRevenue,
+        lmsRazorpayCount: revenueBreakdown.lmsRazorpayCount,
+        externalRazorpayRevenue: revenueBreakdown.externalRazorpayRevenue,
+        externalRazorpayCount: revenueBreakdown.externalRazorpayCount,
+        externalPendingVerificationCount: revenueBreakdown.externalPendingVerificationCount,
+        externalPendingVerificationAmount: revenueBreakdown.externalPendingVerificationAmount,
+        manualVerifiedRevenue: revenueBreakdown.manualVerifiedRevenue,
+        manualVerifiedCount: revenueBreakdown.manualVerifiedCount,
+        otherVerifiedRevenue: revenueBreakdown.otherVerifiedRevenue,
+        otherVerifiedCount: revenueBreakdown.otherVerifiedCount,
+        pendingCount: revenueBreakdown.pendingPayments.count,
+        pendingAmount: revenueBreakdown.pendingPayments.amount,
+        outstandingAmount: revenueBreakdown.outstandingBalances.amount,
+        failedCount: revenueBreakdown.failedPayments.count || byStatus.failed?.count || 0,
+        failedAmount: revenueBreakdown.failedPayments.amount,
+        refundedCount: revenueBreakdown.refundedPayments.count,
+        refundedAmount: revenueBreakdown.refundedPayments.amount,
+        monthBySource: revenueBreakdown.monthBySource,
       },
       awaitingReview,
       certificates,

@@ -11,6 +11,7 @@ const entitlementService = require('./entitlementService');
 const {
   verifyExternalProgramEnrollment,
   syncStudentSignupToSheets,
+  syncLearnerProfileToSheets,
 } = require('./learnerSheetsSyncService');
 
 function isCouponPriceUnconfigured(coupon) {
@@ -1088,6 +1089,9 @@ async function redeemAccessCouponForStudent({
         signupAccessSyncError: syncRes?.error || 'Signup sheet sync unavailable',
       }).catch(() => {});
     }
+    syncLearnerProfileToSheets(user).catch((err) => {
+      console.error('[sheets-sync] coupon redeem onboarding sync error:', err?.message || err);
+    });
   } catch (syncErr) {
     await User.findByIdAndUpdate(user._id, {
       signupAccessSyncPending: true,

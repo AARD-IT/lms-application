@@ -259,9 +259,40 @@ const FIELD_SYNONYMS = {
   paymentstatus: 'Payment Status',
   registeredat: 'Registered At',
   createdat: 'Registered At',
+  lastsyncedat: 'Last Synced At',
+  syncedat: 'Last Synced At',
+  lastsync: 'Last Synced At',
 };
 
-const REQUIRED_SHEET_HEADERS = ['Program Joining Date', 'Assigned PIN Category'];
+const REQUIRED_SHEET_HEADERS = ['Program Joining Date', 'Assigned PIN Category', 'Activation Status', 'Last Synced At'];
+
+function isTransientSheetsError(err) {
+  const code = Number(err?.code || err?.response?.status || err?.status || 0);
+  if ([429, 500, 502, 503, 504].includes(code)) return true;
+  const errCode = String(err?.code || '').toUpperCase();
+  if (['ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED'].includes(errCode)) return true;
+  return /rate limit|quota exceeded|backend error|socket hang up|timed out/i.test(err?.message || '');
+}
+
+async function withSheetsRetry(operation, { label = 'sheets-api', retries = 3, baseDelayMs = 500 } = {}) {
+  let attempt = 0;
+  let lastError = null;
+  while (attempt <= retries) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err;
+      if (attempt >= retries || !isTransientSheetsError(err)) {
+        throw err;
+      }
+      const delayMs = baseDelayMs * Math.pow(2, attempt);
+      console.warn(`[sheets-sync] Retry ${attempt + 1}/${retries} for ${label} after ${delayMs}ms: ${err.message}`);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      attempt += 1;
+    }
+  }
+  throw lastError;
+}
 
 /**
  * Resolves header strings into canonical rowDict field keys.
@@ -790,17 +821,22 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
       }
     } catch {}
 
-    const targetSheet = await selectAppropriateSheet(
-      sheets,
-      spreadsheetId,
-      options.tabName || configuredTab || DEFAULT_TAB_NAME
+    const targetSheet = await withSheetsRetry(
+      () => selectAppropriateSheet(sheets, spreadsheetId, options.tabName || configuredTab || DEFAULT_TAB_NAME),
+      { label: 'selectAppropriateSheet' }
     );
 
-    const headers = await ensureSheetHeaders(sheets, spreadsheetId, targetSheet);
+    const headers = await withSheetsRetry(
+      () => ensureSheetHeaders(sheets, spreadsheetId, targetSheet),
+      { label: 'ensureSheetHeaders' }
+    );
     const columnMap = buildColumnMap(headers);
 
     // Fetch all existing rows (from row 2 downwards) to search for existing learner
-    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`);
+    const dataRes = await withSheetsRetry(
+      () => sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`),
+      { label: 'readExistingRows' }
+    );
     const existingRows = dataRes.data.values || [];
 
     // Identify index of 'User ID' and 'Email Address' in headers
@@ -845,8 +881,11 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
           : autoAuth.activation;
     }
 
-    // Prepare standard dictionary of all onboarding fields using the resolved activation
-    const rowDict = prepareLearnerSpreadsheetRow(user, activation);
+    const syncedAt = new Date();
+    const effectiveAccess = await resolveEffectiveStudentAccess(user).catch(() => null);
+
+    // Prepare standard dictionary of all onboarding fields using resolved activation & access state
+    const rowDict = prepareLearnerSpreadsheetRow(user, activation, { syncedAt, effectiveAccess });
 
     let action = 'appended';
 
@@ -854,39 +893,47 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
       // UPDATE EXISTING ROW in-place (preserves any unmapped/manual columns)
       const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
 
-      await sheets.spreadsheets.values.update({
-        spreadsheetId,
-        range: `'${targetSheet}'!A${targetRowIndex}`,
-        valueInputOption: 'USER_ENTERED',
-        requestBody: { values: [updatedRow] },
-      });
+      await withSheetsRetry(
+        () =>
+          sheets.spreadsheets.values.update({
+            spreadsheetId,
+            range: `'${targetSheet}'!A${targetRowIndex}`,
+            valueInputOption: 'USER_ENTERED',
+            requestBody: { values: [updatedRow] },
+          }),
+        { label: `updateRow:${user.email}` }
+      );
 
       action = 'updated';
       console.log(
-        `[sheets-sync] Successfully updated row ${targetRowIndex} for ${user.email} in "${targetSheet}".`
+        `[sheets-sync] Successfully updated row ${targetRowIndex} for ${user.email} (Activation Status="${rowDict['Activation Status']}") in "${targetSheet}".`
       );
     } else {
       // APPEND NEW ROW
       const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
-      const appendRes = await sheets.spreadsheets.values.append({
-        spreadsheetId,
-        range: `'${targetSheet}'!A1`,
-        valueInputOption: 'USER_ENTERED',
-        insertDataOption: 'INSERT_ROWS',
-        requestBody: { values: [newRow] },
-      });
+      const appendRes = await withSheetsRetry(
+        () =>
+          sheets.spreadsheets.values.append({
+            spreadsheetId,
+            range: `'${targetSheet}'!A1`,
+            valueInputOption: 'USER_ENTERED',
+            insertDataOption: 'INSERT_ROWS',
+            requestBody: { values: [newRow] },
+          }),
+        { label: `appendRow:${user.email}` }
+      );
 
       action = 'appended';
       // Extract updated range row if available
       const updatedRange = appendRes.data.updates?.updatedRange || '';
       const rowMatch = updatedRange.match(/!A(\d+)/);
       if (rowMatch) targetRowIndex = parseInt(rowMatch[1], 10);
-      console.log(`[sheets-sync] Successfully appended new row for ${user.email} in "${targetSheet}".`);
+      console.log(`[sheets-sync] Successfully appended new row for ${user.email} (Activation Status="${rowDict['Activation Status']}") in "${targetSheet}".`);
     }
 
     // Update user sync state in LMS database
     user.googleSheetsSyncStatus = 'synced';
-    user.googleSheetsSyncedAt = new Date();
+    user.googleSheetsSyncedAt = syncedAt;
     user.googleSheetsSyncError = '';
     if (targetRowIndex > 0) user.googleSheetsRowIndex = targetRowIndex;
     user.googleSheetsTabName = targetSheet;
@@ -1134,6 +1181,8 @@ async function migrateHistoricalLearners(options = {}) {
       }
     }
 
+    const now = new Date();
+
     for (const learner of learners) {
       const learnerIdStr = String(learner._id).trim();
       const learnerEmailStr = String(learner.email || '').trim().toLowerCase();
@@ -1171,7 +1220,8 @@ async function migrateHistoricalLearners(options = {}) {
         }
       }
 
-      const rowDict = prepareLearnerSpreadsheetRow(learner, activation);
+      const effectiveAccess = await resolveEffectiveStudentAccess(learner).catch(() => null);
+      const rowDict = prepareLearnerSpreadsheetRow(learner, activation, { syncedAt: now, effectiveAccess });
 
       if (existingRowIdx) {
         // UPDATE existing row
@@ -1195,17 +1245,19 @@ async function migrateHistoricalLearners(options = {}) {
       }
     }
 
-    const now = new Date();
-
     // Execute batch updates if any
     if (batchUpdates.length > 0) {
-      await sheets.spreadsheets.values.batchUpdate({
-        spreadsheetId,
-        requestBody: {
-          valueInputOption: 'USER_ENTERED',
-          data: batchUpdates,
-        },
-      });
+      await withSheetsRetry(
+        () =>
+          sheets.spreadsheets.values.batchUpdate({
+            spreadsheetId,
+            requestBody: {
+              valueInputOption: 'USER_ENTERED',
+              data: batchUpdates,
+            },
+          }),
+        { label: 'migrateBatchUpdate' }
+      );
 
       for (const item of updateLearnerMeta) {
         await User.findByIdAndUpdate(item.learner._id, {
@@ -1221,15 +1273,19 @@ async function migrateHistoricalLearners(options = {}) {
     // Execute append if any
     let nextAppendRow = existingRows.length + 2;
     if (newRowsToAppend.length > 0) {
-      const appendRes = await sheets.spreadsheets.values.append({
-        spreadsheetId,
-        range: `'${targetSheet}'!A1`,
-        valueInputOption: 'USER_ENTERED',
-        insertDataOption: 'INSERT_ROWS',
-        requestBody: {
-          values: newRowsToAppend,
-        },
-      });
+      const appendRes = await withSheetsRetry(
+        () =>
+          sheets.spreadsheets.values.append({
+            spreadsheetId,
+            range: `'${targetSheet}'!A1`,
+            valueInputOption: 'USER_ENTERED',
+            insertDataOption: 'INSERT_ROWS',
+            requestBody: {
+              values: newRowsToAppend,
+            },
+          }),
+        { label: 'migrateAppend' }
+      );
 
       const updatedRange = appendRes.data.updates?.updatedRange || '';
       const rowMatch = updatedRange.match(/!A(\d+)/);

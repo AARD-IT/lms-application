@@ -1001,6 +1001,10 @@ async function createExternalPayment(req, res, next) {
       amountReceived,
       razorpayPaymentId,
       paymentDate,
+      dueDate,
+      outstandingAmount,
+      isUpgradePayment = false,
+      upgradeFromPackage = '',
       notes = '',
       status = 'pending_verification',
     } = req.body || {};
@@ -1048,6 +1052,15 @@ async function createExternalPayment(req, res, next) {
     }
 
     const parsedDate = parseOptionalDate(paymentDate, 'payment date') || new Date();
+    const parsedDueDate = parseOptionalDate(dueDate, 'due date');
+    let parsedOutstanding = 0;
+    if (outstandingAmount !== null && outstandingAmount !== undefined && outstandingAmount !== '') {
+      const outNum = Number(outstandingAmount);
+      if (!Number.isFinite(outNum) || outNum < 0) {
+        return res.status(400).json({ error: 'Outstanding amount must be 0 or greater' });
+      }
+      parsedOutstanding = Math.round(outNum);
+    }
     const cleanStatus = ['pending_verification', 'verified', 'rejected'].includes(status)
       ? status
       : 'pending_verification';
@@ -1059,6 +1072,11 @@ async function createExternalPayment(req, res, next) {
       couponTier: tierDef.key,
       packageName: tierDef.label,
       amountReceived: parsedAmount,
+      dueDate: parsedDueDate,
+      outstandingAmount: parsedOutstanding,
+      isUpgradePayment: Boolean(isUpgradePayment),
+      upgradeFromPackage: String(upgradeFromPackage || '').trim(),
+      paymentSource: 'external_razorpay',
       razorpayPaymentId: cleanPayId,
       paymentDate: parsedDate,
       status: cleanStatus,
@@ -1096,7 +1114,7 @@ async function verifyExternalPayment(req, res, next) {
     const record = await ExternalPaymentVerification.findById(req.params.id);
     if (!record) return res.status(404).json({ error: 'External payment record not found' });
 
-    const { status, razorpayPaymentId, amountReceived, paymentDate, notes, rejectedReason } = req.body || {};
+    const { status, razorpayPaymentId, amountReceived, paymentDate, dueDate, outstandingAmount, notes, rejectedReason } = req.body || {};
     if (record.couponActivationStatus === 'redeemed' && status && status !== 'verified') {
       return res.status(400).json({
         error: 'Cannot unverify a payment whose assigned coupon has already been redeemed by the candidate.',
@@ -1134,6 +1152,16 @@ async function verifyExternalPayment(req, res, next) {
 
     if (paymentDate !== undefined && paymentDate !== '') {
       record.paymentDate = parseOptionalDate(paymentDate, 'payment date') || record.paymentDate;
+    }
+    if (dueDate !== undefined) {
+      record.dueDate = dueDate ? parseOptionalDate(dueDate, 'due date') : null;
+    }
+    if (outstandingAmount !== undefined && outstandingAmount !== '') {
+      const outNum = Number(outstandingAmount);
+      if (!Number.isFinite(outNum) || outNum < 0) {
+        return res.status(400).json({ error: 'Outstanding amount must be 0 or greater' });
+      }
+      record.outstandingAmount = Math.round(outNum);
     }
     if (notes !== undefined) record.notes = String(notes || '').trim();
 

@@ -39,6 +39,7 @@ const SPREADSHEET_COLUMNS = [
   'Activation Status',
   'Payment Status',
   'Registered At',
+  'Last Synced At',
 ];
 
 const SIGNUP_SPREADSHEET_COLUMNS = [
@@ -146,10 +147,55 @@ function resolveAssignedPinCategory(activation = null) {
   return matched?.category ? `Category ${matched.category}` : '';
 }
 
-function prepareLearnerSpreadsheetRow(user, activation = null) {
+/**
+ * Maps internal User, DeviceActivation, and Entitlement states to the canonical
+ * spreadsheet Activation Status values:
+ *   Active | Pending | Inactive | Suspended | Expired
+ */
+function resolveCanonicalActivationStatus(user, activation = null, effectiveAccess = null, now = new Date()) {
+  if (!user) return 'Inactive';
+  if (user.status === 'suspended') return 'Suspended';
+  if (user.status === 'deleted') return 'Inactive';
+
+  const pinExpired =
+    Boolean(activation?.pinExpiresAt) &&
+    !activation?.isActivated &&
+    activation?.status === 'pin_generated' &&
+    new Date(activation.pinExpiresAt) <= now;
+
+  if (activation?.status === 'expired' || pinExpired) {
+    return 'Expired';
+  }
+  if (effectiveAccess?.effectiveAccessStatus === 'Expired' && activation?.status !== 'revoked') {
+    return 'Expired';
+  }
+
+  if (
+    activation?.isActivated === true ||
+    activation?.status === 'activated' ||
+    user.fullAccess === true ||
+    effectiveAccess?.effectiveAccessStatus === 'Active'
+  ) {
+    return 'Active';
+  }
+
+  if (
+    ['payment_pending', 'payment_verified', 'course_authorized', 'pin_generated'].includes(activation?.status) ||
+    effectiveAccess?.effectiveAccessStatus === 'Pending'
+  ) {
+    return 'Pending';
+  }
+
+  return 'Inactive';
+}
+
+function prepareLearnerSpreadsheetRow(user, activation = null, extra = {}) {
   if (!user) return null;
 
   const assignedPinCategory = resolveAssignedPinCategory(activation);
+  const activationStatus = resolveCanonicalActivationStatus(user, activation, extra.effectiveAccess || null);
+  const syncedAtValue = extra.syncedAt || user.googleSheetsSyncedAt || null;
+  const lastSyncedAtStr = syncedAtValue ? new Date(syncedAtValue).toISOString() : '';
 
   return {
     'User ID': String(user._id || user.id || ''),
@@ -183,9 +229,10 @@ function prepareLearnerSpreadsheetRow(user, activation = null) {
     'Onboarding Submitted At': user.onboardingSubmittedAt ? new Date(user.onboardingSubmittedAt).toISOString() : '',
     'Assigned Package': activation?.packageName || 'None Assigned',
     'Assigned PIN Category': assignedPinCategory,
-    'Activation Status': activation?.status || 'unactivated',
+    'Activation Status': activationStatus,
     'Payment Status': activation?.paymentStatus === 'verified' ? 'Verified' : 'Pending Admin Verification',
     'Registered At': user.createdAt ? new Date(user.createdAt).toISOString() : '',
+    'Last Synced At': lastSyncedAtStr,
 
     // Raw keys for programmatic JSON consumers
     userId: String(user._id || user.id || ''),
@@ -215,7 +262,8 @@ function prepareLearnerSpreadsheetRow(user, activation = null) {
     programJoiningDate: user.programJoiningDate ? new Date(user.programJoiningDate).toISOString().split('T')[0] : '',
     assignedPackage: activation?.packageName || '',
     assignedPinCategory,
-    activationStatus: activation?.status || '',
+    activationStatus,
+    lastSyncedAt: lastSyncedAtStr,
     paymentStatus: activation?.paymentStatus || '',
     createdAt: user.createdAt ? new Date(user.createdAt).toISOString() : '',
   };
@@ -226,6 +274,7 @@ module.exports = {
   prepareSignupSpreadsheetRow,
   splitNameParts,
   resolveAssignedPinCategory,
+  resolveCanonicalActivationStatus,
   SPREADSHEET_COLUMNS,
   SIGNUP_SPREADSHEET_COLUMNS,
 };

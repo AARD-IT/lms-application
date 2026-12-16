@@ -16,6 +16,7 @@ const {
   revokeCourseAccess,
   isGrantLive,
   learnerIdsWithAccess,
+  computeAdminEnrolmentSummary,
   rupees,
 } = require('../services/enrolmentService');
 const { sanitizeHtml } = require('../utils/sanitizeHtml');
@@ -631,19 +632,16 @@ async function reorderLessons(req, res, next) {
   }
 }
 
-/** GET /api/admin/courses/stats — enrolled-student count per course, for the admin overview chart. */
+/** GET /api/admin/courses/stats — deduplicated enrolled-student count per course, regardless of activation status. */
 async function getCourseStats(req, res, next) {
   try {
-    const [courses, counts, lessonCounts] = await Promise.all([
+    const [courses, summary, lessonCounts] = await Promise.all([
       Course.find().select('title slug').sort({ createdAt: 1 }),
-      CourseAccess.aggregate([
-        { $match: { active: true } },
-        { $group: { _id: '$courseId', count: { $sum: 1 } } },
-      ]),
+      computeAdminEnrolmentSummary(),
       Lesson.aggregate([{ $group: { _id: '$courseId', count: { $sum: 1 } } }]),
     ]);
 
-    const enrolledByCourse = new Map(counts.map((r) => [String(r._id), r.count]));
+    const enrolledByCourse = summary.enrolledByCourse;
     const lessonsByCourse = new Map(lessonCounts.map((r) => [String(r._id), r.count]));
 
     res.json(

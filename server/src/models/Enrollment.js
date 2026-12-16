@@ -68,12 +68,37 @@ const enrollmentSchema = new mongoose.Schema(
       hasDoubtSupport: { type: Boolean, default: true },
     },
     amount: { type: Number, default: 0 },
+    paidAmount: { type: Number, default: 0, min: 0 },
+    dueDate: { type: Date, default: null, index: true },
+    hasInstallments: { type: Boolean, default: false },
+    remindersPaused: { type: Boolean, default: false },
+    pausedAt: { type: Date, default: null },
+    pausedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    pauseReason: { type: String, default: '', trim: true },
     currency: { type: String, default: 'INR' },
     method: { type: String, default: '' }, // 'free' | 'upi' | 'card' | 'netbanking' | 'bank-transfer' | 'razorpay'
     // The gateway's payment id, or the bank / UPI reference an admin typed in.
     reference: { type: String, default: '' },
 
     gateway: { type: String, default: 'manual' }, // 'manual' | 'razorpay'
+    paymentSource: {
+      type: String,
+      enum: ['', 'lms_razorpay', 'external_razorpay', 'manual_admin', 'free_or_coupon', 'other'],
+      default: '',
+      index: true,
+    },
+    paymentType: {
+      type: String,
+      enum: ['course', 'package', 'upgrade', 'installment'],
+      default: 'course',
+    },
+    externalPaymentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ExternalPaymentVerification',
+      default: null,
+    },
+    refundAmount: { type: Number, default: 0, min: 0 },
+    refundedAt: { type: Date, default: null },
     gatewayOrderId: { type: String, index: true, sparse: true },
     failureReason: { type: String, default: '' },
     attempts: { type: Number, default: 1 },

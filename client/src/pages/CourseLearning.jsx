@@ -273,8 +273,9 @@ export default function CourseLearning() {
   const handleProgress = useCallback(
     (position, duration, force = false, watched = [], options = {}) => {
       if (!duration || !Number.isFinite(duration)) return;
+      const targetLessonId = options?.lessonId || lessonId;
 
-      const activeLesson = lessonsRef.current.find((l) => l._id === lessonId);
+      const activeLesson = lessonsRef.current.find((l) => l._id === targetLessonId);
       const savedRanges = Array.isArray(activeLesson?.progress?.watchedRanges)
         ? activeLesson.progress.watchedRanges
         : [];
@@ -283,24 +284,26 @@ export default function CourseLearning() {
       const effectiveDuration = Math.max(duration, Number(activeLesson?.duration) || 0);
       const computedPercent = computeLessonPercent(mergedSeconds, effectiveDuration);
 
-      setLiveSnapshot((prev) => {
-        const nextSeconds = Math.max(prev.watchedSeconds, mergedSeconds, activeLesson?.progress?.watchedSeconds || 0);
-        const nextPercent = Math.max(prev.percent, computedPercent, activeLesson?.progress?.percent || 0);
-        const nextPosition = Number.isFinite(position) ? Math.max(0, position) : prev.position;
-        if (
-          nextSeconds === prev.watchedSeconds &&
-          nextPercent === prev.percent &&
-          nextPosition === prev.position
-        ) {
-          return prev;
-        }
-        return { watchedSeconds: nextSeconds, percent: nextPercent, position: nextPosition };
-      });
+      if (targetLessonId === lessonId) {
+        setLiveSnapshot((prev) => {
+          const nextSeconds = Math.max(prev.watchedSeconds, mergedSeconds, activeLesson?.progress?.watchedSeconds || 0);
+          const nextPercent = Math.max(prev.percent, computedPercent, activeLesson?.progress?.percent || 0);
+          const nextPosition = Number.isFinite(position) ? Math.max(0, position) : prev.position;
+          if (
+            nextSeconds === prev.watchedSeconds &&
+            nextPercent === prev.percent &&
+            nextPosition === prev.position
+          ) {
+            return prev;
+          }
+          return { watchedSeconds: nextSeconds, percent: nextPercent, position: nextPosition };
+        });
+      }
 
       const now = Date.now();
       if (!force && now - lastSavedAt.current < SAVE_INTERVAL_MS) return;
 
-      flushProgressToServer({ lessonId, position, duration, watched }, options);
+      flushProgressToServer({ lessonId: targetLessonId, position, duration, watched }, options);
     },
     [lessonId, flushProgressToServer]
   );
@@ -500,6 +503,7 @@ export default function CourseLearning() {
             <div className="mx-auto max-w-5xl">
               <VideoPlayer
                 key={lesson._id}
+                lessonId={lesson._id}
                 src={streamUrl(lesson._id)}
                 startAt={resumeAt}
                 watermark={{ name: student?.name, label: 'AnalyticsAvenue EduTech' }}

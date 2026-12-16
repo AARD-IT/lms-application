@@ -5,12 +5,14 @@ const CouponRedemption = require('../models/CouponRedemption');
 const DeviceActivation = require('../models/DeviceActivation');
 const Enrollment = require('../models/Enrollment');
 const User = require('../models/User');
+const UserEntitlement = require('../models/UserEntitlement');
 const settingsService = require('./settingsService');
 const packageService = require('./packageService');
 const couponService = require('./couponService');
 const entitlementService = require('./entitlementService');
 const { notifyUser, notifyAdmins, activeLearnerIds } = require('./notificationService');
 const { syncLearnerProfileToSheets, syncStudentSignupToSheets } = require('./learnerSheetsSyncService');
+const { reconcileVerifiedEnrollmentPayment } = require('./paymentReminderService');
 const { ACTIVATION_STATUS, PAYMENT_STATUS, resolveCategoryByInput } = require('../constants');
 
 /**
@@ -548,19 +550,37 @@ async function grantPackageAccess(student, pkgOrIdentifier, { by, enrollment, so
  *
  * Returns { enrollment, granted }.
  */
-async function markPaymentSuccessful(enrollment, { reference = '', by, note = '' } = {}) {
+async function markPaymentSuccessful(enrollment, { reference = '', by, note = '', paymentSource = '' } = {}) {
   const { course, student } = await loadParties(enrollment);
   const wasSuccessful = enrollment.status === 'completed';
 
   if (!wasSuccessful) {
     const now = new Date();
     enrollment.status = 'completed';
+    enrollment.paidAmount = Math.max(Number(enrollment.paidAmount || 0), Number(enrollment.amount || 0));
+    if (!enrollment.paymentSource) {
+      if (Number(enrollment.amount || 0) <= 0 || enrollment.method === 'free') {
+        enrollment.paymentSource = 'free_or_coupon';
+      } else if (paymentSource) {
+        enrollment.paymentSource = paymentSource;
+      } else if (by) {
+        enrollment.paymentSource = 'manual_admin';
+      } else if (enrollment.gateway === 'razorpay') {
+        enrollment.paymentSource = 'lms_razorpay';
+      } else {
+        enrollment.paymentSource = 'manual_admin';
+      }
+    }
     if (reference) enrollment.reference = String(reference).slice(0, 120);
     enrollment.failureReason = '';
     enrollment.confirmedBy = by || undefined;
     enrollment.confirmedAt = now;
     enrollment.history.push({ status: 'completed', note: note || (by ? 'Marked paid by admin' : 'Payment verified'), by });
     await enrollment.save();
+
+    await reconcileVerifiedEnrollmentPayment(enrollment, { reference, by, note }).catch((err) => {
+      console.error('[payment-reminders] reconcile error:', err?.message || err);
+    });
 
     if (enrollment.couponCode && !enrollment.couponRedeemed) {
       await couponService
@@ -733,6 +753,153 @@ async function markPaymentFailed(enrollment, { reason = '', by } = {}) {
   return enrollment;
 }
 
+/**
+ * Computes deduplicated overall & monthly enrolment statistics across all valid
+ * LMS enrolment sources regardless of device/PIN activation status:
+ *  - Live CourseAccess grants
+ *  - Pending or activated DeviceActivation.authorizedCourses (excluding revoked)
+ *  - Active UserEntitlement records (coupon / manual / payment)
+ *  - Completed course Enrollment records
+ *  - Full Access learners across published courses (excluding suspended grants)
+ *
+ * Excludes deleted learners and deduplicates strictly by (studentId, courseId).
+ */
+async function computeAdminEnrolmentSummary({ monthStart } = {}) {
+  const now = new Date();
+  const resolvedMonthStart =
+    monthStart ||
+    (() => {
+      const d = new Date(now);
+      d.setDate(1);
+      d.setHours(0, 0, 0, 0);
+      return d;
+    })();
+
+  const learnerFilter = { role: { $ne: 'admin' }, status: { $ne: 'deleted' } };
+  const [learners, courses, grants, enrollments, activations, entitlements] = await Promise.all([
+    User.find(learnerFilter).select('_id fullAccess createdAt').lean(),
+    Course.find().select('_id published').lean(),
+    CourseAccess.find().select('studentId courseId active suspended expiresAt createdAt').lean(),
+    Enrollment.find({ status: 'completed', courseId: { $ne: null } })
+      .select('studentId courseId confirmedAt createdAt')
+      .lean(),
+    DeviceActivation.find({ status: { $ne: 'revoked' } })
+      .select('studentId authorizedCourses status isActivated paymentVerifiedAt createdAt')
+      .lean(),
+    UserEntitlement.find({ status: 'active' })
+      .select('studentId courseIds expiresAt grantedAt createdAt')
+      .lean(),
+  ]);
+
+  const validLearnerMap = new Map(learners.map((u) => [String(u._id), u]));
+  const publishedCourseIds = courses.filter((c) => c.published !== false).map((c) => String(c._id));
+  const activationByStudent = new Map(activations.map((a) => [String(a.studentId), a]));
+
+  // Track per-student suspended courses so fullAccess/authorizedCourses respect explicit suspensions
+  const suspendedPairs = new Set();
+  for (const g of grants) {
+    if (g.suspended && g.studentId && g.courseId) {
+      suspendedPairs.add(`${String(g.studentId)}:${String(g.courseId)}`);
+    }
+  }
+
+  // Deduplicate strictly on (studentId, courseId) keeping earliest valid enrolment timestamp
+  const pairTimestamps = new Map();
+  const enrolledByCourseMap = new Map();
+  const learnerEarliestAt = new Map();
+
+  const recordEnrolment = (studentId, courseId, timestamp) => {
+    const sid = studentId ? String(studentId) : '';
+    const cid = courseId ? String(courseId) : '';
+    if (!sid || !cid || !validLearnerMap.has(sid)) return;
+    const pairKey = `${sid}:${cid}`;
+    if (suspendedPairs.has(pairKey)) return;
+
+    const ts = timestamp ? new Date(timestamp) : null;
+    const existingTs = pairTimestamps.get(pairKey);
+    if (!existingTs || (ts && ts < existingTs)) {
+      pairTimestamps.set(pairKey, ts);
+    }
+
+    if (!enrolledByCourseMap.has(cid)) enrolledByCourseMap.set(cid, new Set());
+    enrolledByCourseMap.get(cid).add(sid);
+
+    const prevLearnerTs = learnerEarliestAt.get(sid);
+    if (!prevLearnerTs || (ts && ts < prevLearnerTs)) {
+      learnerEarliestAt.set(sid, ts);
+    }
+  };
+
+  for (const g of grants) {
+    if (isGrantLive(g)) {
+      recordEnrolment(g.studentId, g.courseId, g.createdAt);
+    }
+  }
+
+  for (const e of enrollments) {
+    recordEnrolment(e.studentId, e.courseId, e.confirmedAt || e.createdAt);
+  }
+
+  for (const a of activations) {
+    if (Array.isArray(a.authorizedCourses)) {
+      const ts = a.paymentVerifiedAt || a.createdAt;
+      for (const cid of a.authorizedCourses) {
+        recordEnrolment(a.studentId, cid, ts);
+      }
+    }
+  }
+
+  for (const ent of entitlements) {
+    if (ent.expiresAt && new Date(ent.expiresAt) <= now) continue;
+    const ts = ent.grantedAt || ent.createdAt;
+    for (const cid of ent.courseIds || []) {
+      recordEnrolment(ent.studentId, cid, ts);
+    }
+  }
+
+  for (const u of learners) {
+    if (!u.fullAccess) continue;
+    for (const cid of publishedCourseIds) {
+      recordEnrolment(u._id, cid, u.createdAt);
+    }
+  }
+
+  let activatedLearners = 0;
+  let pendingActivationLearners = 0;
+  let newLearnersThisMonth = 0;
+
+  for (const [sid, firstAt] of learnerEarliestAt.entries()) {
+    if (firstAt && firstAt >= resolvedMonthStart) {
+      newLearnersThisMonth += 1;
+    }
+    const act = activationByStudent.get(sid);
+    if (act && (act.isActivated || act.status === 'activated')) {
+      activatedLearners += 1;
+    } else {
+      pendingActivationLearners += 1;
+    }
+  }
+
+  let monthCourseEnrolments = 0;
+  for (const ts of pairTimestamps.values()) {
+    if (ts && ts >= resolvedMonthStart) {
+      monthCourseEnrolments += 1;
+    }
+  }
+
+  return {
+    totalLearners: learnerEarliestAt.size,
+    totalCourseEnrolments: pairTimestamps.size,
+    newLearnersThisMonth,
+    monthCourseEnrolments,
+    activatedLearners,
+    pendingActivationLearners,
+    enrolledByCourse: new Map(
+      Array.from(enrolledByCourseMap.entries()).map(([cid, set]) => [cid, set.size])
+    ),
+  };
+}
+
 module.exports = {
   isGrantLive,
   courseAccessFor,
@@ -743,5 +910,6 @@ module.exports = {
   revokeCourseAccess,
   markPaymentSuccessful,
   markPaymentFailed,
+  computeAdminEnrolmentSummary,
   rupees,
 };

@@ -35,11 +35,13 @@ async function emailCopies(userIds, { title, message }) {
 }
 
 /** Creates + emits a notification to a single user. */
-async function notifyUser(userId, { type, title, message, courseId, link }, { setting } = {}) {
+async function notifyUser(userId, { type, title, message, courseId, link, meta }, { setting, skipEmailCopy = false } = {}) {
   if (!userId || !(await allowed(setting))) return null;
-  const notification = await Notification.create({ userId, type, title, message, courseId, link });
+  const payload = { userId, type, title, message, courseId, link };
+  if (meta && typeof meta === 'object') payload.meta = meta;
+  const notification = await Notification.create(payload);
   emitToUser(userId, notification.toJSON());
-  emailCopies([userId], { title, message });
+  if (!skipEmailCopy) emailCopies([userId], { title, message });
   return notification;
 }
 
