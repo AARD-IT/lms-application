@@ -228,6 +228,13 @@ export default function DashboardHeader({ title, subtitle, onMenuClick = () => {
                   ) : (
                     notifications.slice(0, 8).map((notification) => {
                       const isEvent = notification.type === 'event';
+                      const isPaymentReminder = notification.type === 'payment_reminder';
+                      const isPackageUpgrade = notification.type === 'package_upgrade';
+                      const meta = notification.meta || {};
+                      const remDueLabel = meta.dueDate
+                        ? new Date(meta.dueDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
+                        : '';
+                      const isOverdueReminder = meta.paymentStatus === 'overdue';
                       return (
                         <button
                           key={notification.id}
@@ -239,6 +246,10 @@ export default function DashboardHeader({ title, subtitle, onMenuClick = () => {
                               ? ''
                               : isEvent
                               ? 'bg-amber-50/70 border-l-2 border-amber-500'
+                              : isPaymentReminder
+                              ? isOverdueReminder
+                                ? 'bg-red-50/60 border-l-2 border-red-500'
+                                : 'bg-primary-50/70 border-l-2 border-[#4361EE]'
                               : 'bg-primary-50/60'
                           }`}
                         >
@@ -247,7 +258,11 @@ export default function DashboardHeader({ title, subtitle, onMenuClick = () => {
                               {!notification.read && (
                                 <span
                                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                    isEvent ? 'bg-amber-500' : 'bg-primary-600'
+                                    isEvent
+                                      ? 'bg-amber-500'
+                                      : isOverdueReminder
+                                      ? 'bg-red-500'
+                                      : 'bg-primary-600'
                                   }`}
                                   aria-hidden="true"
                                 />
@@ -256,6 +271,22 @@ export default function DashboardHeader({ title, subtitle, onMenuClick = () => {
                                 <span className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-800">
                                   <CalendarClock className="h-3 w-3" aria-hidden="true" />
                                   Event
+                                </span>
+                              )}
+                              {isPaymentReminder && (
+                                <span
+                                  className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                                    isOverdueReminder
+                                      ? 'bg-red-100 text-red-700'
+                                      : 'bg-[#4361EE]/10 text-[#4361EE]'
+                                  }`}
+                                >
+                                  {isOverdueReminder ? 'Overdue' : 'Payment Due'}
+                                </span>
+                              )}
+                              {isPackageUpgrade && (
+                                <span className="inline-flex shrink-0 items-center rounded bg-[#7C3AED]/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#7C3AED]">
+                                  Upgrade
                                 </span>
                               )}
                               <span className="truncate">{notification.title}</span>
@@ -267,6 +298,22 @@ export default function DashboardHeader({ title, subtitle, onMenuClick = () => {
                           <span className="line-clamp-2 text-xs text-ink-600 pl-0.5">
                             {notification.message}
                           </span>
+                          {isPaymentReminder && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-600">
+                              {(meta.outstandingAmount ?? meta.paymentAmount) != null && (
+                                <span className="font-semibold text-[#101827]">
+                                  ₹{Number(meta.outstandingAmount ?? meta.paymentAmount).toLocaleString('en-IN')}
+                                </span>
+                              )}
+                              {meta.courseOrPackageName && (
+                                <span className="truncate max-w-[140px]">· {meta.courseOrPackageName}</span>
+                              )}
+                              {remDueLabel && <span>· Due {remDueLabel}</span>}
+                              {notification.link && (
+                                <span className="font-semibold text-[#4361EE]">Complete Payment &rarr;</span>
+                              )}
+                            </div>
+                          )}
                           {isEvent && (
                             <span className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-semibold text-primary-600 hover:text-primary-700">
                               View Event &rarr;

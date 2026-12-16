@@ -100,6 +100,7 @@ function playedRanges(video) {
  * played spans above.
  */
 export default function VideoPlayer({
+  lessonId,
   src,
   poster,
   startAt = 0,
@@ -116,10 +117,15 @@ export default function VideoPlayer({
   const seekingInitGuard = useRef(false);
   const sessionRangesRef = useRef([]);
   const onProgressRef = useRef(onProgress);
+  const lessonIdRef = useRef(lessonId);
 
   useEffect(() => {
     onProgressRef.current = onProgress;
   }, [onProgress]);
+
+  useEffect(() => {
+    lessonIdRef.current = lessonId;
+  }, [lessonId]);
 
   const collectPlayedRanges = useCallback((video) => {
     const raw = playedRanges(video);
@@ -141,7 +147,10 @@ export default function VideoPlayer({
       if (!video || !Number.isFinite(video.duration) || !video.duration) return;
       const spans = collectPlayedRanges(video);
       if (!spans.length) return;
-      onProgressRef.current?.(video.currentTime, video.duration, true, spans, { keepalive });
+      onProgressRef.current?.(video.currentTime, video.duration, true, spans, {
+        keepalive,
+        lessonId: lessonIdRef.current,
+      });
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') flush(true);
@@ -322,7 +331,9 @@ export default function VideoPlayer({
     }
     const spans = collectPlayedRanges(video);
     if (video.duration) {
-      onProgress?.(video.currentTime, video.duration, false, spans);
+      onProgress?.(video.currentTime, video.duration, Boolean(video.paused), spans, {
+        lessonId: lessonIdRef.current,
+      });
     }
   };
 

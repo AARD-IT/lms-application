@@ -283,6 +283,43 @@ export const bulkGrantAccess = (studentIds, courseId) =>
 export const broadcastNotification = (payload) =>
   api.post('/admin/notifications', payload).then((r) => r.data);
 
+// --- admin: automated payment due reminders ---------------------------------
+export const getPaymentReminderOverview = (params) =>
+  api.get('/admin/payment-reminders/overview', { params }).then((r) => r.data);
+export const getPaymentReminderHistory = (params) =>
+  api.get('/admin/payment-reminders/history', { params }).then((r) => r.data);
+export const getPaymentReminderSettings = () =>
+  api.get('/admin/payment-reminders/settings').then((r) => r.data);
+export const updatePaymentReminderSettings = (payload) =>
+  api.put('/admin/payment-reminders/settings', payload).then((r) => r.data);
+export const runPaymentReminderSweep = () =>
+  api.post('/admin/payment-reminders/run').then((r) => r.data);
+export const sendManualPaymentReminder = (targetType, targetId, payload) =>
+  api.post(`/admin/payment-reminders/${targetType}/${targetId}/send`, payload).then((r) => r.data);
+export const retryPaymentReminderLog = (logId) =>
+  api.post(`/admin/payment-reminders/logs/${logId}/retry`).then((r) => r.data);
+export const pauseLearnerPaymentReminders = (studentId, reason) =>
+  api.patch(`/admin/payment-reminders/learners/${studentId}/pause`, { reason }).then((r) => r.data);
+export const resumeLearnerPaymentReminders = (studentId) =>
+  api.patch(`/admin/payment-reminders/learners/${studentId}/resume`).then((r) => r.data);
+export const updatePaymentReminderDueDate = (targetType, targetId, dueDate) =>
+  api.patch(`/admin/payment-reminders/${targetType}/${targetId}/due-date`, { dueDate }).then((r) => r.data);
+export const createPaymentInstallmentPlan = (enrollmentId, installments) =>
+  api.post(`/admin/payment-reminders/enrollments/${enrollmentId}/installments`, { installments }).then((r) => r.data);
+export const recordPaymentInstallmentPayment = (installmentId, payload) =>
+  api.post(`/admin/payment-reminders/installments/${installmentId}/record-payment`, payload).then((r) => r.data);
+export const getUpgradeCampaignCandidates = (params) =>
+  api.get('/admin/payment-reminders/upgrade-candidates', { params }).then((r) => r.data);
+export const sendPackageUpgradeCampaign = (payload) =>
+  api.post('/admin/payment-reminders/upgrade-campaigns/send', payload).then((r) => r.data);
+
+// --- admin: package payment management & source-separated revenue -----------
+export const getPackagePaymentManagement = (params) =>
+  api.get('/admin/payments/package-management', { params }).then((r) => r.data);
+export const getRevenueReport = () => api.get('/admin/payments/revenue-report').then((r) => r.data);
+export const upgradeLearnerPackage = (payload) => api.post('/admin/payments/upgrade', payload).then((r) => r.data);
+export const getMyPaymentSummary = () => api.get('/payments/my-summary').then((r) => r.data);
+
 // --- admin: enrolments (used by the notification composer) ------------------
 export const getEnrollments = (status) =>
   api.get('/admin/enrollments', { params: status ? { status } : undefined }).then((r) => r.data);

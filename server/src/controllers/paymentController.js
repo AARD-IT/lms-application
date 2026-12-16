@@ -2,6 +2,7 @@ const PDFDocument = require('pdfkit');
 const Course = require('../models/Course');
 const CourseAccess = require('../models/CourseAccess');
 const Enrollment = require('../models/Enrollment');
+const PaymentInstallment = require('../models/PaymentInstallment');
 const User = require('../models/User');
 const activity = require('../services/activityService');
 const razorpay = require('../services/razorpayService');
@@ -9,6 +10,7 @@ const settingsService = require('../services/settingsService');
 const packageService = require('../services/packageService');
 const couponService = require('../services/couponService');
 const { notifyUser } = require('../services/notificationService');
+const { reconcileVerifiedInstallmentPayment } = require('../services/paymentReminderService');
 const {
   grantCourseAccess,
   isGrantLive,
@@ -16,6 +18,14 @@ const {
   markPaymentSuccessful,
   rupees,
 } = require('../services/enrolmentService');
+const {
+  classifyPaymentSource,
+  computeSourceSeparatedRevenue,
+  executePackageUpgrade,
+  getLearnerDashboardPaymentSummary,
+  getPackageLearnerPaymentSummaries,
+  getSourceLabel,
+} = require('../services/packagePaymentService');
 
 /**
  * Payments: the admin transaction list, its PDF report and the actions on a
@@ -73,7 +83,7 @@ function parseDateBounds(from, to) {
 
 /** Builds the Mongo filter for the list and the report from the same query string. */
 async function filterFrom(query) {
-  const { search, status, courseId, studentId, from, to, includeFree } = query;
+  const { search, status, courseId, studentId, from, to, includeFree, paymentSource } = query;
   const filter = {};
   const all = [];
 
@@ -83,6 +93,29 @@ async function filterFrom(query) {
   if (status && Enrollment.STATUSES.includes(status)) filter.status = status;
   if (courseId) filter.courseId = courseId;
   if (studentId) filter.studentId = studentId;
+  if (paymentSource) {
+    if (paymentSource === 'lms_razorpay') {
+      all.push({
+        $or: [
+          { paymentSource: 'lms_razorpay' },
+          {
+            paymentSource: { $in: ['', null] },
+            gateway: 'razorpay',
+            $or: [{ reference: { $regex: /^pay_/i } }, { gatewayOrderId: { $gt: '' }, confirmedBy: null }],
+          },
+        ],
+      });
+    } else if (paymentSource === 'manual_admin') {
+      all.push({
+        $or: [
+          { paymentSource: 'manual_admin' },
+          { paymentSource: { $in: ['', null] }, gateway: 'manual', amount: { $gt: 0 } },
+        ],
+      });
+    } else if (paymentSource === 'external_razorpay') {
+      all.push({ paymentSource: 'external_razorpay' });
+    }
+  }
 
   const range = parseDateBounds(from, to);
   if (Object.keys(range).length) {
@@ -126,22 +159,32 @@ async function findTransactions(query, limit = 500) {
 function summarise(rows) {
   const summary = {
     count: rows.length,
-    byStatus: { completed: 0, pending: 0, failed: 0, cancelled: 0 },
+    byStatus: { completed: 0, pending: 0, failed: 0, cancelled: 0, refunded: 0 },
+    bySource: { lms_razorpay: 0, external_razorpay: 0, manual_admin: 0, other: 0 },
     successfulAmount: 0,
     pendingAmount: 0,
+    refundedAmount: 0,
   };
   for (const row of rows) {
     summary.byStatus[row.status] = (summary.byStatus[row.status] || 0) + 1;
-    if (row.status === 'completed') summary.successfulAmount += row.amount;
-    if (row.status === 'pending') summary.pendingAmount += row.amount;
+    const src = classifyPaymentSource(row, 'enrollment');
+    if (row.status === 'completed' && Number(row.amount || 0) > 0) {
+      summary.successfulAmount += row.amount;
+      if (src in summary.bySource) summary.bySource[src] += row.amount;
+    }
+    if (row.status === 'pending') summary.pendingAmount += Math.max(0, Number(row.amount || 0) - Number(row.paidAmount || 0));
+    if (row.status === 'refunded') summary.refundedAmount += Number(row.refundAmount || row.amount || 0);
   }
   return summary;
 }
 
-/** GET /api/admin/payments?search=&status=&courseId=&studentId=&from=&to=&includeFree= */
+/** GET /api/admin/payments?search=&status=&courseId=&studentId=&from=&to=&includeFree=&paymentSource= */
 async function listPayments(req, res, next) {
   try {
-    const rows = await findTransactions(req.query);
+    const [rows, revenueBreakdown] = await Promise.all([
+      findTransactions(req.query),
+      computeSourceSeparatedRevenue(),
+    ]);
 
     const studentIds = rows.map((r) => r.studentId?._id).filter(Boolean);
     const grants = await CourseAccess.find({
@@ -153,14 +196,18 @@ async function listPayments(req, res, next) {
 
     res.json({
       summary: summarise(rows),
+      revenueBreakdown,
       payments: rows.map((row) => {
         const sId = String(row.studentId?._id || '');
         const cId = row.courseId?._id ? String(row.courseId._id) : '';
         const accessActive = cId
           ? live.has(`${sId}:${cId}`)
           : Boolean(row.packageIdentifier) && liveStudents.has(sId);
+        const src = classifyPaymentSource(row, 'enrollment');
         return {
           ...row.toJSON(),
+          paymentSource: src,
+          paymentSourceLabel: getSourceLabel(src),
           accessActive,
         };
       }),
@@ -499,8 +546,52 @@ async function createRazorpayOrder(req, res, next) {
     const { payments, branding } = await settingsService.get();
     if (!razorpay.isReady(payments)) return res.status(400).json({ error: 'Online payment is not available right now' });
 
-    const { courseId, packageIdentifier, couponCode } = req.body || {};
+    const { courseId, packageIdentifier, couponCode, installmentId, paymentAmount } = req.body || {};
     const studentId = req.user._id;
+
+    // --- Installment / Partial Payment Razorpay Order ---
+    if (installmentId) {
+      const inst = await PaymentInstallment.findOne({ _id: installmentId, studentId }).populate('courseId', 'title');
+      if (!inst) return res.status(404).json({ error: 'Installment not found' });
+      if (inst.status === 'completed' || inst.status === 'cancelled') {
+        return res.status(400).json({ error: `This installment is already ${inst.status}.` });
+      }
+      const remaining = Math.max(0, Number(inst.amount || 0) - Number(inst.paidAmount || 0));
+      if (remaining <= 0) return res.status(400).json({ error: 'No outstanding balance on this installment.' });
+
+      const requested = paymentAmount !== undefined && paymentAmount !== null ? Number(paymentAmount) : remaining;
+      if (!Number.isFinite(requested) || requested <= 0 || requested > remaining) {
+        return res.status(400).json({ error: `Payment amount must be between ₹1 and ₹${remaining}.` });
+      }
+
+      const order = await razorpay.createOrder(payments, {
+        amount: requested,
+        currency: inst.currency || payments.currency || 'INR',
+        receipt: `INST-${String(inst._id).slice(-8).toUpperCase()}-${Date.now().toString().slice(-4)}`,
+        notes: {
+          installmentId: String(inst._id),
+          enrollmentId: String(inst.enrollmentId),
+          studentId: String(studentId),
+          paymentAmount: String(requested),
+        },
+      });
+      inst.gateway = 'razorpay';
+      inst.gatewayOrderId = order.id;
+      inst.pendingOrderAmount = requested;
+      inst.failureReason = '';
+      await inst.save();
+
+      return res.json({
+        keyId: payments.razorpayKeyId,
+        orderId: order.id,
+        amount: order.amount,
+        currency: order.currency,
+        installmentId: String(inst._id),
+        name: branding.platformName,
+        description: `${inst.courseId?.title || inst.packageName || 'Course'} (${inst.label})`,
+        prefill: { name: req.user.name, email: req.user.email, contact: req.user.phone || '' },
+      });
+    }
 
     // --- Package / Full LMS Razorpay Order ---
     if (!courseId && packageIdentifier) {
@@ -761,15 +852,54 @@ async function verifyRazorpayPayment(req, res, next) {
     if (!razorpay.isReady(payments)) return res.status(400).json({ error: 'Online payment is not available right now' });
 
     const enrollment = await Enrollment.findOne({ gatewayOrderId: orderId, studentId: req.user._id });
-    if (!enrollment) return res.status(404).json({ error: 'Payment not found' });
+    const installment = !enrollment
+      ? await PaymentInstallment.findOne({ gatewayOrderId: orderId, studentId: req.user._id })
+      : null;
+
+    if (!enrollment && !installment) return res.status(404).json({ error: 'Payment not found' });
 
     if (!razorpay.verifyPaymentSignature(payments.razorpayKeySecret, orderId, paymentId, signature)) {
-      await markPaymentFailed(enrollment, { reason: 'Payment signature could not be verified' });
+      if (enrollment) {
+        await markPaymentFailed(enrollment, { reason: 'Payment signature could not be verified' });
+      } else if (installment) {
+        installment.failureReason = 'Payment signature could not be verified';
+        installment.history.push({ status: installment.status, amountPaid: 0, note: installment.failureReason });
+        await installment.save();
+      }
       return res.status(400).json({ error: 'We could not verify this payment. If money was deducted, contact support.' });
     }
 
-    const { granted } = await markPaymentSuccessful(enrollment, { reference: paymentId });
-    res.json({ status: 'completed', granted, transactionId: enrollment.transactionId });
+    if (installment) {
+      const remaining = Math.max(0, Number(installment.amount || 0) - Number(installment.paidAmount || 0));
+      let verifiedDelta = installment.pendingOrderAmount > 0 ? Math.min(remaining, installment.pendingOrderAmount) : remaining;
+      try {
+        const attempts = await razorpay.fetchOrderPayments(payments, orderId);
+        const captured = attempts.find((p) => p.id === paymentId && p.status === 'captured') || attempts.find((p) => p.status === 'captured');
+        if (captured?.amount) verifiedDelta = Math.min(remaining, Number(captured.amount) / 100);
+      } catch {
+        // Fallback to pendingOrderAmount stored at order creation when offline/sandboxed
+      }
+      const result = await reconcileVerifiedInstallmentPayment(installment._id, {
+        paidAmountDelta: verifiedDelta,
+        reference: paymentId,
+        gateway: 'razorpay',
+        gatewayOrderId: orderId,
+        note: 'Verified via Razorpay checkout',
+      });
+      await PaymentInstallment.updateOne({ _id: installment._id }, { $set: { pendingOrderAmount: 0 } });
+      return res.json({
+        status: result.installment.status,
+        enrollmentStatus: result.enrollment?.status || 'pending',
+        paidAmount: result.installment.paidAmount,
+        settled: result.settled,
+      });
+    }
+
+    const { granted } = await markPaymentSuccessful(enrollment, {
+      reference: paymentId,
+      paymentSource: 'lms_razorpay',
+    });
+    res.json({ status: 'completed', granted, transactionId: enrollment.transactionId, paymentSource: 'lms_razorpay' });
   } catch (err) {
     next(err);
   }
@@ -812,15 +942,104 @@ async function razorpayWebhook(req, res, next) {
     if (!orderId) return res.json({ ok: true });
 
     const enrollment = await Enrollment.findOne({ gatewayOrderId: orderId });
-    if (!enrollment) return res.json({ ok: true });
+    if (!enrollment) {
+      const installment = await PaymentInstallment.findOne({ gatewayOrderId: orderId });
+      if (!installment) return res.json({ ok: true });
+
+      if ((event === 'payment.captured' || event === 'order.paid') && installment.status !== 'completed') {
+        const remaining = Math.max(0, Number(installment.amount || 0) - Number(installment.paidAmount || 0));
+        const capturedRupees = payment?.amount
+          ? Math.min(remaining, Number(payment.amount) / 100)
+          : installment.pendingOrderAmount > 0
+          ? Math.min(remaining, installment.pendingOrderAmount)
+          : remaining;
+        await reconcileVerifiedInstallmentPayment(installment._id, {
+          paidAmountDelta: capturedRupees,
+          reference: payment?.id || '',
+          gateway: 'razorpay',
+          gatewayOrderId: orderId,
+          note: 'Confirmed by Razorpay webhook',
+        });
+        await PaymentInstallment.updateOne({ _id: installment._id }, { $set: { pendingOrderAmount: 0 } });
+      } else if (event === 'payment.failed' && ['pending', 'partial'].includes(installment.status)) {
+        installment.failureReason = payment?.error_description || 'Payment failed';
+        installment.history.push({ status: installment.status, amountPaid: 0, note: installment.failureReason });
+        await installment.save();
+      }
+      return res.json({ ok: true });
+    }
 
     if ((event === 'payment.captured' || event === 'order.paid') && enrollment.status !== 'completed') {
-      await markPaymentSuccessful(enrollment, { reference: payment?.id, note: 'Confirmed by Razorpay webhook' });
+      await markPaymentSuccessful(enrollment, {
+        reference: payment?.id,
+        note: 'Confirmed by Razorpay webhook',
+        paymentSource: 'lms_razorpay',
+      });
     } else if (event === 'payment.failed' && enrollment.status === 'pending') {
       await markPaymentFailed(enrollment, { reason: payment?.error_description || 'Payment failed' });
     }
 
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** GET /api/admin/payments/package-management?packageFilter=&paymentFilter=&sourceFilter=&search= */
+async function getPackageManagement(req, res, next) {
+  try {
+    const { packageFilter = 'all', paymentFilter = 'all', sourceFilter = 'all', search = '' } = req.query;
+    const [revenue, pkgData] = await Promise.all([
+      computeSourceSeparatedRevenue(),
+      getPackageLearnerPaymentSummaries({ packageFilter, paymentFilter, sourceFilter, search }),
+    ]);
+    res.json({ revenue, ...pkgData });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** GET /api/admin/payments/revenue-report */
+async function getRevenueReport(_req, res, next) {
+  try {
+    const [revenue, pkgData] = await Promise.all([
+      computeSourceSeparatedRevenue(),
+      getPackageLearnerPaymentSummaries(),
+    ]);
+    res.json({ revenue, packageCounts: pkgData.packageCounts });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/admin/payments/upgrade
+ * body: { studentId, paymentSource?, verifiedAmount?, paymentReference?, externalPaymentId?, enrollmentId?, note?, allowAdminManualGrant? }
+ */
+async function upgradeLearnerPackage(req, res, next) {
+  try {
+    const result = await executePackageUpgrade({
+      ...(req.body || {}),
+      adminId: req.user._id,
+    });
+    await activity.log(req, {
+      category: 'payment',
+      action: 'package.upgraded_to_full_lms',
+      summary: `Upgraded learner ${req.body?.studentId} from ${result.upgradedFrom} to Full LMS via ${getSourceLabel(result.paymentSource)}`,
+      entityType: 'user',
+      entityId: req.body?.studentId,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** GET /api/payments/my-summary — learner-safe dashboard package & payment info. */
+async function getMyPaymentSummary(req, res, next) {
+  try {
+    const summary = await getLearnerDashboardPaymentSummary(req.user);
+    res.json(summary);
   } catch (err) {
     next(err);
   }
@@ -838,4 +1057,8 @@ module.exports = {
   verifyRazorpayPayment,
   reportRazorpayFailure,
   razorpayWebhook,
+  getPackageManagement,
+  getRevenueReport,
+  upgradeLearnerPackage,
+  getMyPaymentSummary,
 };

@@ -470,6 +470,9 @@ async function authorizeCourses(req, res, next) {
       }
     );
 
+    await syncStudentSheetsSafely(student, req);
+    syncStudentSignupToSheets(student).catch(() => {});
+
     const populated = await DeviceActivation.findById(activation._id)
       .populate('authorizedCourses', 'title thumbnail accent price category')
       .populate('paymentVerifiedBy', 'name email');
@@ -753,6 +756,9 @@ async function resetActivation(req, res, next) {
       }
     );
 
+    await syncStudentSheetsSafely(student, req);
+    syncStudentSignupToSheets(student).catch(() => {});
+
     const populated = await DeviceActivation.findById(activation._id)
       .populate('authorizedCourses', 'title thumbnail accent price category')
       .populate('paymentVerifiedBy', 'name email')
@@ -840,6 +846,9 @@ async function revokeActivation(req, res, next) {
       }
     );
 
+    await syncStudentSheetsSafely(student, req);
+    syncStudentSignupToSheets(student).catch(() => {});
+
     const populated = await DeviceActivation.findById(activation._id)
       .populate('authorizedCourses', 'title thumbnail accent price category')
       .populate('revokedBy', 'name email');
@@ -881,6 +890,12 @@ async function reauthorizeActivation(req, res, next) {
     });
 
     await activation.save();
+
+    const studentUser = await User.findById(studentId);
+    if (studentUser) {
+      await syncStudentSheetsSafely(studentUser, req);
+      syncStudentSignupToSheets(studentUser).catch(() => {});
+    }
 
     const populated = await DeviceActivation.findById(activation._id)
       .populate('authorizedCourses', 'title thumbnail accent price category');

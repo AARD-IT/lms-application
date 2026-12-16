@@ -24,6 +24,7 @@ const ticketController = require('../controllers/ticketController');
 const activationController = require('../controllers/activationController');
 const packageController = require('../controllers/packageController');
 const couponController = require('../controllers/couponController');
+const paymentReminderController = require('../controllers/paymentReminderController');
 const adminActivationRoutes = require('./adminActivationRoutes');
 const { requireAuth, optionalAuth, requireAdmin, requireSuperAdmin } = require('../middleware/authMiddleware');
 const {
@@ -166,7 +167,10 @@ router.delete('/admin/access', ...superAdmin, adminController.revokeAccess);
 router.post('/admin/access/bulk', ...superAdmin, adminController.bulkGrantAccess);
 
 // --- admin: payments ---
-// report.pdf is declared before /:id routes so the literal path wins.
+// report.pdf and package/revenue routes declared before /:id routes so literal paths win.
+router.get('/admin/payments/package-management', ...staff, paymentController.getPackageManagement);
+router.get('/admin/payments/revenue-report', ...staff, paymentController.getRevenueReport);
+router.post('/admin/payments/upgrade', ...superAdmin, paymentController.upgradeLearnerPackage);
 router.get('/admin/payments', ...staff, paymentController.listPayments);
 router.get('/admin/payments/report.pdf', ...staff, paymentController.downloadReport);
 router.patch('/admin/payments/:id', ...superAdmin, paymentController.updatePayment);
@@ -183,8 +187,22 @@ router.use('/admin/activation', adminActivationRoutes);
 router.post('/admin/uploads/image', ...superAdmin, uploadThumbnail, uploadController.uploadImage);
 router.delete('/admin/uploads/thumbnails/:filename', ...superAdmin, uploadController.deleteImage);
 
-// --- admin: notifications composer ---
+// --- admin: notifications composer & automated payment reminders ---
 router.post('/admin/notifications', ...staff, adminController.broadcastNotification);
+router.get('/admin/payment-reminders/upgrade-candidates', ...staff, paymentReminderController.getUpgradeCandidates);
+router.post('/admin/payment-reminders/upgrade-campaigns/send', ...staff, paymentReminderController.sendUpgradeCampaign);
+router.get('/admin/payment-reminders/overview', ...staff, paymentReminderController.getOverview);
+router.get('/admin/payment-reminders/history', ...staff, paymentReminderController.getHistory);
+router.get('/admin/payment-reminders/settings', ...staff, paymentReminderController.getSettings);
+router.put('/admin/payment-reminders/settings', ...superAdmin, paymentReminderController.saveSettings);
+router.post('/admin/payment-reminders/run', ...superAdmin, paymentReminderController.runNow);
+router.post('/admin/payment-reminders/:targetType/:targetId/send', ...staff, paymentReminderController.sendManualReminder);
+router.post('/admin/payment-reminders/logs/:logId/retry', ...staff, paymentReminderController.retryLog);
+router.patch('/admin/payment-reminders/learners/:studentId/pause', ...superAdmin, paymentReminderController.pauseLearnerReminders);
+router.patch('/admin/payment-reminders/learners/:studentId/resume', ...superAdmin, paymentReminderController.resumeLearnerReminders);
+router.patch('/admin/payment-reminders/:targetType/:targetId/due-date', ...superAdmin, paymentReminderController.updateTargetDueDate);
+router.post('/admin/payment-reminders/enrollments/:enrollmentId/installments', ...superAdmin, paymentReminderController.createInstallmentPlan);
+router.post('/admin/payment-reminders/installments/:installmentId/record-payment', ...superAdmin, paymentReminderController.recordInstallmentPayment);
 
 // --- admin: certificates register (and the template preview) ---
 router.get('/admin/certificates', ...staff, insightsController.listCertificates);
@@ -379,12 +397,15 @@ router.delete('/certificates/:id', requireAuth, certificateController.remove);
 router.post('/enrollments', requireAuth, enrollmentController.enrol);
 router.get('/enrollments/mine', requireAuth, enrollmentController.listMine);
 
-// --- online payment (Razorpay) ---
+// --- online payment (Razorpay) & learner payment summary ---
+router.get('/payments/my-summary', requireAuth, paymentController.getMyPaymentSummary);
 router.post('/payments/razorpay/order', requireAuth, paymentController.createRazorpayOrder);
 router.post('/payments/razorpay/verify', requireAuth, paymentController.verifyRazorpayPayment);
 router.post('/payments/razorpay/failed', requireAuth, paymentController.reportRazorpayFailure);
 // Public: authenticated by the X-Razorpay-Signature HMAC over the raw body.
 router.post('/payments/webhook/razorpay', paymentController.razorpayWebhook);
+// External cron hook authenticated by CRON_SECRET / settings cronSecret.
+router.post('/cron/payment-reminders', paymentReminderController.externalCronTrigger);
 
 // --- student support tickets ---
 router.post('/tickets', requireAuth, ticketController.createTicket);

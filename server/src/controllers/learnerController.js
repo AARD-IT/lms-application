@@ -15,6 +15,7 @@ const ResourceAccess = require('../models/ResourceAccess');
 const Submission = require('../models/Submission');
 const TicketNotification = require('../models/TicketNotification');
 const User = require('../models/User');
+const UserEntitlement = require('../models/UserEntitlement');
 const activity = require('../services/activityService');
 const mailService = require('../services/mailService');
 const settingsService = require('../services/settingsService');
@@ -41,6 +42,17 @@ const {
 const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const LEARNER_FILTER = { role: { $ne: 'admin' }, status: { $ne: 'deleted' } };
 const PROGRESS_STATES = ['not_enrolled', 'not_started', 'in_progress', 'completed'];
+
+async function syncLearnerOnboardingSafely(learner, req) {
+  if (!learner) return null;
+  try {
+    const sheetsClient = req?.app?.get?.('onboardingSheetsClient') || undefined;
+    return await syncLearnerProfileToSheets(learner, sheetsClient ? { sheetsClient } : {});
+  } catch (err) {
+    console.error('[sheets-sync] learner mutation sync error:', err?.message || err);
+    return { success: false, error: err?.message || String(err) };
+  }
+}
 
 /**
  * GET /api/admin/learners
@@ -70,10 +82,27 @@ async function listLearners(req, res, next) {
     const scopedCourse = courseId && mongoose.isValidObjectId(courseId) ? String(courseId) : null;
     if (courseId && !scopedCourse) return res.json([]);
     if (scopedCourse) {
-      const grants = await CourseAccess.find({ courseId: scopedCourse, active: true }).select('studentId expiresAt active suspended');
-      const live = grants.filter(isGrantLive).map((g) => g.studentId);
+      const [grants, courseActs, courseEnts, courseCompletedEnrs] = await Promise.all([
+        CourseAccess.find({ courseId: scopedCourse }).select('studentId expiresAt active suspended').lean(),
+        DeviceActivation.find({ status: { $ne: 'revoked' }, authorizedCourses: scopedCourse }).select('studentId').lean(),
+        UserEntitlement.find({ status: 'active', courseIds: scopedCourse }).select('studentId expiresAt').lean(),
+        Enrollment.find({ status: 'completed', courseId: scopedCourse }).select('studentId').lean(),
+      ]);
+      const nowFilter = new Date();
       const suspended = grants.filter((g) => g.suspended).map((g) => g.studentId);
-      and.push({ $or: [{ _id: { $in: live } }, { fullAccess: true, _id: { $nin: suspended } }] });
+      const suspendedSet = new Set(suspended.map(String));
+      const enrolledIds = new Set([
+        ...grants.filter(isGrantLive).map((g) => String(g.studentId)),
+        ...courseActs.map((a) => String(a.studentId)),
+        ...courseEnts.filter((e) => !e.expiresAt || new Date(e.expiresAt) > nowFilter).map((e) => String(e.studentId)),
+        ...courseCompletedEnrs.map((e) => String(e.studentId)),
+      ].filter((sid) => !suspendedSet.has(sid)));
+      and.push({
+        $or: [
+          { _id: { $in: Array.from(enrolledIds) } },
+          { fullAccess: true, _id: { $nin: suspended } },
+        ],
+      });
     }
     if (access === 'full') filter.fullAccess = true;
     if (and.length) filter.$and = and;
@@ -81,9 +110,11 @@ async function listLearners(req, res, next) {
     const learners = await User.find(filter).sort({ createdAt: -1 }).limit(1000);
     const ids = learners.map((l) => l._id);
 
-    const [grants, enrollments, submissions, progressRows, allLessonsList, assignments, materialCounts, activations] = await Promise.all([
-      CourseAccess.find({ studentId: { $in: ids }, active: true }).select('studentId courseId expiresAt active suspended'),
+    const [grants, enrollments, completedCourseEnrollments, entitlements, submissions, progressRows, allLessonsList, assignments, materialCounts, activations] = await Promise.all([
+      CourseAccess.find({ studentId: { $in: ids } }).select('studentId courseId expiresAt active suspended').lean(),
       Enrollment.find({ studentId: { $in: ids }, amount: { $gt: 0 } }).select('studentId status amount'),
+      Enrollment.find({ studentId: { $in: ids }, status: 'completed', courseId: { $ne: null } }).select('studentId courseId').lean(),
+      UserEntitlement.find({ studentId: { $in: ids }, status: 'active' }).select('studentId courseIds expiresAt').lean(),
       Submission.find({ studentId: { $in: ids } }).select('studentId assignmentId courseId status'),
       Progress.find({ studentId: { $in: ids.map(String) } })
         .select('studentId courseId lessonId duration watchedSeconds percent completed updatedAt')
@@ -95,7 +126,7 @@ async function listLearners(req, res, next) {
         { $group: { _id: '$studentId', count: { $sum: 1 } } },
       ]),
       DeviceActivation.find({ studentId: { $in: ids } }).select(
-        'studentId status paymentStatus packageName packageIdentifier pinCategory isActivated authorizationSource sheetsVerificationStatus sheetsVerifiedAt sheetsVerifiedCategory sheetsVerifiedTab sheetsVerificationError lastPinNotifiedCategory pinNotificationSentAt'
+        'studentId status paymentStatus packageName packageIdentifier pinCategory isActivated authorizedCourses authorizationSource sheetsVerificationStatus sheetsVerifiedAt sheetsVerifiedCategory sheetsVerifiedTab sheetsVerificationError lastPinNotifiedCategory pinNotificationSentAt'
       ),
     ]);
 
@@ -109,12 +140,36 @@ async function listLearners(req, res, next) {
     const materialsBy = new Map(materialCounts.map((r) => [String(r._id), r.count]));
     const activationBy = new Map(activations.map((a) => [String(a.studentId), a]));
 
-    const coursesBy = new Map();
+    const suspendedPairs = new Set();
     for (const grant of grants) {
-      if (!isGrantLive(grant)) continue;
-      const key = String(grant.studentId);
-      if (!coursesBy.has(key)) coursesBy.set(key, new Set());
-      coursesBy.get(key).add(String(grant.courseId));
+      if (grant.suspended) {
+        suspendedPairs.add(`${String(grant.studentId)}:${String(grant.courseId)}`);
+      }
+    }
+
+    const coursesBy = new Map();
+    const addLearnerCourse = (sid, cid) => {
+      if (!sid || !cid) return;
+      if (suspendedPairs.has(`${sid}:${cid}`)) return;
+      if (!coursesBy.has(sid)) coursesBy.set(sid, new Set());
+      coursesBy.get(sid).add(cid);
+    };
+
+    const nowTime = new Date();
+    for (const grant of grants) {
+      if (isGrantLive(grant)) addLearnerCourse(String(grant.studentId), String(grant.courseId));
+    }
+    for (const act of activations) {
+      if (act.status !== 'revoked' && Array.isArray(act.authorizedCourses)) {
+        for (const cid of act.authorizedCourses) addLearnerCourse(String(act.studentId), String(cid));
+      }
+    }
+    for (const ent of entitlements) {
+      if (ent.expiresAt && new Date(ent.expiresAt) <= nowTime) continue;
+      for (const cid of ent.courseIds || []) addLearnerCourse(String(ent.studentId), String(cid));
+    }
+    for (const enr of completedCourseEnrollments) {
+      addLearnerCourse(String(enr.studentId), String(enr.courseId));
     }
 
     // studentId → courseId → { rows, at }
@@ -427,6 +482,7 @@ async function setLearnerFullAccess(req, res, next) {
         entityType: 'user',
         entityId: learner._id,
       });
+      await syncLearnerOnboardingSafely(learner, req);
     }
 
     res.json({ success: true, fullAccess: learner.fullAccess });
@@ -526,6 +582,11 @@ async function setLearnerStatus(req, res, next) {
       entityId: learner._id,
     });
 
+    await syncLearnerOnboardingSafely(learner, req);
+    syncStudentSignupToSheets(learner).catch((err) => {
+      console.error('[sheets-signup] status sync error:', err?.message || err);
+    });
+
     res.json(learner);
   } catch (err) {
     next(err);
@@ -556,6 +617,8 @@ async function enrolLearner(req, res, next) {
       entityId: learner._id,
       meta: { courseId: String(course._id) },
     });
+
+    syncLearnerOnboardingSafely(learner, req).catch(() => {});
 
     res.json({ success: true });
   } catch (err) {
@@ -594,6 +657,8 @@ async function unenrolLearner(req, res, next) {
       entityId: learner._id,
       meta: { courseId: String(course._id) },
     });
+
+    syncLearnerOnboardingSafely(learner, req).catch(() => {});
 
     res.json({ success: true });
   } catch (err) {
@@ -670,6 +735,8 @@ async function suspendCourseAccess(req, res, next) {
       },
     });
 
+    syncLearnerOnboardingSafely(learner, req).catch(() => {});
+
     res.json({
       success: true,
       message: `Course access to "${course.title}" suspended for ${learner.name}.`,
@@ -736,6 +803,8 @@ async function reactivateCourseAccess(req, res, next) {
         courseTitle: course.title,
       },
     });
+
+    syncLearnerOnboardingSafely(learner, req).catch(() => {});
 
     res.json({
       success: true,

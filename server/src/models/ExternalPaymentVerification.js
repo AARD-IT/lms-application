@@ -36,6 +36,28 @@ const externalPaymentVerificationSchema = new mongoose.Schema(
       default: null,
       min: 0,
     },
+    dueDate: {
+      type: Date,
+      default: null,
+    },
+    outstandingAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    isUpgradePayment: {
+      type: Boolean,
+      default: false,
+    },
+    upgradeFromPackage: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    paymentSource: {
+      type: String,
+      default: 'external_razorpay',
+    },
     razorpayPaymentId: {
       type: String,
       required: true,

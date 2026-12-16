@@ -48,6 +48,22 @@ const ENROLLMENT_GATEWAYS = Object.freeze({
   FREE: 'free',
 });
 
+const PAYMENT_SOURCES = Object.freeze({
+  LMS_RAZORPAY: 'lms_razorpay',
+  EXTERNAL_RAZORPAY: 'external_razorpay',
+  MANUAL_ADMIN: 'manual_admin',
+  FREE_COUPON: 'free_or_coupon',
+  OTHER: 'other',
+});
+
+const PAYMENT_SOURCE_LABELS = Object.freeze({
+  [PAYMENT_SOURCES.LMS_RAZORPAY]: 'LMS Razorpay',
+  [PAYMENT_SOURCES.EXTERNAL_RAZORPAY]: 'External Company Razorpay',
+  [PAYMENT_SOURCES.MANUAL_ADMIN]: 'Manual Admin Verified',
+  [PAYMENT_SOURCES.FREE_COUPON]: 'Free / Coupon Access',
+  [PAYMENT_SOURCES.OTHER]: 'Other Verified Source',
+});
+
 const TIER_TO_PACKAGE_IDENTIFIER = Object.freeze({
   1: 'core-skills',
   2: 'advanced-skills',
@@ -214,6 +230,8 @@ module.exports = {
   USER_ROLES,
   ADMIN_ROLES,
   ENROLLMENT_GATEWAYS,
+  PAYMENT_SOURCES,
+  PAYMENT_SOURCE_LABELS,
   FIXED_PIN_CATEGORIES,
   FIXED_PIN_LIST,
   COUPON_PACKAGE_TIERS,

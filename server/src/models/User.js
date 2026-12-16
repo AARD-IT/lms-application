@@ -152,6 +152,16 @@ const userSchema = new mongoose.Schema(
       default: 'legacy',
       index: true,
     },
+
+    // --- payment due reminder pause/resume controls -------------------------
+    paymentReminderControl: {
+      paused: { type: Boolean, default: false },
+      pausedAt: { type: Date, default: null },
+      pausedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      pauseReason: { type: String, default: '', trim: true },
+      resumedAt: { type: Date, default: null },
+      resumedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    },
   },
   { timestamps: true }
 );

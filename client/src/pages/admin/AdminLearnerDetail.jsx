@@ -962,7 +962,7 @@ export default function AdminLearnerDetail() {
                 disabled={syncingSheets}
               >
                 <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${syncingSheets ? 'animate-spin' : ''}`} />
-                {learner.googleSheetsSyncStatus === 'failed' ? 'Retry Sync' : 'Sync to Sheets'}
+                {learner.googleSheetsSyncStatus === 'failed' ? 'Retry Sync Now' : 'Sync Now'}
               </Button>
               <Button
                 variant="secondary"
