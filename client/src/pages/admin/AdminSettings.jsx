@@ -687,6 +687,24 @@ export default function AdminSettings() {
             </div>
 
             <div className="mt-4">
+              <Input
+                label="Support ticket notification recipients"
+                value={
+                  Array.isArray(email.supportNotificationRecipients)
+                    ? email.supportNotificationRecipients.join(', ')
+                    : 'supportteam@analyticsavenue.in, lavanya.consultant@analyticsavenue.in'
+                }
+                onChange={(e) =>
+                  set('email', 'supportNotificationRecipients')(
+                    e.target.value.split(',').map((item) => item.trimStart())
+                  )
+                }
+                placeholder="supportteam@analyticsavenue.in, lavanya.consultant@analyticsavenue.in"
+                hint="Comma-separated support email addresses notified automatically for every newly raised ticket. Both supportteam@analyticsavenue.in and lavanya.consultant@analyticsavenue.in are always retained."
+              />
+            </div>
+
+            <div className="mt-4">
               <p className="field-label">Send with</p>
               <AdminTabs
                 tabs={[

@@ -11,6 +11,7 @@ const DeviceActivation = require('./models/DeviceActivation');
 const Resource = require('./models/Resource');
 const packageService = require('./services/packageService');
 const paymentReminderScheduler = require('./services/paymentReminderScheduler');
+const { startTicketRetryLoop } = require('./services/ticketEmailService');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const driveService = require('./services/googleDriveService');
 const { initSocket } = require('./services/socketService');
@@ -132,6 +133,7 @@ async function start() {
     await packageService.ensureDefaultPackages();
     await Resource.ensureResourceUuids();
     paymentReminderScheduler.start();
+    startTicketRetryLoop();
   } catch (err) {
     console.error('[server] Application initialization failed:', err.message);
     if (!IS_PRODUCTION && err.stack) {

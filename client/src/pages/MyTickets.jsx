@@ -344,8 +344,15 @@ export default function MyTickets() {
                         {ticket.technology}
                       </span>
                     </td>
-                    <td className="max-w-[220px] truncate px-4 py-3.5" title={ticket.issueDescription}>
-                      <span className="text-ink-900 font-medium">{ticket.issueDescription}</span>
+                    <td className="max-w-[220px] truncate px-4 py-3.5" title={ticket.issueTitle || ticket.issueDescription}>
+                      {ticket.issueTitle ? (
+                        <div>
+                          <div className="truncate font-semibold text-ink-900">{ticket.issueTitle}</div>
+                          <div className="truncate text-[11px] text-ink-500">{ticket.issueDescription}</div>
+                        </div>
+                      ) : (
+                        <span className="text-ink-900 font-medium">{ticket.issueDescription}</span>
+                      )}
                     </td>
                     <td className="whitespace-nowrap px-4 py-3.5">
                       <StatusBadge status={ticket.status} />
@@ -437,8 +444,13 @@ export default function MyTickets() {
               {/* Initial Issue Description */}
               <div className="rounded-xl border border-ink-100 bg-ink-50/40 p-4">
                 <span className="text-xs font-semibold uppercase tracking-wider text-ink-500">
-                  Initial Issue Description
+                  Issue Summary &amp; Description
                 </span>
+                {selectedTicket.issueTitle && (
+                  <h4 className="mt-1.5 text-sm font-bold text-ink-900">
+                    {selectedTicket.issueTitle}
+                  </h4>
+                )}
                 <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-ink-900">
                   {selectedTicket.issueDescription}
                 </p>

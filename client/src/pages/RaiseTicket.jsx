@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
@@ -26,6 +26,13 @@ const TECHNOLOGIES = [
 
 const GOOGLE_DRIVE_REGEX = /https?:\/\/(drive|docs)\.google\.com\/[^\s]+/i;
 
+function createClientRequestId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export default function RaiseTicket() {
   const navigate = useNavigate();
 
@@ -36,6 +43,7 @@ export default function RaiseTicket() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [createdTicket, setCreatedTicket] = useState(null);
+  const clientRequestIdRef = useRef(createClientRequestId());
 
   const trimmedProofLink = proofDriveLink.trim();
   const isValidDriveLink = Boolean(trimmedProofLink) && GOOGLE_DRIVE_REGEX.test(trimmedProofLink);
@@ -64,6 +72,7 @@ export default function RaiseTicket() {
         technology,
         issueDescription: issueDescription.trim(),
         ...(trimmedProofLink ? { proofDriveLink: trimmedProofLink } : { proofDriveLink: '' }),
+        clientRequestId: clientRequestIdRef.current,
       });
 
       if (res?.ticket) {
@@ -82,6 +91,7 @@ export default function RaiseTicket() {
     setProofDriveLink('');
     setError('');
     setCreatedTicket(null);
+    clientRequestIdRef.current = createClientRequestId();
   };
 
   return (

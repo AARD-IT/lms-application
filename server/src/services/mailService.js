@@ -211,13 +211,16 @@ async function sendMail({ to, subject, text, html }) {
   }
 
   try {
+    let messageId = '';
     if (config.kind === 'resend') {
-      await resendPost(config.apiKey, '/emails', resendMessage(config, { to, subject, text, html }));
+      const data = await resendPost(config.apiKey, '/emails', resendMessage(config, { to, subject, text, html }));
+      messageId = data?.id || '';
     } else {
       const transporter = nodemailer.createTransport(config.transport);
-      await transporter.sendMail({ from: config.from, to, subject, text, html });
+      const info = await transporter.sendMail({ from: config.from, to, subject, text, html });
+      messageId = info?.messageId || '';
     }
-    return { sent: true, provider: config.kind };
+    return { sent: true, provider: config.kind, messageId };
   } catch (err) {
     console.error(`[mail] ${config.kind} send failed:`, err.message);
     return { sent: false, provider: config.kind, error: err.message };

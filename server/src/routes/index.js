@@ -415,8 +415,14 @@ router.post('/tickets/:ticketId/reply', requireAuth, ticketController.studentRep
 
 // --- admin support tickets ---
 router.get('/admin/tickets/stats', ...staff, ticketController.getAdminTicketStats);
+router.get('/admin/tickets/assignees', ...staff, ticketController.listTicketAssignees);
+router.post('/admin/tickets/bulk-delete', ...staff, ticketController.bulkDeleteTickets);
+router.delete('/admin/tickets/bulk-delete', ...staff, ticketController.bulkDeleteTickets);
 router.get('/admin/tickets', ...staff, ticketController.listAdminTickets);
 router.get('/admin/tickets/:ticketId', ...staff, ticketController.getTicketById);
+router.put('/admin/tickets/:ticketId', ...staff, ticketController.updateTicket);
+router.patch('/admin/tickets/:ticketId', ...staff, ticketController.updateTicket);
+router.delete('/admin/tickets/:ticketId', ...staff, ticketController.deleteTicket);
 router.patch('/admin/tickets/:ticketId/status', ...staff, ticketController.updateTicketStatus);
 router.post('/admin/tickets/:ticketId/reply', ...staff, ticketController.adminReply);
 
