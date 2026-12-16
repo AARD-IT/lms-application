@@ -634,8 +634,13 @@ export const replyToTicket = (id, payload) => api.post(`/tickets/${id}/reply`, p
 // --- support tickets (admin) ---
 export const getAdminTickets = (params) => api.get('/admin/tickets', { params }).then((r) => r.data);
 export const getAdminTicketStats = () => api.get('/admin/tickets/stats').then((r) => r.data);
+export const getTicketAssignees = () => api.get('/admin/tickets/assignees').then((r) => r.data);
+export const updateAdminTicket = (id, payload) => api.put(`/admin/tickets/${id}`, payload).then((r) => r.data);
+export const deleteAdminTicket = (id) => api.delete(`/admin/tickets/${id}`).then((r) => r.data);
+export const bulkDeleteAdminTickets = (ticketIds) => api.post('/admin/tickets/bulk-delete', { ticketIds }).then((r) => r.data);
 export const updateTicketStatus = (id, payload) => api.patch(`/admin/tickets/${id}/status`, payload).then((r) => r.data);
 export const adminReplyToTicket = (id, payload) => api.post(`/admin/tickets/${id}/reply`, payload).then((r) => r.data);
+export const retryTicketEmails = (id) => api.post(`/admin/tickets/${id}/retry-emails`).then((r) => r.data);
 
 // --- onboarding & personal details ---
 let completeProfileRouteSupported = null;

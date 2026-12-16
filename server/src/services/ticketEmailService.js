@@ -46,16 +46,30 @@ const STATUS_COLORS = {
   closed: '#475569',
 };
 
-/** Resolves the company support recipient dynamically from settings/env. */
-async function resolveSupportEmail() {
-  const { branding, email } = await settingsService.get();
-  return (
-    branding.supportEmail ||
-    process.env.SUPPORT_EMAIL ||
-    process.env.RESEND_FROM ||
-    email.fromEmail ||
-    'support@analyticsavenuerd.in'
-  );
+const REQUIRED_SUPPORT_RECIPIENTS = [
+  'supportteam@analyticsavenue.in',
+  'lavanya.consultant@analyticsavenue.in',
+];
+
+const PRIORITY_LABELS = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  urgent: 'Urgent',
+};
+
+/** Resolves all configured support notification recipients (always includes required addresses). */
+async function resolveSupportNotificationRecipients() {
+  const { email } = await settingsService.get();
+  const configured = Array.isArray(email?.supportNotificationRecipients) ? email.supportNotificationRecipients : [];
+  const envList = String(process.env.SUPPORT_NOTIFICATION_RECIPIENTS || '')
+    .split(/[,\n;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const all = [...REQUIRED_SUPPORT_RECIPIENTS, ...envList, ...configured]
+    .map((addr) => String(addr || '').trim().toLowerCase())
+    .filter((addr) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr));
+  return Array.from(new Set(all));
 }
 
 /**
@@ -166,95 +180,296 @@ async function recordNotificationLog({
 }
 
 /**
- * Email 1: New Ticket Submitted
- * Sent to the configured company support email
+ * Builds the New Support Ticket subject, plain-text, and responsive HTML email body.
  */
-async function sendNewTicketAdminNotification(ticket) {
-  const supportEmail = await resolveSupportEmail();
-  const subject = `New Support Ticket Submitted – [${ticket.ticketId}]`;
+function buildNewTicketEmailPayload(ticket) {
+  const subject = `New Support Ticket Raised – ${ticket.ticketId}`;
   const reviewLink = `${appUrl()}/admin/tickets/${ticket._id}`;
   const submittedTime = formatIST(ticket.createdAt || new Date());
+  const statusLabel = STATUS_LABELS[ticket.status] || ticket.status || 'Open';
+  const priorityLabel = PRIORITY_LABELS[ticket.priority] || 'Medium';
+  const hasProof = Boolean(String(ticket.proofDriveLink || '').trim());
+  const proofDisplay = hasProof ? ticket.proofDriveLink : 'No attachment provided';
 
   const detailsRows = [
     ['Ticket ID', ticket.ticketId],
-    ['Student Name', ticket.studentName],
-    ['Student Email', ticket.studentEmail],
+    ['Learner', ticket.studentName],
+    ['Email', ticket.studentEmail],
+    ...(ticket.studentPhone ? [['Phone', ticket.studentPhone]] : []),
     ['Technology', ticket.technology],
-    ['Submitted On', submittedTime],
+    ...(ticket.issueTitle ? [['Issue Title', ticket.issueTitle]] : []),
+    ['Priority', priorityLabel],
+    ['Status', statusLabel],
+    ['Submitted At', submittedTime],
+    ['Proof Link', proofDisplay],
   ];
 
-  const hasProof = Boolean(String(ticket.proofDriveLink || '').trim());
-
   const text = [
-    `New Support Ticket Submitted – [${ticket.ticketId}]`,
+    'A new support ticket has been submitted through the Analytics Avenue LMS.',
     '',
-    ...detailsRows.map(([lbl, val]) => `${lbl}: ${val}`),
+    'Ticket Details:',
+    `Ticket ID: ${ticket.ticketId}`,
+    `Learner: ${ticket.studentName}`,
+    `Email: ${ticket.studentEmail}`,
+    ...(ticket.studentPhone ? [`Phone: ${ticket.studentPhone}`] : []),
+    `Technology: ${ticket.technology}`,
+    ...(ticket.issueTitle ? [`Issue Title: ${ticket.issueTitle}`] : []),
+    `Description: ${ticket.issueDescription}`,
+    `Priority: ${priorityLabel}`,
+    `Status: ${statusLabel}`,
+    `Submitted At: ${submittedTime}`,
+    `Proof Attachment: ${proofDisplay}`,
     '',
-    'Issue Description:',
-    ticket.issueDescription,
-    '',
-    `Proof (Google Drive): ${hasProof ? ticket.proofDriveLink : 'Not provided'}`,
-    '',
-    `Review Ticket in Admin LMS: ${reviewLink}`,
+    `Please review and respond to this ticket through the Admin Ticket Management dashboard: ${reviewLink}`,
   ].join('\n');
 
   const rowsHtml = detailsRows
-    .map(
-      ([label, val]) => `
+    .map(([label, val]) => {
+      const valueHtml =
+        label === 'Proof Link' && hasProof
+          ? `<a href="${escapeHtml(val)}" target="_blank" style="color:#4361EE;text-decoration:underline;word-break:break-all;">${escapeHtml(val)}</a>`
+          : escapeHtml(val);
+      return `
       <tr>
-        <td style="padding:7px 12px;color:#64748B;font-size:13px;font-weight:500;width:140px;background:#F8FAFC;border:1px solid #E2E8F0;">${escapeHtml(label)}</td>
-        <td style="padding:7px 12px;color:#0F172A;font-size:13px;font-weight:600;border:1px solid #E2E8F0;">${escapeHtml(val)}</td>
-      </tr>`
-    )
+        <td style="padding:8px 12px;color:#64748B;font-size:13px;font-weight:600;width:150px;background:#F8FAFC;border:1px solid #E2E8F0;">${escapeHtml(label)}</td>
+        <td style="padding:8px 12px;color:#0F172A;font-size:13px;font-weight:500;border:1px solid #E2E8F0;">${valueHtml}</td>
+      </tr>`;
+    })
     .join('');
 
-  const proofBlockHtml = hasProof
-    ? `<div style="background:#EFF6FF;border:1px solid #BFDBFE;padding:12px 16px;border-radius:6px;margin-bottom:20px;">
-      <span style="font-size:13px;font-weight:600;color:#1D4ED8;">Attached Proof (Google Drive):</span><br>
-      <a href="${escapeHtml(ticket.proofDriveLink)}" target="_blank" style="color:#2563EB;font-size:13px;word-break:break-all;text-decoration:underline;">
-        ${escapeHtml(ticket.proofDriveLink)}
-      </a>
-    </div>`
-    : '';
-
   const contentHtml = `
-    <p style="font-size:14px;color:#334155;margin:0 0 16px 0;">
-      A student has submitted a new support ticket that requires review.
+    <p style="font-size:14px;color:#334155;margin:0 0 16px 0;line-height:1.5;">
+      A new support ticket has been submitted through the Analytics Avenue LMS and is ready for review.
     </p>
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin-bottom:20px;">
       ${rowsHtml}
     </table>
     <div style="background:#F8FAFC;border-left:4px solid #4361EE;padding:14px 16px;border-radius:4px;margin-bottom:20px;">
-      <h3 style="margin:0 0 8px 0;font-size:13px;font-weight:700;color:#1E293B;text-transform:uppercase;letter-spacing:0.5px;">Issue Description</h3>
+      <h3 style="margin:0 0 8px 0;font-size:13px;font-weight:700;color:#1E293B;text-transform:uppercase;letter-spacing:0.5px;">Full Issue Description</h3>
       <p style="margin:0;font-size:14px;color:#334155;white-space:pre-wrap;line-height:1.5;">${escapeHtml(ticket.issueDescription)}</p>
     </div>
-    ${proofBlockHtml}`;
+    <div style="background:${hasProof ? '#EFF6FF' : '#F8FAFC'};border:1px solid ${hasProof ? '#BFDBFE' : '#E2E8F0'};padding:12px 16px;border-radius:6px;margin-bottom:20px;">
+      <span style="font-size:12px;font-weight:700;color:${hasProof ? '#1D4ED8' : '#475569'};text-transform:uppercase;letter-spacing:0.5px;">Proof Attachment</span><br>
+      ${
+        hasProof
+          ? `<a href="${escapeHtml(ticket.proofDriveLink)}" target="_blank" style="color:#4361EE;font-size:13px;word-break:break-all;text-decoration:underline;">${escapeHtml(ticket.proofDriveLink)}</a>`
+          : `<span style="font-size:13px;color:#64748B;">No attachment provided</span>`
+      }
+    </div>`;
 
   const html = wrapHtmlTemplate({
     title: subject,
-    heading: `New Support Ticket from ${ticket.studentName}`,
-    badgeText: ticket.technology,
-    badgeColor: '#4361EE',
+    heading: `New Support Ticket – ${ticket.ticketId}`,
+    badgeText: `${ticket.technology} · ${priorityLabel}`,
+    badgeColor: ticket.priority === 'urgent' || ticket.priority === 'high' ? '#DC2626' : '#4361EE',
     contentHtml,
-    ctaText: 'Open Ticket in Admin LMS',
+    ctaText: 'Review Ticket in Admin Dashboard',
     ctaLink: reviewLink,
-    footerNote: 'You received this email because you are configured as the support/admin recipient for Analytics Avenue.',
+    footerNote: 'You received this notification because you are a configured support recipient for Analytics Avenue LMS.',
   });
 
-  const res = await mailService.sendMail({ to: supportEmail, subject, text, html });
-  await recordNotificationLog({
-    ticketId: ticket.ticketId,
+  return { subject, text, html };
+}
+
+/**
+ * Delivers one recipient email inside an atomic TicketNotification claim.
+ * Never duplicates an already-sent notification and never throws.
+ */
+async function deliverSupportTicketEmailForRecipient({
+  ticket,
+  recipient,
+  payload,
+  mailSender = mailService.sendMail,
+  isRetry = false,
+}) {
+  const cleanRecipient = String(recipient || '').trim().toLowerCase();
+  const idempotencyKey = `ticket_created:${ticket._id}:${cleanRecipient}`;
+
+  let logDoc = await TicketNotification.findOne({
     ticketObjectId: ticket._id,
     notificationType: 'ticket_created',
-    recipient: supportEmail,
-    recipientRole: 'company_support',
-    subject,
-    deliveryStatus: res.sent ? 'sent' : 'failed',
-    provider: res.provider,
-    errorDetails: res.error,
+    recipient: cleanRecipient,
   });
 
-  return res;
+  if (logDoc) {
+    if (logDoc.deliveryStatus === 'sent' || logDoc.deliveryStatus === 'processing') {
+      return { recipient: cleanRecipient, skippedDuplicate: true, deliveryStatus: logDoc.deliveryStatus };
+    }
+    if (!isRetry && logDoc.deliveryStatus === 'failed') {
+      return { recipient: cleanRecipient, skippedAlreadyFailed: true, deliveryStatus: 'failed' };
+    }
+    const claimed = await TicketNotification.findOneAndUpdate(
+      { _id: logDoc._id, deliveryStatus: 'failed' },
+      { $set: { deliveryStatus: 'processing', lastAttemptAt: new Date() }, $inc: { retryCount: 1 } },
+      { new: true }
+    );
+    if (!claimed) return { recipient: cleanRecipient, skippedDuplicate: true };
+    logDoc = claimed;
+  } else {
+    try {
+      logDoc = await TicketNotification.create({
+        ticketId: ticket.ticketId,
+        ticketObjectId: ticket._id,
+        notificationType: 'ticket_created',
+        recipient: cleanRecipient,
+        recipientRole: 'company_support',
+        subject: payload.subject,
+        deliveryStatus: 'processing',
+        idempotencyKey,
+        lastAttemptAt: new Date(),
+      });
+    } catch (err) {
+      if (err && err.code === 11000) {
+        return { recipient: cleanRecipient, skippedDuplicate: true, deliveryStatus: 'sent' };
+      }
+      throw err;
+    }
+  }
+
+  let res;
+  try {
+    res = await mailSender({
+      to: cleanRecipient,
+      subject: payload.subject,
+      text: payload.text,
+      html: payload.html,
+    });
+  } catch (err) {
+    res = { sent: false, provider: '', error: err?.message || 'Unexpected mail failure' };
+  }
+
+  const now = new Date();
+  if (res?.sent) {
+    await TicketNotification.updateOne(
+      { _id: logDoc._id },
+      {
+        $set: {
+          deliveryStatus: 'sent',
+          provider: res.provider || '',
+          providerMessageId: res.messageId || '',
+          sentAt: now,
+          lastAttemptAt: now,
+          nextRetryAt: null,
+          errorDetails: '',
+        },
+      }
+    );
+    return {
+      recipient: cleanRecipient,
+      sent: true,
+      deliveryStatus: 'sent',
+      provider: res.provider || '',
+      messageId: res.messageId || '',
+    };
+  }
+
+  const retryAttempt = Number(logDoc.retryCount || 0);
+  const nextRetryAt = retryAttempt < (logDoc.maxRetries || 3) ? new Date(now.getTime() + 60 * 1000 * 2 ** retryAttempt) : null;
+
+  await TicketNotification.updateOne(
+    { _id: logDoc._id },
+    {
+      $set: {
+        deliveryStatus: 'failed',
+        provider: res?.provider || '',
+        lastAttemptAt: now,
+        nextRetryAt,
+        errorDetails: String(res?.error || 'Email delivery failed').slice(0, 500),
+      },
+    }
+  );
+  return {
+    recipient: cleanRecipient,
+    sent: false,
+    deliveryStatus: 'failed',
+    provider: res?.provider || '',
+    error: res?.error || 'Email delivery failed',
+  };
+}
+
+/**
+ * Email 1: New Ticket Raised
+ * Sends independently to BOTH support recipients (supportteam@analyticsavenue.in
+ * and lavanya.consultant@analyticsavenue.in) + any additional configured recipients.
+ */
+async function sendNewTicketAdminNotification(ticket, { mailSender = mailService.sendMail, recipientsOverride = null } = {}) {
+  const recipients = Array.isArray(recipientsOverride) && recipientsOverride.length
+    ? Array.from(new Set(recipientsOverride.map((r) => String(r).trim().toLowerCase()).filter(Boolean)))
+    : await resolveSupportNotificationRecipients();
+  const payload = buildNewTicketEmailPayload(ticket);
+  const results = [];
+
+  for (const recipient of recipients) {
+    const outcome = await deliverSupportTicketEmailForRecipient({
+      ticket,
+      recipient,
+      payload,
+      mailSender,
+      isRetry: false,
+    });
+    results.push(outcome);
+  }
+
+  return {
+    ticketId: ticket.ticketId,
+    recipients,
+    results,
+    sent: results.every((r) => r.sent || r.skippedDuplicate),
+  };
+}
+
+/**
+ * Safely retries failed ticket_created notifications without duplicating sent recipients.
+ */
+async function retryFailedTicketNotifications({ ticketObjectId = null, force = false, mailSender = mailService.sendMail } = {}) {
+  const SupportTicket = require('../models/SupportTicket');
+  const now = new Date();
+  const filter = {
+    notificationType: 'ticket_created',
+    deliveryStatus: 'failed',
+    ...(ticketObjectId ? { ticketObjectId } : {}),
+    ...(force ? {} : { retryCount: { $lt: 3 }, $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: now } }] }),
+  };
+
+  const failedLogs = await TicketNotification.find(filter).limit(50).lean();
+  if (!failedLogs.length) return { checked: 0, retried: 0, sent: 0, failed: 0, results: [] };
+
+  const ticketIds = Array.from(new Set(failedLogs.map((l) => String(l.ticketObjectId)).filter(Boolean)));
+  const tickets = await SupportTicket.find({ _id: { $in: ticketIds } }).lean();
+  const ticketMap = new Map(tickets.map((t) => [String(t._id), t]));
+
+  const results = [];
+  let sent = 0;
+  let failed = 0;
+
+  for (const log of failedLogs) {
+    const ticket = ticketMap.get(String(log.ticketObjectId));
+    if (!ticket) continue;
+    const payload = buildNewTicketEmailPayload(ticket);
+    const out = await deliverSupportTicketEmailForRecipient({
+      ticket,
+      recipient: log.recipient,
+      payload,
+      mailSender,
+      isRetry: true,
+    });
+    results.push(out);
+    if (out.sent) sent += 1;
+    else if (!out.skippedDuplicate) failed += 1;
+  }
+
+  return { checked: failedLogs.length, retried: results.length, sent, failed, results };
+}
+
+let retryLoopTimer = null;
+function startTicketRetryLoop() {
+  if (retryLoopTimer) return;
+  retryLoopTimer = setInterval(() => {
+    retryFailedTicketNotifications().catch((err) =>
+      console.error('[TicketEmail] Retry sweep error:', err?.message || err)
+    );
+  }, 60 * 1000);
+  if (typeof retryLoopTimer.unref === 'function') retryLoopTimer.unref();
 }
 
 /**
@@ -433,7 +648,12 @@ async function sendStatusUpdateNotification(ticket, newStatus, note = '') {
 }
 
 module.exports = {
+  REQUIRED_SUPPORT_RECIPIENTS,
+  resolveSupportNotificationRecipients,
+  buildNewTicketEmailPayload,
   sendNewTicketAdminNotification,
+  retryFailedTicketNotifications,
+  startTicketRetryLoop,
   sendAdminReplyNotification,
   sendStatusUpdateNotification,
   STATUS_LABELS,

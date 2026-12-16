@@ -13,6 +13,28 @@ const { checkUrl, extractSpreadsheetId, checkAppsScriptUrl } = require('../utils
  * so it can never be stale for longer than one write.
  */
 
+const REQUIRED_SUPPORT_RECIPIENTS = [
+  'supportteam@analyticsavenue.in',
+  'lavanya.consultant@analyticsavenue.in',
+];
+
+function normalizeSupportRecipients(list) {
+  const incoming = Array.isArray(list)
+    ? list
+    : String(list || '')
+        .split(/[,\n;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+  const envExtra = String(process.env.SUPPORT_NOTIFICATION_RECIPIENTS || '')
+    .split(/[,\n;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const merged = [...REQUIRED_SUPPORT_RECIPIENTS, ...envExtra, ...incoming]
+    .map((e) => String(e || '').trim().toLowerCase())
+    .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+  return Array.from(new Set(merged));
+}
+
 const KEY = 'platform';
 
 /** Every setting and its default. A stored document is merged over this. */
@@ -106,6 +128,7 @@ const DEFAULTS = {
     // notify learners") — a separate channel from the in-app bell, so it
     // reaches learners who are signed out.
     taskEmails: true,
+    supportNotificationRecipients: [...REQUIRED_SUPPORT_RECIPIENTS],
   },
   notifications: {
     admin: {
@@ -215,6 +238,9 @@ function coerce(defaultValue, value) {
   if (typeof defaultValue === 'number') {
     const n = Number(value);
     return Number.isFinite(n) ? n : undefined;
+  }
+  if (Array.isArray(defaultValue)) {
+    return normalizeSupportRecipients(value);
   }
   if (typeof defaultValue === 'string') return String(value ?? '').trim().slice(0, 2000);
   return undefined;
@@ -327,6 +353,7 @@ async function update(patch, userId) {
 
   const next = ensureDefaultPin(merge(DEFAULTS, merge(current, clean)));
   next.learning = clampLearning(next.learning);
+  next.email.supportNotificationRecipients = normalizeSupportRecipients(next.email.supportNotificationRecipients);
   if (!['manual', 'razorpay'].includes(next.payments.gateway)) next.payments.gateway = 'manual';
   if (!['', 'resend', 'smtp'].includes(next.email.provider)) next.email.provider = '';
   if (clean.email?.resendApiKey && !/^re_[A-Za-z0-9_-]+$/.test(clean.email.resendApiKey)) {

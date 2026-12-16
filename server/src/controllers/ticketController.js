@@ -1,8 +1,11 @@
 const SupportTicket = require('../models/SupportTicket');
+const TicketNotification = require('../models/TicketNotification');
+const User = require('../models/User');
 const {
   sendNewTicketAdminNotification,
   sendAdminReplyNotification,
   sendStatusUpdateNotification,
+  retryFailedTicketNotifications,
   STATUS_LABELS,
 } = require('../services/ticketEmailService');
 const { notifyAdmins, notifyUser } = require('../services/notificationService');
@@ -10,7 +13,28 @@ const activity = require('../services/activityService');
 
 const GOOGLE_DRIVE_REGEX = /https?:\/\/(drive|docs)\.google\.com\/[^\s]+/i;
 
+const PRIORITY_LABELS = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  urgent: 'Urgent',
+};
+
 const escapeRegex = (val) => String(val || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Strips internal admin-only fields before returning a ticket to a learner. */
+function sanitizeTicketForStudent(doc) {
+  if (!doc) return doc;
+  const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+  delete obj.internalRemarks;
+  delete obj.editHistory;
+  return obj;
+}
+
+function formatUserLabel(user) {
+  if (!user) return 'Unassigned';
+  return user.email ? `${user.name} (${user.email})` : user.name || 'Unassigned';
+}
 
 /* ------------------------------------------------------------- STUDENT APIs */
 
@@ -20,7 +44,21 @@ const escapeRegex = (val) => String(val || '').replace(/[.*+?^${}()|[\]\\]/g, '\
  */
 async function createTicket(req, res, next) {
   try {
-    const { technology, issueDescription, proofDriveLink } = req.body || {};
+    const { technology, issueDescription, proofDriveLink, issueTitle = '', priority = 'medium', clientRequestId = '' } = req.body || {};
+
+    // Idempotency guard for repeated / retried submissions of the same clientRequestId
+    const cleanReqId = String(clientRequestId || '').trim().slice(0, 120);
+      if (cleanReqId) {
+        const existing = await SupportTicket.findOne({ studentId: req.user._id, clientRequestId: cleanReqId });
+        if (existing) {
+          return res.status(200).json({
+            success: true,
+            duplicatePrevented: true,
+            message: `Support ticket ${existing.ticketId} created successfully.`,
+            ticket: sanitizeTicketForStudent(existing),
+          });
+        }
+      }
 
     // Validation
     if (!technology || !SupportTicket.TECHNOLOGIES.includes(technology)) {
@@ -43,41 +81,76 @@ async function createTicket(req, res, next) {
       });
     }
 
-    const ticketId = await SupportTicket.generateTicketId();
+    const cleanPriority = SupportTicket.PRIORITIES.includes(String(priority).toLowerCase())
+      ? String(priority).toLowerCase()
+      : 'medium';
 
-    const ticket = new SupportTicket({
-      ticketId,
-      studentId: req.user._id,
-      studentName: req.user.name,
-      studentEmail: req.user.email,
-      technology,
-      issueDescription: cleanDesc,
-      proofDriveLink: cleanLink,
-      status: 'open',
-      lastActivityAt: new Date(),
-      messages: [
-        {
-          senderId: req.user._id,
-          senderRole: 'student',
-          senderName: req.user.name,
-          message: cleanDesc,
-          createdAt: new Date(),
-        },
-      ],
-      statusHistory: [
-        {
-          status: 'open',
-          changedBy: req.user._id,
-          changerName: req.user.name,
-          note: 'Ticket opened by student',
-          changedAt: new Date(),
-        },
-      ],
-    });
+    let ticketId = await SupportTicket.generateTicketId();
 
-    await ticket.save();
+    const buildTicketDoc = (nextTicketId) =>
+      new SupportTicket({
+        ticketId: nextTicketId,
+        studentId: req.user._id,
+        studentName: req.user.name,
+        studentEmail: req.user.email,
+        studentPhone: String(req.user.phone || '').trim(),
+        technology,
+        issueTitle: String(issueTitle || '').trim().slice(0, 180),
+        issueDescription: cleanDesc,
+        proofDriveLink: cleanLink,
+        priority: cleanPriority,
+        status: 'open',
+        clientRequestId: cleanReqId,
+        lastActivityAt: new Date(),
+        messages: [
+          {
+            senderId: req.user._id,
+            senderRole: 'student',
+            senderName: req.user.name,
+            message: cleanDesc,
+            createdAt: new Date(),
+          },
+        ],
+        statusHistory: [
+          {
+            status: 'open',
+            changedBy: req.user._id,
+            changerName: req.user.name,
+            note: 'Ticket opened by student',
+            changedAt: new Date(),
+          },
+        ],
+      });
 
-    // Fire notifications asynchronously without delaying response
+    let ticket = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        ticket = buildTicketDoc(ticketId);
+        await ticket.save();
+        break;
+      } catch (saveErr) {
+        if (saveErr && saveErr.code === 11000) {
+          if (cleanReqId && saveErr.keyPattern?.clientRequestId) {
+            const existing = await SupportTicket.findOne({ studentId: req.user._id, clientRequestId: cleanReqId });
+            if (existing) {
+              return res.status(200).json({
+                success: true,
+                duplicatePrevented: true,
+                message: `Support ticket ${existing.ticketId} created successfully.`,
+                ticket: sanitizeTicketForStudent(existing),
+              });
+            }
+          }
+          if (saveErr.keyPattern?.ticketId && attempt < 2) {
+            ticketId = await SupportTicket.generateTicketId();
+            continue;
+          }
+        }
+        throw saveErr;
+      }
+    }
+
+    // Send admin support emails & real-time bell notifications ONLY after ticket is persisted
     sendNewTicketAdminNotification(ticket).catch((err) =>
       console.error('[TicketEmail] Failed to send new ticket admin email:', err.message)
     );
@@ -102,7 +175,7 @@ async function createTicket(req, res, next) {
     res.status(201).json({
       success: true,
       message: `Support ticket ${ticketId} created successfully.`,
-      ticket,
+      ticket: sanitizeTicketForStudent(ticket),
     });
   } catch (err) {
     next(err);
@@ -138,7 +211,7 @@ async function getMyTickets(req, res, next) {
     res.json({
       success: true,
       count: tickets.length,
-      tickets,
+      tickets: tickets.map(sanitizeTicketForStudent),
     });
   } catch (err) {
     next(err);
@@ -159,7 +232,7 @@ async function getTicketById(req, res, next) {
     const filter = isObjectId ? { _id: targetId } : { ticketId: targetId };
 
     const ticket = await SupportTicket.findOne(filter)
-      .populate('assignedAdminId', 'name email role')
+      .populate('assignedAdminId', 'name email role adminRole')
       .lean();
 
     if (!ticket) {
@@ -171,7 +244,23 @@ async function getTicketById(req, res, next) {
       return res.status(403).json({ error: 'You are not authorized to view this ticket.' });
     }
 
-    res.json({ success: true, ticket });
+    let emailNotifications = [];
+    if (req.user.role === 'admin') {
+      emailNotifications = await TicketNotification.find({ ticketObjectId: ticket._id })
+        .sort({ createdAt: -1 })
+        .lean();
+    }
+
+    const ticketPayload =
+      req.user.role === 'admin'
+        ? { ...ticket, emailNotifications }
+        : sanitizeTicketForStudent(ticket);
+
+    res.json({
+      success: true,
+      ticket: ticketPayload,
+      ...(req.user.role === 'admin' ? { emailNotifications } : {}),
+    });
   } catch (err) {
     next(err);
   }
@@ -248,7 +337,7 @@ async function studentReply(req, res, next) {
     res.json({
       success: true,
       message: 'Reply sent successfully.',
-      ticket,
+      ticket: sanitizeTicketForStudent(ticket),
     });
   } catch (err) {
     next(err);
@@ -263,7 +352,7 @@ async function studentReply(req, res, next) {
  */
 async function listAdminTickets(req, res, next) {
   try {
-    const { status, technology, search, from, to, page = 1, limit = 50 } = req.query || {};
+    const { status, technology, priority, search, from, to, page = 1, limit = 50 } = req.query || {};
     const filter = {};
 
     if (status && status !== 'all' && SupportTicket.STATUSES.includes(status)) {
@@ -272,6 +361,10 @@ async function listAdminTickets(req, res, next) {
 
     if (technology && technology !== 'all' && SupportTicket.TECHNOLOGIES.includes(technology)) {
       filter.technology = technology;
+    }
+
+    if (priority && priority !== 'all' && SupportTicket.PRIORITIES.includes(priority)) {
+      filter.priority = priority;
     }
 
     if (from || to) {
@@ -299,6 +392,7 @@ async function listAdminTickets(req, res, next) {
         { studentName: pattern },
         { studentEmail: pattern },
         { technology: pattern },
+        { issueTitle: pattern },
         { issueDescription: pattern },
       ];
     }
@@ -306,7 +400,7 @@ async function listAdminTickets(req, res, next) {
     const skip = (Math.max(1, Number(page)) - 1) * Number(limit);
     const [tickets, total] = await Promise.all([
       SupportTicket.find(filter)
-        .populate('assignedAdminId', 'name email')
+        .populate('assignedAdminId', 'name email adminRole')
         .sort({ lastActivityAt: -1, createdAt: -1 })
         .skip(skip)
         .limit(Number(limit))
@@ -320,6 +414,237 @@ async function listAdminTickets(req, res, next) {
       page: Number(page),
       limit: Number(limit),
       tickets,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/admin/tickets/assignees
+ * Lists active support/admin staff available for ticket assignment.
+ */
+async function listTicketAssignees(req, res, next) {
+  try {
+    const assignees = await User.find({ role: 'admin', status: { $ne: 'deleted' } })
+      .select('name email adminRole')
+      .sort({ name: 1 })
+      .lean();
+    res.json({ success: true, assignees });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * PUT/PATCH /api/admin/tickets/:ticketId
+ * Admin edits ticket fields (title, description, category, priority, status, assignee, remarks, proof link)
+ * while preserving ticketId, original learner identity/ownership, and full audit history.
+ */
+async function updateTicket(req, res, next) {
+  try {
+    if (req.user?.role !== 'admin') {
+      return res.status(403).json({ error: 'Only authorized admins can edit tickets.' });
+    }
+
+    const targetId = req.params.ticketId || req.params.id;
+    const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
+    const filter = isObjectId ? { _id: targetId } : { ticketId: targetId };
+
+    const ticket = await SupportTicket.findOne(filter).populate('assignedAdminId', 'name email');
+    if (!ticket) {
+      return res.status(404).json({ error: 'Ticket not found' });
+    }
+
+    const body = req.body || {};
+    const now = new Date();
+    const auditEntries = [];
+    const recordChange = (field, fieldLabel, previousValue, newValue) => {
+      auditEntries.push({
+        field,
+        fieldLabel,
+        previousValue: String(previousValue ?? ''),
+        newValue: String(newValue ?? ''),
+        editedBy: req.user._id,
+        editorName: req.user.name,
+        editedAt: now,
+      });
+    };
+
+    if (body.issueTitle !== undefined) {
+      const nextTitle = String(body.issueTitle || '').trim().slice(0, 180);
+      const prevTitle = String(ticket.issueTitle || '').trim();
+      if (nextTitle !== prevTitle) {
+        recordChange('issueTitle', 'Ticket Title', prevTitle || '—', nextTitle || '—');
+        ticket.issueTitle = nextTitle;
+      }
+    }
+
+    if (body.issueDescription !== undefined) {
+      const nextDesc = String(body.issueDescription || '').trim();
+      if (!nextDesc || nextDesc.length < 10) {
+        return res.status(400).json({ error: 'Issue description must be at least 10 characters.' });
+      }
+      const prevDesc = String(ticket.issueDescription || '').trim();
+      if (nextDesc !== prevDesc) {
+        recordChange('issueDescription', 'Issue Description', prevDesc, nextDesc);
+        ticket.issueDescription = nextDesc;
+      }
+    }
+
+    if (body.technology !== undefined) {
+      const nextTech = String(body.technology || '').trim();
+      if (!SupportTicket.TECHNOLOGIES.includes(nextTech)) {
+        return res.status(400).json({
+          error: `Please select a valid technology: ${SupportTicket.TECHNOLOGIES.join(', ')}`,
+        });
+      }
+      if (nextTech !== ticket.technology) {
+        recordChange('technology', 'Technology / Category', ticket.technology, nextTech);
+        ticket.technology = nextTech;
+      }
+    }
+
+    if (body.priority !== undefined) {
+      const nextPriority = String(body.priority || '').trim().toLowerCase();
+      if (!SupportTicket.PRIORITIES.includes(nextPriority)) {
+        return res.status(400).json({
+          error: `Invalid priority. Choose one of: ${SupportTicket.PRIORITIES.join(', ')}`,
+        });
+      }
+      if (nextPriority !== ticket.priority) {
+        recordChange(
+          'priority',
+          'Priority',
+          PRIORITY_LABELS[ticket.priority] || ticket.priority,
+          PRIORITY_LABELS[nextPriority] || nextPriority
+        );
+        ticket.priority = nextPriority;
+      }
+    }
+
+    if (body.proofDriveLink !== undefined) {
+      const nextLink = body.proofDriveLink === null ? '' : String(body.proofDriveLink).trim();
+      if (nextLink && !GOOGLE_DRIVE_REGEX.test(nextLink)) {
+        return res.status(400).json({ error: 'Please provide a valid Google Drive or Google Docs URL.' });
+      }
+      const prevLink = String(ticket.proofDriveLink || '').trim();
+      if (nextLink !== prevLink) {
+        recordChange('proofDriveLink', 'Proof Link', prevLink || 'None', nextLink || 'None');
+        ticket.proofDriveLink = nextLink;
+      }
+    }
+
+    if (body.internalRemarks !== undefined) {
+      const nextRemarks = body.internalRemarks === null ? '' : String(body.internalRemarks).trim().slice(0, 2000);
+      const prevRemarks = String(ticket.internalRemarks || '').trim();
+      if (nextRemarks !== prevRemarks) {
+        recordChange('internalRemarks', 'Internal Admin Remarks', prevRemarks || 'None', nextRemarks || 'None');
+        ticket.internalRemarks = nextRemarks;
+      }
+    }
+
+    if (body.assignedAdminId !== undefined) {
+      const rawAssigneeId = body.assignedAdminId === null ? '' : String(body.assignedAdminId).trim();
+      const prevAssigneeObj =
+        ticket.assignedAdminId && typeof ticket.assignedAdminId === 'object' ? ticket.assignedAdminId : null;
+      const prevAssigneeId = prevAssigneeObj ? String(prevAssigneeObj._id) : ticket.assignedAdminId ? String(ticket.assignedAdminId) : '';
+
+      if (rawAssigneeId !== prevAssigneeId) {
+        if (!rawAssigneeId) {
+          recordChange('assignedAdminId', 'Assigned Support Member', formatUserLabel(prevAssigneeObj), 'Unassigned');
+          ticket.assignedAdminId = undefined;
+        } else {
+          if (!/^[0-9a-fA-F]{24}$/.test(rawAssigneeId)) {
+            return res.status(400).json({ error: 'Invalid support team member identifier.' });
+          }
+          const assignee = await User.findOne({ _id: rawAssigneeId, role: 'admin', status: { $ne: 'deleted' } })
+            .select('name email')
+            .lean();
+          if (!assignee) {
+            return res.status(400).json({ error: 'Selected support team member is not an active admin account.' });
+          }
+          recordChange(
+            'assignedAdminId',
+            'Assigned Support Member',
+            formatUserLabel(prevAssigneeObj),
+            formatUserLabel(assignee)
+          );
+          ticket.assignedAdminId = assignee._id;
+        }
+      }
+    }
+
+    const prevStatus = ticket.status;
+    let statusChanged = false;
+    if (body.status !== undefined) {
+      const nextStatus = String(body.status || '').trim();
+      if (!SupportTicket.STATUSES.includes(nextStatus)) {
+        return res.status(400).json({
+          error: `Invalid status. Choose one of: ${SupportTicket.STATUSES.join(', ')}`,
+        });
+      }
+      if (nextStatus !== prevStatus) {
+        statusChanged = true;
+        recordChange(
+          'status',
+          'Status',
+          STATUS_LABELS[prevStatus] || prevStatus,
+          STATUS_LABELS[nextStatus] || nextStatus
+        );
+        ticket.status = nextStatus;
+        ticket.statusHistory.push({
+          status: nextStatus,
+          changedBy: req.user._id,
+          changerName: req.user.name,
+          note:
+            String(body.statusNote || '').trim() ||
+            `Status updated from ${STATUS_LABELS[prevStatus] || prevStatus} to ${STATUS_LABELS[nextStatus] || nextStatus}`,
+          changedAt: now,
+        });
+      }
+    }
+
+    if (auditEntries.length > 0) {
+      ticket.editHistory.push(...auditEntries);
+      ticket.lastActivityAt = now;
+      await ticket.save();
+
+      await activity.log(req, {
+        category: 'support',
+        action: 'ticket.updated',
+        actorType: 'admin',
+        activityGroup: 'admin',
+        summary: `Updated ticket ${ticket.ticketId}: ${auditEntries.map((e) => e.fieldLabel).join(', ')}`,
+        entityType: 'ticket',
+        entityId: ticket._id,
+      });
+
+      if (statusChanged) {
+        const statusNote = String(body.statusNote || '').trim();
+        sendStatusUpdateNotification(ticket, ticket.status, statusNote).catch((err) =>
+          console.error('[TicketEmail] Failed to send status update email:', err.message)
+        );
+        notifyUser(ticket.studentId, {
+          type: 'support_ticket',
+          title: `Ticket Status Updated: ${STATUS_LABELS[ticket.status] || ticket.status}`,
+          message: `Your ticket ${ticket.ticketId} status has been updated to "${STATUS_LABELS[ticket.status] || ticket.status}".`,
+          link: `/my-tickets/${ticket._id}`,
+        }).catch((err) => console.error('[TicketNotify] Failed to notify student of status:', err.message));
+      }
+    }
+
+    const [updatedTicket, emailNotifications] = await Promise.all([
+      SupportTicket.findById(ticket._id).populate('assignedAdminId', 'name email role adminRole').lean(),
+      TicketNotification.find({ ticketObjectId: ticket._id }).sort({ createdAt: -1 }).lean(),
+    ]);
+
+    res.json({
+      success: true,
+      unchanged: auditEntries.length === 0,
+      changedFields: auditEntries.map((e) => e.field),
+      message: auditEntries.length === 0 ? 'No changes detected.' : `Ticket ${ticket.ticketId} updated successfully.`,
+      ticket: { ...updatedTicket, emailNotifications },
     });
   } catch (err) {
     next(err);
@@ -387,6 +712,17 @@ async function updateTicketStatus(req, res, next) {
     }
 
     const prevStatus = ticket.status;
+    if (status !== prevStatus) {
+      ticket.editHistory.push({
+        field: 'status',
+        fieldLabel: 'Status',
+        previousValue: STATUS_LABELS[prevStatus] || prevStatus,
+        newValue: STATUS_LABELS[status] || status,
+        editedBy: req.user._id,
+        editorName: req.user.name,
+        editedAt: new Date(),
+      });
+    }
     ticket.status = status;
     ticket.assignedAdminId = req.user._id;
     ticket.lastActivityAt = new Date();
@@ -413,10 +749,17 @@ async function updateTicketStatus(req, res, next) {
       link: `/my-tickets/${ticket._id}`,
     }).catch((err) => console.error('[TicketNotify] Failed to notify student of status:', err.message));
 
+    const populatedTicket = await SupportTicket.findById(ticket._id)
+      .populate('assignedAdminId', 'name email role adminRole')
+      .lean();
+    const emailNotifications = await TicketNotification.find({ ticketObjectId: ticket._id })
+      .sort({ createdAt: -1 })
+      .lean();
+
     res.json({
       success: true,
       message: `Status updated to ${STATUS_LABELS[status] || status}.`,
-      ticket,
+      ticket: { ...populatedTicket, emailNotifications },
     });
   } catch (err) {
     next(err);
@@ -482,10 +825,147 @@ async function adminReply(req, res, next) {
       link: `/my-tickets/${ticket._id}`,
     }).catch((err) => console.error('[TicketNotify] Failed to notify student of admin reply:', err.message));
 
+    const populatedTicket = await SupportTicket.findById(ticket._id)
+      .populate('assignedAdminId', 'name email role adminRole')
+      .lean();
+    const emailNotifications = await TicketNotification.find({ ticketObjectId: ticket._id })
+      .sort({ createdAt: -1 })
+      .lean();
+
     res.json({
       success: true,
       message: 'Reply sent successfully.',
-      ticket,
+      ticket: { ...populatedTicket, emailNotifications },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/admin/tickets/:ticketId/retry-emails
+ * Admin manually retries failed ticket_created notifications for a ticket.
+ */
+async function retryTicketEmails(req, res, next) {
+  try {
+    const targetId = req.params.ticketId || req.params.id;
+    const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
+    const ticket = await SupportTicket.findOne(isObjectId ? { _id: targetId } : { ticketId: targetId }).lean();
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+
+    const retrySummary = await retryFailedTicketNotifications({ ticketObjectId: ticket._id, force: true });
+    // Also ensure any missing required recipients are queued cleanly without duplicating already-sent ones
+    const sendSummary = await sendNewTicketAdminNotification(ticket);
+    const emailNotifications = await TicketNotification.find({ ticketObjectId: ticket._id }).sort({ createdAt: -1 }).lean();
+
+    res.json({ success: true, retrySummary, sendSummary, emailNotifications });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * DELETE /api/admin/tickets/:ticketId
+ * Permanently deletes a single support ticket (admin-only).
+ */
+async function deleteTicket(req, res, next) {
+  try {
+    if (req.user?.role !== 'admin') {
+      return res.status(403).json({ error: 'Only authorized admins can delete tickets.' });
+    }
+
+    const targetId = String(req.params.ticketId || req.params.id || '').trim();
+    const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
+    const isTicketCode = /^AA-TKT-\d+$/i.test(targetId);
+    if (!isObjectId && !isTicketCode) {
+      return res.status(400).json({ error: 'Invalid ticket ID format.' });
+    }
+
+    const existing = await SupportTicket.findOne(isObjectId ? { _id: targetId } : { ticketId: targetId })
+      .select('_id ticketId studentEmail technology')
+      .lean();
+    if (!existing) {
+      return res.status(404).json({ error: 'Ticket not found or has already been deleted.' });
+    }
+
+    await Promise.all([
+      SupportTicket.deleteOne({ _id: existing._id }),
+      TicketNotification.deleteMany({ ticketObjectId: existing._id }),
+    ]);
+
+    await activity.log(req, {
+      category: 'support',
+      action: 'ticket.deleted',
+      actorType: 'admin',
+      activityGroup: 'admin',
+      summary: `Deleted support ticket ${existing.ticketId} (${existing.technology})`,
+      entityType: 'ticket',
+      entityId: existing._id,
+    });
+
+    res.json({
+      success: true,
+      deletedId: String(existing._id),
+      ticketId: existing.ticketId,
+      message: `Ticket ${existing.ticketId} deleted successfully.`,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/admin/tickets/bulk-delete
+ * Permanently deletes multiple selected support tickets (admin-only).
+ */
+async function bulkDeleteTickets(req, res, next) {
+  try {
+    if (req.user?.role !== 'admin') {
+      return res.status(403).json({ error: 'Only authorized admins can delete tickets.' });
+    }
+
+    const rawIds = req.body?.ticketIds;
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      return res.status(400).json({ error: 'Please select at least one ticket to delete.' });
+    }
+    if (rawIds.length > 200) {
+      return res.status(400).json({ error: 'You can delete at most 200 tickets at once.' });
+    }
+
+    const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id || '').trim()).filter(Boolean)));
+    if (uniqueIds.length === 0 || uniqueIds.some((id) => !/^[0-9a-fA-F]{24}$/.test(id))) {
+      return res.status(400).json({ error: 'One or more ticket IDs are invalid.' });
+    }
+
+    const existing = await SupportTicket.find({ _id: { $in: uniqueIds } })
+      .select('_id ticketId')
+      .lean();
+    if (!existing.length) {
+      return res.status(404).json({ error: 'No matching tickets found (they may have already been deleted).' });
+    }
+
+    const existingIds = existing.map((t) => t._id);
+    const deleteResult = await SupportTicket.deleteMany({ _id: { $in: existingIds } });
+    await TicketNotification.deleteMany({ ticketObjectId: { $in: existingIds } });
+
+    const ticketCodeList = existing.map((t) => t.ticketId).slice(0, 10).join(', ');
+    await activity.log(req, {
+      category: 'support',
+      action: 'ticket.bulk_deleted',
+      actorType: 'admin',
+      activityGroup: 'admin',
+      summary: `Bulk deleted ${deleteResult.deletedCount} support ticket(s): ${ticketCodeList}${
+        existing.length > 10 ? '...' : ''
+      }`,
+      entityType: 'ticket',
+    });
+
+    res.json({
+      success: true,
+      deletedCount: deleteResult.deletedCount || existing.length,
+      deletedIds: existingIds.map(String),
+      deletedTicketIds: existing.map((t) => t.ticketId),
+      message: `Deleted ${deleteResult.deletedCount || existing.length} ticket(s) successfully.`,
     });
   } catch (err) {
     next(err);
@@ -498,8 +978,13 @@ module.exports = {
   getTicketById,
   studentReply,
   listAdminTickets,
+  listTicketAssignees,
   getAdminTicketStats,
+  updateTicket,
   updateTicketStatus,
   adminReply,
+  retryTicketEmails,
+  deleteTicket,
+  bulkDeleteTickets,
 };
 

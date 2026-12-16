@@ -10,15 +10,27 @@ const ticketNotificationSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
-    recipient: { type: String, required: true, trim: true },
+    recipient: { type: String, required: true, trim: true, lowercase: true },
     recipientRole: { type: String, enum: ['company_support', 'student', 'admin'], default: 'student' },
     subject: { type: String, default: '' },
-    deliveryStatus: { type: String, enum: ['sent', 'failed'], required: true, index: true },
+    deliveryStatus: { type: String, enum: ['pending', 'processing', 'sent', 'failed'], required: true, index: true },
     provider: { type: String, default: '' },
-    sentAt: { type: Date, default: Date.now },
+    providerMessageId: { type: String, default: '' },
+    idempotencyKey: { type: String, default: '' },
+    retryCount: { type: Number, default: 0 },
+    maxRetries: { type: Number, default: 3 },
+    nextRetryAt: { type: Date, default: null },
+    lastAttemptAt: { type: Date, default: Date.now },
+    sentAt: { type: Date, default: null },
     errorDetails: { type: String, default: '' },
   },
   { timestamps: true }
+);
+
+// Guarantees database-level idempotency so ticket_created emails never duplicate per recipient.
+ticketNotificationSchema.index(
+  { ticketObjectId: 1, notificationType: 1, recipient: 1 },
+  { unique: true, partialFilterExpression: { notificationType: 'ticket_created' } }
 );
 
 module.exports = mongoose.model('TicketNotification', ticketNotificationSchema);
