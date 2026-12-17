@@ -13,7 +13,7 @@ const entitlementService = require('./entitlementService');
 const { notifyUser, notifyAdmins, activeLearnerIds } = require('./notificationService');
 const { syncLearnerProfileToSheets, syncStudentSignupToSheets } = require('./learnerSheetsSyncService');
 const { reconcileVerifiedEnrollmentPayment } = require('./paymentReminderService');
-const { ACTIVATION_STATUS, PAYMENT_STATUS, resolveCategoryByInput } = require('../constants');
+const { ACTIVATION_STATUS, PAYMENT_STATUS, COUPON_PACKAGE_TIERS, resolveCategoryByInput, resolveCouponTierByInput } = require('../constants');
 
 /**
  * The one place course access is granted, and the payment state machine
@@ -754,17 +754,17 @@ async function markPaymentFailed(enrollment, { reason = '', by } = {}) {
 }
 
 /**
- * Computes deduplicated overall & monthly enrolment statistics across all valid
- * LMS enrolment sources regardless of device/PIN activation status:
- *  - Live CourseAccess grants
- *  - Pending or activated DeviceActivation.authorizedCourses (excluding revoked)
- *  - Active UserEntitlement records (coupon / manual / payment)
- *  - Completed course Enrollment records
- *  - Full Access learners across published courses (excluding suspended grants)
+ * Single source of truth classifying all registered non-deleted learners and deduplicating
+ * course/program enrolments across all valid LMS business sources:
+ *  - Active UserEntitlement records (redeemed coupons, verified packages, manual grants)
+ *  - Verified DeviceActivation records (activated, pin_generated, course_authorized, or verified payment)
+ *  - Completed Enrollment records (verified LMS / external payments, excluding pending/failed/cancelled/refunded)
+ *  - Live non-suspended CourseAccess grants
+ *  - User.fullAccess
  *
- * Excludes deleted learners and deduplicates strictly by (studentId, courseId).
+ * Unredeemed coupon attempts and deleted users (`status: 'deleted'`) are never counted.
  */
-async function computeAdminEnrolmentSummary({ monthStart } = {}) {
+async function classifyLearnersEnrolment({ learners = null, monthStart = null, includePerLearner = true } = {}) {
   const now = new Date();
   const resolvedMonthStart =
     monthStart ||
@@ -776,26 +776,30 @@ async function computeAdminEnrolmentSummary({ monthStart } = {}) {
     })();
 
   const learnerFilter = { role: { $ne: 'admin' }, status: { $ne: 'deleted' } };
-  const [learners, courses, grants, enrollments, activations, entitlements] = await Promise.all([
-    User.find(learnerFilter).select('_id fullAccess createdAt').lean(),
-    Course.find().select('_id published').lean(),
-    CourseAccess.find().select('studentId courseId active suspended expiresAt createdAt').lean(),
-    Enrollment.find({ status: 'completed', courseId: { $ne: null } })
-      .select('studentId courseId confirmedAt createdAt')
+  const [resolvedLearners, courses, grants, enrollments, activations, entitlements] = await Promise.all([
+    Array.isArray(learners)
+      ? Promise.resolve(learners)
+      : User.find(learnerFilter).select('_id name status fullAccess fullAccessGrantedAt createdAt').lean(),
+    Course.find().select('_id title published').lean(),
+    CourseAccess.find().select('studentId courseId active suspended source expiresAt createdAt').lean(),
+    Enrollment.find({ status: 'completed' })
+      .select('studentId courseId packageIdentifier packageName programSnapshot paymentSource confirmedAt createdAt')
       .lean(),
     DeviceActivation.find({ status: { $ne: 'revoked' } })
-      .select('studentId authorizedCourses status isActivated paymentVerifiedAt createdAt')
+      .select(
+        'studentId authorizedCourses packageId packageIdentifier packageName pinCategory status paymentStatus isActivated activatedAt paymentVerifiedAt createdAt programBenefitsSnapshot'
+      )
       .lean(),
     UserEntitlement.find({ status: 'active' })
-      .select('studentId courseIds expiresAt grantedAt createdAt')
+      .select('studentId source packageTier packageName packageIdentifier couponCode courseIds expiresAt grantedAt createdAt')
       .lean(),
   ]);
 
-  const validLearnerMap = new Map(learners.map((u) => [String(u._id), u]));
+  const validLearnerMap = new Map(resolvedLearners.map((u) => [String(u._id), u]));
+  const courseTitleById = new Map(courses.map((c) => [String(c._id), c.title]));
   const publishedCourseIds = courses.filter((c) => c.published !== false).map((c) => String(c._id));
   const activationByStudent = new Map(activations.map((a) => [String(a.studentId), a]));
 
-  // Track per-student suspended courses so fullAccess/authorizedCourses respect explicit suspensions
   const suspendedPairs = new Set();
   for (const g of grants) {
     if (g.suspended && g.studentId && g.courseId) {
@@ -803,12 +807,60 @@ async function computeAdminEnrolmentSummary({ monthStart } = {}) {
     }
   }
 
-  // Deduplicate strictly on (studentId, courseId) keeping earliest valid enrolment timestamp
   const pairTimestamps = new Map();
   const enrolledByCourseMap = new Map();
   const learnerEarliestAt = new Map();
+  const learnerMetaMap = new Map();
 
-  const recordEnrolment = (studentId, courseId, timestamp) => {
+  const ensureMeta = (sid) => {
+    if (!learnerMetaMap.has(sid)) {
+      learnerMetaMap.set(sid, {
+        isProgramEnrolled: false,
+        hasLiveAccess: false,
+        programNames: [],
+        programNameSet: new Set(),
+        sources: [],
+        sourceSet: new Set(),
+        enrolledAt: null,
+        courseCount: 0,
+      });
+    }
+    return learnerMetaMap.get(sid);
+  };
+
+  const addProgramInfo = (sid, { programName, source, timestamp, grantsLiveAccess = false } = {}) => {
+    if (!sid || !validLearnerMap.has(sid)) return;
+    const meta = ensureMeta(sid);
+    meta.isProgramEnrolled = true;
+    if (grantsLiveAccess) meta.hasLiveAccess = true;
+
+    const cleanName = String(programName || '').trim();
+    if (cleanName && !meta.programNameSet.has(cleanName)) {
+      meta.programNameSet.add(cleanName);
+      meta.programNames.push(cleanName);
+    }
+
+    const cleanSource = String(source || '').trim();
+    if (cleanSource && !meta.sourceSet.has(cleanSource)) {
+      meta.sourceSet.add(cleanSource);
+      meta.sources.push(cleanSource);
+    }
+
+    const ts = timestamp ? new Date(timestamp) : null;
+    if (ts && !Number.isNaN(ts.getTime())) {
+      if (!meta.enrolledAt || ts < meta.enrolledAt) {
+        meta.enrolledAt = ts;
+      }
+      const prevLearnerTs = learnerEarliestAt.get(sid);
+      if (!prevLearnerTs || ts < prevLearnerTs) {
+        learnerEarliestAt.set(sid, ts);
+      }
+    } else if (!learnerEarliestAt.has(sid)) {
+      learnerEarliestAt.set(sid, null);
+    }
+  };
+
+  const recordCoursePair = (studentId, courseId, timestamp) => {
     const sid = studentId ? String(studentId) : '';
     const cid = courseId ? String(courseId) : '';
     if (!sid || !cid || !validLearnerMap.has(sid)) return;
@@ -830,53 +882,211 @@ async function computeAdminEnrolmentSummary({ monthStart } = {}) {
     }
   };
 
-  for (const g of grants) {
-    if (isGrantLive(g)) {
-      recordEnrolment(g.studentId, g.courseId, g.createdAt);
+  // Track which learners hold a live UserEntitlement so coupon CourseAccess matches entitlement rules
+  const liveCouponStudents = new Set();
+  for (const ent of entitlements) {
+    if (ent.expiresAt && new Date(ent.expiresAt) <= now) continue;
+    const sid = String(ent.studentId);
+    if (!validLearnerMap.has(sid)) continue;
+    if (ent.source === 'coupon') liveCouponStudents.add(sid);
+
+    const tierDef = ent.packageTier ? resolveCouponTierByInput(ent.packageTier) : null;
+    const pkgLabel = tierDef?.label || ent.packageName || ent.couponCode || 'Program Package';
+    const srcLabel =
+      ent.source === 'coupon'
+        ? 'Coupon'
+        : ent.source === 'pin'
+        ? 'PIN'
+        : ent.source === 'manual'
+        ? 'Manual'
+        : 'Payment';
+    const ts = ent.grantedAt || ent.createdAt;
+    addProgramInfo(sid, { programName: pkgLabel, source: srcLabel, timestamp: ts, grantsLiveAccess: true });
+
+    for (const cid of ent.courseIds || []) {
+      recordCoursePair(sid, cid, ts);
     }
   }
 
-  for (const e of enrollments) {
-    recordEnrolment(e.studentId, e.courseId, e.confirmedAt || e.createdAt);
-  }
+  for (const act of activations) {
+    const sid = String(act.studentId);
+    if (!validLearnerMap.has(sid)) continue;
+    const pinIsActive = Boolean(act.isActivated || act.status === ACTIVATION_STATUS.ACTIVATED);
+    const hasConfirmedAuth =
+      pinIsActive ||
+      act.paymentStatus === PAYMENT_STATUS.VERIFIED ||
+      [ACTIVATION_STATUS.COURSE_AUTHORIZED, ACTIVATION_STATUS.PIN_GENERATED].includes(act.status);
 
-  for (const a of activations) {
-    if (Array.isArray(a.authorizedCourses)) {
-      const ts = a.paymentVerifiedAt || a.createdAt;
-      for (const cid of a.authorizedCourses) {
-        recordEnrolment(a.studentId, cid, ts);
+    if (!hasConfirmedAuth) continue;
+
+    const catInfo = resolveCategoryByInput(act.pinCategory || act.packageIdentifier || act.packageName);
+    const pkgLabel =
+      act.packageName ||
+      act.programBenefitsSnapshot?.programName ||
+      catInfo?.packageName ||
+      catInfo?.name ||
+      (act.packageIdentifier ? act.packageIdentifier : 'Program Package');
+    const ts = act.paymentVerifiedAt || act.activatedAt || act.createdAt;
+
+    addProgramInfo(sid, {
+      programName: pkgLabel,
+      source: pinIsActive ? 'PIN' : 'Authorized',
+      timestamp: ts,
+      grantsLiveAccess: pinIsActive,
+    });
+
+    if (Array.isArray(act.authorizedCourses)) {
+      for (const cid of act.authorizedCourses) {
+        recordCoursePair(sid, cid, ts);
       }
     }
   }
 
-  for (const ent of entitlements) {
-    if (ent.expiresAt && new Date(ent.expiresAt) <= now) continue;
-    const ts = ent.grantedAt || ent.createdAt;
-    for (const cid of ent.courseIds || []) {
-      recordEnrolment(ent.studentId, cid, ts);
+  for (const e of enrollments) {
+    const sid = String(e.studentId);
+    if (!validLearnerMap.has(sid)) continue;
+    const ts = e.confirmedAt || e.createdAt;
+    const cTitle = e.courseId ? courseTitleById.get(String(e.courseId)) : '';
+    const pkgLabel =
+      e.packageName || e.programSnapshot?.programName || cTitle || e.packageIdentifier || 'Course Enrolment';
+    addProgramInfo(sid, { programName: pkgLabel, source: 'Payment', timestamp: ts, grantsLiveAccess: true });
+
+    if (e.courseId) {
+      recordCoursePair(sid, e.courseId, ts);
+    }
+    if (Array.isArray(e.programSnapshot?.grantCourseIds)) {
+      for (const cid of e.programSnapshot.grantCourseIds) {
+        recordCoursePair(sid, cid, ts);
+      }
     }
   }
 
-  for (const u of learners) {
+  for (const g of grants) {
+    if (!isGrantLive(g)) continue;
+    const sid = String(g.studentId);
+    if (!validLearnerMap.has(sid)) continue;
+
+    if (g.source === 'package') {
+      const act = activationByStudent.get(sid);
+      const pinActive = Boolean(act && (act.isActivated || act.status === ACTIVATION_STATUS.ACTIVATED));
+      recordCoursePair(sid, g.courseId, g.createdAt);
+      if (pinActive) {
+        addProgramInfo(sid, {
+          programName: courseTitleById.get(String(g.courseId)) || 'Program Course',
+          source: 'PIN',
+          timestamp: g.createdAt,
+          grantsLiveAccess: true,
+        });
+      }
+      continue;
+    }
+
+    if (g.source === 'coupon' && !liveCouponStudents.has(sid)) {
+      continue;
+    }
+
+    const cTitle = courseTitleById.get(String(g.courseId)) || 'Course Access';
+    const srcLabel =
+      g.source === 'razorpay' || g.source === 'payment'
+        ? 'Payment'
+        : g.source === 'free'
+        ? 'Free'
+        : g.source === 'coupon'
+        ? 'Coupon'
+        : 'Manual';
+    addProgramInfo(sid, {
+      programName: cTitle,
+      source: srcLabel,
+      timestamp: g.createdAt,
+      grantsLiveAccess: true,
+    });
+    recordCoursePair(sid, g.courseId, g.createdAt);
+  }
+
+  for (const u of resolvedLearners) {
     if (!u.fullAccess) continue;
+    const sid = String(u._id);
+    addProgramInfo(sid, {
+      programName: 'Full LMS Access',
+      source: 'Manual',
+      timestamp: u.fullAccessGrantedAt || u.createdAt,
+      grantsLiveAccess: true,
+    });
     for (const cid of publishedCourseIds) {
-      recordEnrolment(u._id, cid, u.createdAt);
+      recordCoursePair(sid, cid, u.fullAccessGrantedAt || u.createdAt);
     }
   }
 
+  let registeredTotal = 0;
+  let enrolledTotal = 0;
+  let notEnrolledTotal = 0;
   let activatedLearners = 0;
   let pendingActivationLearners = 0;
+  let suspendedTotal = 0;
+  let suspendedEnrolledLearners = 0;
+  let suspendedNotEnrolledLearners = 0;
   let newLearnersThisMonth = 0;
 
-  for (const [sid, firstAt] of learnerEarliestAt.entries()) {
-    if (firstAt && firstAt >= resolvedMonthStart) {
-      newLearnersThisMonth += 1;
-    }
-    const act = activationByStudent.get(sid);
-    if (act && (act.isActivated || act.status === 'activated')) {
-      activatedLearners += 1;
+  const byLearnerId = includePerLearner ? new Map() : null;
+
+  for (const u of resolvedLearners) {
+    const sid = String(u._id);
+    registeredTotal += 1;
+    const isSuspended = u.status === 'suspended';
+    if (isSuspended) suspendedTotal += 1;
+
+    const meta = learnerMetaMap.get(sid);
+    const isProgramEnrolled = Boolean(meta?.isProgramEnrolled);
+    const hasLiveAccess = Boolean(meta?.hasLiveAccess);
+
+    if (isProgramEnrolled) {
+      enrolledTotal += 1;
+      const firstAt = learnerEarliestAt.get(sid);
+      if (firstAt && firstAt >= resolvedMonthStart) {
+        newLearnersThisMonth += 1;
+      }
+      if (isSuspended) {
+        suspendedEnrolledLearners += 1;
+      } else if (hasLiveAccess) {
+        activatedLearners += 1;
+      } else {
+        pendingActivationLearners += 1;
+      }
     } else {
-      pendingActivationLearners += 1;
+      notEnrolledTotal += 1;
+      if (isSuspended) suspendedNotEnrolledLearners += 1;
+    }
+
+    if (byLearnerId) {
+      const lmsAccessStatus = isSuspended
+        ? 'Suspended'
+        : isProgramEnrolled
+        ? hasLiveAccess
+          ? 'Active'
+          : 'Pending Activation'
+        : 'Not Enrolled';
+      const enrolmentCategory = isProgramEnrolled
+        ? isSuspended
+          ? 'suspended_enrolled'
+          : hasLiveAccess
+          ? 'activated'
+          : 'pending_activation'
+        : 'not_enrolled';
+
+      byLearnerId.set(sid, {
+        isProgramEnrolled,
+        hasLiveAccess: !isSuspended && hasLiveAccess,
+        isActivatedLearner: isProgramEnrolled && !isSuspended && hasLiveAccess,
+        isPendingActivation: isProgramEnrolled && !isSuspended && !hasLiveAccess,
+        isNotEnrolled: !isProgramEnrolled,
+        isSuspended,
+        enrolmentCategory,
+        lmsAccessStatus,
+        programName: meta?.programNames?.[0] || '',
+        programNames: meta?.programNames || [],
+        enrolledAt: meta?.enrolledAt || null,
+        sources: meta?.sources || [],
+      });
     }
   }
 
@@ -888,7 +1098,13 @@ async function computeAdminEnrolmentSummary({ monthStart } = {}) {
   }
 
   return {
-    totalLearners: learnerEarliestAt.size,
+    registeredTotal,
+    enrolledTotal,
+    notEnrolledTotal,
+    suspendedTotal,
+    suspendedEnrolledLearners,
+    suspendedNotEnrolledLearners,
+    totalLearners: enrolledTotal,
     totalCourseEnrolments: pairTimestamps.size,
     newLearnersThisMonth,
     monthCourseEnrolments,
@@ -897,6 +1113,30 @@ async function computeAdminEnrolmentSummary({ monthStart } = {}) {
     enrolledByCourse: new Map(
       Array.from(enrolledByCourseMap.entries()).map(([cid, set]) => [cid, set.size])
     ),
+    byLearnerId,
+  };
+}
+
+/**
+ * Computes deduplicated overall & monthly enrolment statistics across all valid
+ * LMS enrolment sources regardless of device/PIN activation status.
+ */
+async function computeAdminEnrolmentSummary({ monthStart } = {}) {
+  const result = await classifyLearnersEnrolment({ monthStart, includePerLearner: false });
+  return {
+    registeredTotal: result.registeredTotal,
+    enrolledTotal: result.enrolledTotal,
+    notEnrolledTotal: result.notEnrolledTotal,
+    suspendedTotal: result.suspendedTotal,
+    suspendedEnrolledLearners: result.suspendedEnrolledLearners,
+    suspendedNotEnrolledLearners: result.suspendedNotEnrolledLearners,
+    totalLearners: result.totalLearners,
+    totalCourseEnrolments: result.totalCourseEnrolments,
+    newLearnersThisMonth: result.newLearnersThisMonth,
+    monthCourseEnrolments: result.monthCourseEnrolments,
+    activatedLearners: result.activatedLearners,
+    pendingActivationLearners: result.pendingActivationLearners,
+    enrolledByCourse: result.enrolledByCourse,
   };
 }
 
@@ -910,6 +1150,7 @@ module.exports = {
   revokeCourseAccess,
   markPaymentSuccessful,
   markPaymentFailed,
+  classifyLearnersEnrolment,
   computeAdminEnrolmentSummary,
   rupees,
 };

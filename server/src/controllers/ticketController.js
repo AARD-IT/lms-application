@@ -605,6 +605,7 @@ async function updateTicket(req, res, next) {
       }
     }
 
+    let emailNotification = { attempted: false };
     if (auditEntries.length > 0) {
       ticket.editHistory.push(...auditEntries);
       ticket.lastActivityAt = now;
@@ -622,9 +623,15 @@ async function updateTicket(req, res, next) {
 
       if (statusChanged) {
         const statusNote = String(body.statusNote || '').trim();
-        sendStatusUpdateNotification(ticket, ticket.status, statusNote).catch((err) =>
-          console.error('[TicketEmail] Failed to send status update email:', err.message)
-        );
+        try {
+          emailNotification = await sendStatusUpdateNotification(ticket, ticket.status, statusNote, {
+            prevStatus,
+            idempotencyKey: body.clientRequestId ? `edit-status:${body.clientRequestId}` : '',
+          });
+        } catch (emailErr) {
+          console.error('[TicketEmail] Failed to send status update email:', emailErr.message);
+          emailNotification = { attempted: true, sent: false, error: emailErr?.message || 'Email delivery failed' };
+        }
         notifyUser(ticket.studentId, {
           type: 'support_ticket',
           title: `Ticket Status Updated: ${STATUS_LABELS[ticket.status] || ticket.status}`,
@@ -644,6 +651,7 @@ async function updateTicket(req, res, next) {
       unchanged: auditEntries.length === 0,
       changedFields: auditEntries.map((e) => e.field),
       message: auditEntries.length === 0 ? 'No changes detected.' : `Ticket ${ticket.ticketId} updated successfully.`,
+      emailNotification,
       ticket: { ...updatedTicket, emailNotifications },
     });
   } catch (err) {
@@ -695,7 +703,7 @@ async function getAdminTicketStats(req, res, next) {
 async function updateTicketStatus(req, res, next) {
   try {
     const targetId = req.params.ticketId || req.params.id;
-    const { status, note } = req.body || {};
+    const { status, note, clientRequestId = '' } = req.body || {};
 
     if (!status || !SupportTicket.STATUSES.includes(status)) {
       return res.status(400).json({
@@ -712,35 +720,65 @@ async function updateTicketStatus(req, res, next) {
     }
 
     const prevStatus = ticket.status;
-    if (status !== prevStatus) {
-      ticket.editHistory.push({
-        field: 'status',
-        fieldLabel: 'Status',
-        previousValue: STATUS_LABELS[prevStatus] || prevStatus,
-        newValue: STATUS_LABELS[status] || status,
-        editedBy: req.user._id,
-        editorName: req.user.name,
-        editedAt: new Date(),
+    if (status === prevStatus) {
+      const [populatedTicket, emailNotifications] = await Promise.all([
+        SupportTicket.findById(ticket._id).populate('assignedAdminId', 'name email role adminRole').lean(),
+        TicketNotification.find({ ticketObjectId: ticket._id }).sort({ createdAt: -1 }).lean(),
+      ]);
+      return res.json({
+        success: true,
+        unchanged: true,
+        message: `Ticket status is already ${STATUS_LABELS[status] || status}.`,
+        emailNotification: { attempted: false, skippedUnchanged: true, sent: false },
+        ticket: { ...populatedTicket, emailNotifications },
       });
     }
+
+    const now = new Date();
+    ticket.editHistory.push({
+      field: 'status',
+      fieldLabel: 'Status',
+      previousValue: STATUS_LABELS[prevStatus] || prevStatus,
+      newValue: STATUS_LABELS[status] || status,
+      editedBy: req.user._id,
+      editorName: req.user.name,
+      editedAt: now,
+    });
     ticket.status = status;
     ticket.assignedAdminId = req.user._id;
-    ticket.lastActivityAt = new Date();
+    ticket.lastActivityAt = now;
 
     ticket.statusHistory.push({
       status,
       changedBy: req.user._id,
       changerName: req.user.name,
       note: note || `Status updated from ${STATUS_LABELS[prevStatus] || prevStatus} to ${STATUS_LABELS[status] || status}`,
-      changedAt: new Date(),
+      changedAt: now,
     });
 
     await ticket.save();
 
-    // Trigger email and in-app notifications
-    sendStatusUpdateNotification(ticket, status, note).catch((err) =>
-      console.error('[TicketEmail] Failed to send status update email:', err.message)
-    );
+    await activity.log(req, {
+      category: 'support',
+      action: 'ticket.status_updated',
+      actorType: 'admin',
+      activityGroup: 'admin',
+      summary: `Updated ticket ${ticket.ticketId} status from ${STATUS_LABELS[prevStatus] || prevStatus} to ${STATUS_LABELS[status] || status}`,
+      entityType: 'ticket',
+      entityId: ticket._id,
+    });
+
+    // Send email and in-app notification strictly after DB commit without rolling back on mail failure
+    let emailNotification = { attempted: true, sent: false };
+    try {
+      emailNotification = await sendStatusUpdateNotification(ticket, status, note, {
+        prevStatus,
+        idempotencyKey: clientRequestId ? `status:${String(clientRequestId).trim()}` : '',
+      });
+    } catch (emailErr) {
+      console.error('[TicketEmail] Failed to send status update email:', emailErr.message);
+      emailNotification = { attempted: true, sent: false, error: emailErr?.message || 'Email delivery failed' };
+    }
 
     notifyUser(ticket.studentId, {
       type: 'support_ticket',
@@ -749,16 +787,16 @@ async function updateTicketStatus(req, res, next) {
       link: `/my-tickets/${ticket._id}`,
     }).catch((err) => console.error('[TicketNotify] Failed to notify student of status:', err.message));
 
-    const populatedTicket = await SupportTicket.findById(ticket._id)
-      .populate('assignedAdminId', 'name email role adminRole')
-      .lean();
-    const emailNotifications = await TicketNotification.find({ ticketObjectId: ticket._id })
-      .sort({ createdAt: -1 })
-      .lean();
+    const [populatedTicket, emailNotifications] = await Promise.all([
+      SupportTicket.findById(ticket._id).populate('assignedAdminId', 'name email role adminRole').lean(),
+      TicketNotification.find({ ticketObjectId: ticket._id }).sort({ createdAt: -1 }).lean(),
+    ]);
 
     res.json({
       success: true,
+      unchanged: false,
       message: `Status updated to ${STATUS_LABELS[status] || status}.`,
+      emailNotification,
       ticket: { ...populatedTicket, emailNotifications },
     });
   } catch (err) {
@@ -768,16 +806,22 @@ async function updateTicketStatus(req, res, next) {
 
 /**
  * POST /api/admin/tickets/:id/reply
- * Admin replies to ticket and optionally updates status.
+ * Admin replies to ticket and optionally updates status (sending one consolidated email).
  */
 async function adminReply(req, res, next) {
   try {
     const targetId = req.params.ticketId || req.params.id;
-    const { message, newStatus } = req.body || {};
+    const { message, newStatus, clientRequestId = '' } = req.body || {};
 
     const cleanMsg = String(message || '').trim();
     if (!cleanMsg || cleanMsg.length < 2) {
       return res.status(400).json({ error: 'Please enter a valid reply message.' });
+    }
+
+    if (newStatus && !SupportTicket.STATUSES.includes(newStatus)) {
+      return res.status(400).json({
+        error: `Invalid status. Choose one of: ${SupportTicket.STATUSES.join(', ')}`,
+      });
     }
 
     const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
@@ -788,53 +832,91 @@ async function adminReply(req, res, next) {
       return res.status(404).json({ error: 'Ticket not found' });
     }
 
+    const cleanReqId = String(clientRequestId || '').trim().slice(0, 120);
+    const now = new Date();
+    const prevStatus = ticket.status;
+    let statusChanged = false;
+
     const reply = {
       senderId: req.user._id,
       senderRole: 'admin',
       senderName: req.user.name,
       message: cleanMsg,
-      createdAt: new Date(),
+      createdAt: now,
     };
 
     ticket.messages.push(reply);
     ticket.assignedAdminId = req.user._id;
-    ticket.lastActivityAt = new Date();
+    ticket.lastActivityAt = now;
 
-    if (newStatus && SupportTicket.STATUSES.includes(newStatus) && newStatus !== ticket.status) {
+    if (newStatus && newStatus !== prevStatus) {
+      statusChanged = true;
+      ticket.editHistory.push({
+        field: 'status',
+        fieldLabel: 'Status',
+        previousValue: STATUS_LABELS[prevStatus] || prevStatus,
+        newValue: STATUS_LABELS[newStatus] || newStatus,
+        editedBy: req.user._id,
+        editorName: req.user.name,
+        editedAt: now,
+      });
       ticket.status = newStatus;
       ticket.statusHistory.push({
         status: newStatus,
         changedBy: req.user._id,
         changerName: req.user.name,
         note: `Status changed to ${STATUS_LABELS[newStatus] || newStatus} upon reply`,
-        changedAt: new Date(),
+        changedAt: now,
       });
     }
 
     await ticket.save();
+    const savedMsgId = String(ticket.messages[ticket.messages.length - 1]?._id || '');
 
-    // Trigger email and in-app notifications
-    sendAdminReplyNotification(ticket, cleanMsg, req.user.name).catch((err) =>
-      console.error('[TicketEmail] Failed to send admin reply email:', err.message)
-    );
+    await activity.log(req, {
+      category: 'support',
+      action: 'ticket.admin_replied',
+      actorType: 'admin',
+      activityGroup: 'admin',
+      summary: statusChanged
+        ? `Replied on ${ticket.ticketId} and updated status to ${STATUS_LABELS[newStatus] || newStatus}`
+        : `Replied on support ticket ${ticket.ticketId}`,
+      entityType: 'ticket',
+      entityId: ticket._id,
+    });
+
+    // Send ONE consolidated email (reply + status change if status changed) strictly after DB commit
+    let emailNotification = { attempted: true, sent: false };
+    try {
+      emailNotification = await sendAdminReplyNotification(ticket, cleanMsg, req.user.name, {
+        prevStatus: statusChanged ? prevStatus : '',
+        newStatus: ticket.status,
+        idempotencyKey: cleanReqId ? `reply:${cleanReqId}` : savedMsgId ? `reply-msg:${savedMsgId}` : '',
+      });
+    } catch (emailErr) {
+      console.error('[TicketEmail] Failed to send admin reply email:', emailErr.message);
+      emailNotification = { attempted: true, sent: false, error: emailErr?.message || 'Email delivery failed' };
+    }
 
     notifyUser(ticket.studentId, {
       type: 'support_ticket',
-      title: `Response on Support Ticket ${ticket.ticketId}`,
+      title: statusChanged
+        ? `Update on Ticket ${ticket.ticketId} (${STATUS_LABELS[ticket.status] || ticket.status})`
+        : `Response on Support Ticket ${ticket.ticketId}`,
       message: `${req.user.name} responded: "${cleanMsg.slice(0, 80)}"`,
       link: `/my-tickets/${ticket._id}`,
     }).catch((err) => console.error('[TicketNotify] Failed to notify student of admin reply:', err.message));
 
-    const populatedTicket = await SupportTicket.findById(ticket._id)
-      .populate('assignedAdminId', 'name email role adminRole')
-      .lean();
-    const emailNotifications = await TicketNotification.find({ ticketObjectId: ticket._id })
-      .sort({ createdAt: -1 })
-      .lean();
+    const [populatedTicket, emailNotifications] = await Promise.all([
+      SupportTicket.findById(ticket._id).populate('assignedAdminId', 'name email role adminRole').lean(),
+      TicketNotification.find({ ticketObjectId: ticket._id }).sort({ createdAt: -1 }).lean(),
+    ]);
 
     res.json({
       success: true,
-      message: 'Reply sent successfully.',
+      message: 'Reply saved successfully.',
+      statusChanged,
+      emailNotification,
       ticket: { ...populatedTicket, emailNotifications },
     });
   } catch (err) {

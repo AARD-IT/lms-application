@@ -138,6 +138,7 @@ export default function AdminTickets() {
   const [sendingReply, setSendingReply] = useState(false);
   const [retryingEmails, setRetryingEmails] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [actionWarning, setActionWarning] = useState('');
   const [actionSuccess, setActionSuccess] = useState('');
   const [pageSuccess, setPageSuccess] = useState('');
   const [pageError, setPageError] = useState('');
@@ -308,6 +309,7 @@ export default function AdminTickets() {
     setReplyMessage('');
     setReplyStatus('');
     setActionError('');
+    setActionWarning('');
     setActionSuccess('');
 
     try {
@@ -329,6 +331,7 @@ export default function AdminTickets() {
     try {
       setStatusUpdating(true);
       setActionError('');
+      setActionWarning('');
       setActionSuccess('');
 
       const res = await updateTicketStatus(selectedTicket._id, {
@@ -338,7 +341,23 @@ export default function AdminTickets() {
 
       if (res?.ticket) {
         setSelectedTicket(res.ticket);
-        setActionSuccess(`Status updated to ${STATUS_CONFIG[newStatusSelection]?.label || newStatusSelection}`);
+        const statusLabel = STATUS_CONFIG[newStatusSelection]?.label || newStatusSelection;
+        const emailMeta = res.emailNotification;
+        if (res.unchanged) {
+          setActionSuccess(res.message || `Ticket status is already ${statusLabel}.`);
+        } else if (emailMeta?.attempted && emailMeta?.sent) {
+          setActionSuccess(
+            `Status updated to ${statusLabel} and email notification sent to ${emailMeta.recipient || selectedTicket.studentEmail}.`
+          );
+        } else if (emailMeta?.attempted && !emailMeta?.sent) {
+          setActionWarning(
+            `Status updated to ${statusLabel}, but email notification could not be sent${
+              emailMeta.error ? ` (${emailMeta.error})` : ''
+            }. Use "Retry Failed" to resend.`
+          );
+        } else {
+          setActionSuccess(`Status updated to ${statusLabel}.`);
+        }
         setStatusNote('');
         // Refresh stats & ticket in list
         setTickets((prev) => prev.map((t) => (t._id === res.ticket._id ? res.ticket : t)));
@@ -356,13 +375,23 @@ export default function AdminTickets() {
     try {
       setRetryingEmails(true);
       setActionError('');
+      setActionWarning('');
       setActionSuccess('');
-      await retryTicketEmails(selectedTicket._id);
+      const retryRes = await retryTicketEmails(selectedTicket._id);
       const res = await getTicket(selectedTicket._id);
       if (res?.ticket) {
         setSelectedTicket(res.ticket);
       }
-      setActionSuccess('Support email notification retry processed.');
+      const failedRemaining = (res?.ticket?.emailNotifications || []).filter(
+        (n) => n.deliveryStatus !== 'sent'
+      ).length;
+      if (failedRemaining > 0 && retryRes?.retrySummary?.sent === 0) {
+        setActionWarning(
+          `Retry processed (${retryRes?.retrySummary?.sent || 0} sent, ${failedRemaining} still failed). Check email log details.`
+        );
+      } else {
+        setActionSuccess('Email notification retry processed successfully.');
+      }
     } catch (err) {
       setActionError(toErrorMessage(err, 'Failed to retry support email notifications.'));
     } finally {
@@ -377,6 +406,7 @@ export default function AdminTickets() {
     try {
       setSendingReply(true);
       setActionError('');
+      setActionWarning('');
       setActionSuccess('');
 
       const payload = { message: replyMessage.trim() };
@@ -388,7 +418,22 @@ export default function AdminTickets() {
         setSelectedTicket(res.ticket);
         setReplyMessage('');
         setReplyStatus('');
-        setActionSuccess('Reply sent and student notified via email.');
+        const emailMeta = res.emailNotification;
+        if (emailMeta?.attempted && emailMeta?.sent) {
+          setActionSuccess(
+            res.statusChanged
+              ? `Reply saved, status updated, and consolidated email sent to ${emailMeta.recipient || selectedTicket.studentEmail}.`
+              : `Reply saved and email notification sent to ${emailMeta.recipient || selectedTicket.studentEmail}.`
+          );
+        } else if (emailMeta?.attempted && !emailMeta?.sent) {
+          setActionWarning(
+            `Reply saved in LMS${res.statusChanged ? ' and status updated' : ''}, but email delivery failed${
+              emailMeta.error ? ` (${emailMeta.error})` : ''
+            }. Use "Retry Failed" below to resend.`
+          );
+        } else {
+          setActionSuccess('Reply saved successfully.');
+        }
         // Refresh list
         setTickets((prev) => prev.map((t) => (t._id === res.ticket._id ? res.ticket : t)));
         getAdminTicketStats().then((s) => s?.stats && setStats(s.stats));
@@ -892,6 +937,12 @@ export default function AdminTickets() {
                   <span>{actionError}</span>
                 </div>
               )}
+              {actionWarning && (
+                <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
+                  <span>{actionWarning}</span>
+                </div>
+              )}
               {actionSuccess && (
                 <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
@@ -979,7 +1030,7 @@ export default function AdminTickets() {
                       <div className="mt-3 border-t border-ink-200 pt-3">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11px] font-bold uppercase tracking-wider text-ink-500">
-                            Support Email Alerts
+                            Email Notification Log
                           </span>
                           {selectedTicket.emailNotifications.some((n) => n.deliveryStatus !== 'sent') && (
                             <button
@@ -998,28 +1049,41 @@ export default function AdminTickets() {
                           )}
                         </div>
                         <ul className="mt-2 space-y-1.5 text-[11px]">
-                          {selectedTicket.emailNotifications.map((log) => (
-                            <li
-                              key={log._id || log.recipient}
-                              className="flex items-center justify-between gap-2 rounded-md bg-white px-2.5 py-1.5 ring-1 ring-ink-200/70"
-                            >
-                              <span className="truncate font-medium text-ink-700" title={log.recipient}>
-                                {log.recipient}
-                              </span>
-                              <span
-                                className={`shrink-0 rounded px-1.5 py-0.5 font-semibold capitalize ${
-                                  log.deliveryStatus === 'sent'
-                                    ? 'bg-emerald-50 text-emerald-700'
-                                    : log.deliveryStatus === 'failed'
-                                      ? 'bg-rose-50 text-rose-700'
-                                      : 'bg-amber-50 text-amber-700'
-                                }`}
-                                title={log.errorDetails || ''}
+                          {selectedTicket.emailNotifications.map((log) => {
+                            const typeLabel =
+                              log.notificationType === 'admin_reply'
+                                ? 'Reply'
+                                : log.notificationType === 'status_updated'
+                                  ? 'Status'
+                                  : 'Created';
+                            return (
+                              <li
+                                key={log._id || `${log.notificationType}-${log.recipient}`}
+                                className="flex items-center justify-between gap-2 rounded-md bg-white px-2.5 py-1.5 ring-1 ring-ink-200/70"
                               >
-                                {log.deliveryStatus}
-                              </span>
-                            </li>
-                          ))}
+                                <div className="min-w-0 flex items-center gap-1.5">
+                                  <span className="shrink-0 rounded bg-ink-100 px-1.5 py-0.5 text-[10px] font-semibold text-ink-600">
+                                    {typeLabel}
+                                  </span>
+                                  <span className="truncate font-medium text-ink-700" title={log.recipient}>
+                                    {log.recipient}
+                                  </span>
+                                </div>
+                                <span
+                                  className={`shrink-0 rounded px-1.5 py-0.5 font-semibold capitalize ${
+                                    log.deliveryStatus === 'sent'
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : log.deliveryStatus === 'failed'
+                                        ? 'bg-rose-50 text-rose-700'
+                                        : 'bg-amber-50 text-amber-700'
+                                  }`}
+                                  title={log.errorDetails || ''}
+                                >
+                                  {log.deliveryStatus}
+                                </span>
+                              </li>
+                            );
+                          })}
                         </ul>
                       </div>
                     )}

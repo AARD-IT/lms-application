@@ -91,42 +91,42 @@ export default function AdminOverview() {
               label="Overall enrolled learners"
               value={enrolments.totalLearners ?? 0}
               hint={`${enrolments.newLearnersThisMonth ?? 0} new this month`}
-              to="/admin/learners"
+              to="/admin/learners?enrolment=enrolled"
             />
             <StatTile
               icon={Users}
               label="Activated learners"
               value={enrolments.activatedLearners ?? 0}
-              hint="Enrolled with active LMS access"
-              to="/admin/learners"
+              hint="Program enrolled with active LMS access"
+              to="/admin/learners?enrolment=activated"
             />
             <StatTile
               icon={Users}
               label="Pending activation"
               value={enrolments.pendingActivationLearners ?? 0}
-              hint="Enrolled, awaiting activation"
-              to="/admin/learners"
+              hint="Confirmed enrolment awaiting activation"
+              to="/admin/learners?enrolment=pending_activation"
             />
             <StatTile
               icon={BookOpen}
               label="Total course enrolments"
               value={enrolments.totalCourseEnrolments ?? 0}
               hint={`${enrolments.monthCourseEnrolments ?? 0} new this month`}
-              to={isSuperAdmin ? '/admin/courses' : '/admin/learners'}
+              to={isSuperAdmin ? '/admin/courses' : '/admin/learners?enrolment=enrolled'}
             />
             <StatTile
               icon={UserPlus}
               label="New enrolments this month"
               value={enrolments.newLearnersThisMonth ?? 0}
               hint={`${enrolments.monthCourseEnrolments ?? 0} course enrolments this month`}
-              to="/admin/learners"
+              to="/admin/learners?enrolment=enrolled"
             />
             <StatTile
               icon={Users}
               label="Registered learners"
               value={data.learners.total}
-              hint={`${data.learners.newThisMonth} signed up this month${data.learners.suspended ? ` · ${data.learners.suspended} suspended` : ''}`}
-              to="/admin/learners"
+              hint={`${data.learners.enrolled ?? enrolments.totalLearners ?? 0} enrolled · ${data.learners.notEnrolled ?? 0} not enrolled${data.learners.suspended ? ` · ${data.learners.suspended} suspended` : ''}`}
+              to="/admin/learners?view=registered"
             />
             <StatTile
               icon={CreditCard}
