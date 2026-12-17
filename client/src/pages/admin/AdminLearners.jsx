@@ -33,6 +33,8 @@ import {
   getAdminOverview,
   getCourses,
   getLearners,
+  getLearnersSheetsFailures,
+  reconcileLearnersSheets,
   setLearnerStatus,
   syncLearnerToSheets,
   syncAllLearnersToSheets,
@@ -144,13 +146,24 @@ export default function AdminLearners() {
   const [syncModal, setSyncModal] = useState({
     open: false,
     loading: false,
+    reconciling: false,
     testingConnection: false,
     connectionInfo: null,
     scope: 'all',
     result: null,
+    failures: [],
     error: '',
   });
   const [rowSyncingId, setRowSyncingId] = useState(null);
+
+  const loadSyncFailures = async () => {
+    try {
+      const res = await getLearnersSheetsFailures(10);
+      setSyncModal((prev) => ({ ...prev, failures: res?.failures || [] }));
+    } catch {
+      /* non-fatal */
+    }
+  };
 
   const handleTestConnection = async () => {
     setSyncModal((prev) => ({ ...prev, testingConnection: true, error: '' }));
@@ -162,6 +175,38 @@ export default function AdminLearners() {
         ...prev,
         testingConnection: false,
         error: toErrorMessage(err) || 'Failed to connect to Google Sheets.',
+      }));
+    }
+  };
+
+  const handleFullReconcile = async () => {
+    setSyncModal((prev) => ({ ...prev, reconciling: true, loading: true, error: '', result: null }));
+    try {
+      const res = await reconcileLearnersSheets();
+      setSyncModal((prev) => ({
+        ...prev,
+        reconciling: false,
+        loading: false,
+        result: res?.onboarding || res,
+      }));
+      loadSyncFailures();
+      if (res?.success) {
+        flash.success(
+          `Full reconciliation complete: Onboarding (${res.onboarding?.updated || 0} updated, ${res.onboarding?.inserted || 0} inserted), Signup (${res.signups?.updated || 0} updated, ${res.signups?.inserted || 0} inserted).`
+        );
+        loadLearners();
+      } else {
+        setSyncModal((prev) => ({
+          ...prev,
+          error: res?.onboarding?.error || res?.signups?.error || 'Reconciliation completed with warnings.',
+        }));
+      }
+    } catch (err) {
+      setSyncModal((prev) => ({
+        ...prev,
+        reconciling: false,
+        loading: false,
+        error: toErrorMessage(err) || 'Failed to reconcile Google Sheets & LMS records.',
       }));
     }
   };
@@ -411,6 +456,7 @@ export default function AdminLearners() {
               if (!syncModal.connectionInfo) {
                 handleTestConnection();
               }
+              loadSyncFailures();
             }}
             className="inline-flex items-center gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 shadow-sm transition hover:bg-emerald-100 hover:border-emerald-400"
             title="Synchronize learner onboarding profiles to Google Sheets"
@@ -983,6 +1029,16 @@ export default function AdminLearners() {
                             const pe = learner.programEnrolment;
                             const isEnrolled = pe ? pe.isProgramEnrolled : Boolean(learner.fullAccess || (learner.courseCount || 0) > 0);
                             const accessStatus = pe?.lmsAccessStatus || (isSuspended ? 'Suspended' : isEnrolled ? 'Active' : 'Not Enrolled');
+                            const enrolLabel = pe?.programEnrolmentLabel || (isEnrolled ? (pe?.categoryLabel ? `${pe.categoryLabel} – Enrolled` : 'Program Enrolled') : 'Not Enrolled');
+                            const accessLabel =
+                              pe?.lmsAccessLabel ||
+                              (isSuspended
+                                ? 'LMS Access: Suspended'
+                                : accessStatus === 'Active'
+                                  ? 'LMS Access: Active'
+                                  : accessStatus === 'Pending Activation'
+                                    ? 'PIN: Awaiting Activation'
+                                    : '');
                             const progLabel = pe?.programName || learner.activation?.packageName || (learner.fullAccess ? 'Full LMS Access' : '');
                             const accessTone =
                               accessStatus === 'Active'
@@ -995,15 +1051,15 @@ export default function AdminLearners() {
                             return (
                               <div className="space-y-1">
                                 <div className="flex flex-wrap items-center gap-1">
-                                  <Pill tone={accessTone}>{accessStatus}</Pill>
-                                  {isSuspended && (
-                                    <Pill tone={isEnrolled ? 'blue' : 'slate'}>
-                                      {isEnrolled ? 'Program Enrolled' : 'Not Enrolled'}
+                                  <Pill tone={isEnrolled ? 'blue' : 'slate'}>{enrolLabel}</Pill>
+                                  {isEnrolled || isSuspended ? (
+                                    <Pill tone={accessTone}>
+                                      {isSuspended ? 'Suspended' : accessLabel}
                                     </Pill>
-                                  )}
+                                  ) : null}
                                 </div>
                                 {progLabel && (
-                                  <p className="text-[11.5px] font-semibold text-ink-800 truncate max-w-[11rem]" title={progLabel}>
+                                  <p className="text-[11.5px] font-semibold text-ink-800 truncate max-w-[12rem]" title={progLabel}>
                                     {progLabel}
                                   </p>
                                 )}
@@ -1011,7 +1067,7 @@ export default function AdminLearners() {
                                   {pe?.enrolledAt ? `Enrolled ${formatDate(pe.enrolledAt)}` : ''}
                                   {pe?.enrolledAt && !learner.fullAccess ? ' · ' : ''}
                                   {learner.fullAccess
-                                    ? (pe?.enrolledAt ? 'Full Access' : 'Full Access')
+                                    ? 'Full Access'
                                     : `${learner.courseCount || 0} course${(learner.courseCount || 0) === 1 ? '' : 's'}`}
                                   {(learner.materialCount || 0) > 0
                                     ? ` + ${learner.materialCount} material${learner.materialCount === 1 ? '' : 's'}`
@@ -1042,11 +1098,15 @@ export default function AdminLearners() {
                                   style={{ width: `${Math.min(100, learner.progressPercent || 0)}%` }}
                                 />
                               </div>
-                              {(learner.coursesCompleted || 0) > 0 && (
+                              {(learner.coursesCompleted || 0) > 0 ? (
                                 <p className="mt-1 text-[10.5px] font-medium text-emerald-600">
                                   ✓ {learner.coursesCompleted} course completed
                                 </p>
-                              )}
+                              ) : learner.programEnrolment?.lmsAccessStatus === 'Pending Activation' && (learner.progressPercent || 0) === 0 ? (
+                                <p className="mt-1 text-[10px] font-medium text-amber-700">
+                                  Awaiting PIN Activation
+                                </p>
+                              ) : null}
                             </div>
                           )}
                         </td>
@@ -1264,11 +1324,19 @@ export default function AdminLearners() {
                       <div className="rounded-xl border border-ink-100 p-2.5">
                         <span className="text-[11px] font-medium text-ink-500">Program &amp; Access</span>
                         <p className="mt-1 font-semibold text-ink-900 truncate">
-                          {learner.programEnrolment?.programName ||
+                          {learner.programEnrolment?.programEnrolmentLabel ||
                             (learner.fullAccess ? 'Full LMS Access' : learner.programEnrolment?.lmsAccessStatus || 'Not Enrolled')}
                         </p>
+                        {learner.programEnrolment?.programName && (
+                          <p className="text-[11px] font-medium text-ink-700 truncate">
+                            {learner.programEnrolment.programName}
+                          </p>
+                        )}
                         <p className="mt-0.5 text-[11px] text-ink-500">
-                          {learner.programEnrolment?.lmsAccessStatus || 'Not Enrolled'} ·{' '}
+                          {learner.programEnrolment?.lmsAccessLabel ||
+                            learner.programEnrolment?.lmsAccessStatus ||
+                            'Not Enrolled'}{' '}
+                          ·{' '}
                           {learner.fullAccess
                             ? 'Full Access'
                             : `${learner.courseCount || 0} course${(learner.courseCount || 0) === 1 ? '' : 's'}`}
@@ -1599,6 +1667,16 @@ export default function AdminLearners() {
               <button
                 type="button"
                 disabled={syncModal.loading}
+                onClick={handleFullReconcile}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-50"
+                title="Run full two-sheet reconciliation across Onboarding, Vendor Checklist, and Signup tabs"
+              >
+                <RotateCcw className={`h-3.5 w-3.5 ${syncModal.reconciling ? 'animate-spin' : ''}`} />
+                {syncModal.reconciling ? 'Reconciling...' : 'Reconcile All'}
+              </button>
+              <button
+                type="button"
+                disabled={syncModal.loading}
                 onClick={handleStartHistoricalSync}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
               >
@@ -1778,6 +1856,29 @@ export default function AdminLearners() {
                   <span className="text-base font-bold text-ink-600">{syncModal.result.failed || 0}</span>
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* Recent Structured Sync Failures */}
+          {syncModal.failures?.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 space-y-1.5 max-h-40 overflow-y-auto">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-amber-900">
+                <span>Recent Sync Failure Logs ({syncModal.failures.length})</span>
+                <button
+                  type="button"
+                  onClick={handleFullReconcile}
+                  disabled={syncModal.loading}
+                  className="text-amber-800 underline hover:text-amber-950 disabled:opacity-50"
+                >
+                  Retry Sync
+                </button>
+              </div>
+              {syncModal.failures.slice(0, 5).map((f) => (
+                <div key={f.id} className="text-[11px] text-amber-900 border-t border-amber-200/70 pt-1">
+                  <span className="font-semibold">{f.email || f.learnerId || 'Batch'}</span> ·{' '}
+                  <span className="text-amber-700">{f.sourceRecord} ({f.failedField})</span>: {f.errorReason}
+                </div>
+              ))}
             </div>
           )}
         </div>

@@ -877,10 +877,14 @@ async function executePackageUpgrade({
  * and conditional Full LMS upgrade offer for the Learner Dashboard.
  */
 async function getLearnerDashboardPaymentSummary(studentOrId) {
-  const user =
-    studentOrId && typeof studentOrId === 'object' && studentOrId._id
-      ? studentOrId
-      : await User.findById(studentOrId).lean();
+  const isHydratedUser =
+    studentOrId &&
+    typeof studentOrId === 'object' &&
+    studentOrId._id &&
+    (studentOrId.email !== undefined || studentOrId.role !== undefined);
+  const user = isHydratedUser
+    ? studentOrId
+    : await User.findById(studentOrId).lean();
   if (!user) return null;
 
   const [effective, packages, enrollments, installments, externalPayments, entitlements] = await Promise.all([

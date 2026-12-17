@@ -36,10 +36,11 @@ import VideoPlayer from '../components/VideoPlayer.jsx';
 import { ErrorState, LoadingState } from '../components/States.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { formatDuration } from '../utils/format.js';
-import { computeCourseProgress, mergeWatchedRanges, totalRangeSeconds } from '../utils/course.js';
+import { computeCourseProgress, computeLessonPercent, mergeWatchedRanges, totalRangeSeconds } from '../utils/course.js';
 
 /** Progress is pushed to the API at most this often while the video plays. */
 const SAVE_INTERVAL_MS = 8000;
+const SEEK_SAVE_THROTTLE_MS = 1500;
 const RETRY_DELAY_MS = 2500;
 
 /** Per-lesson notes are local to the browser until a notes API exists. */
@@ -48,12 +49,48 @@ const notesKey = (lessonId) => `lms.notes.${lessonId}`;
 const RESOURCE_ICON = { pdf: FileText, doc: FileText, slides: Presentation, link: LinkIcon };
 const RESOURCE_LABEL = { pdf: 'PDF', doc: 'Document', slides: 'Slides', link: 'Link' };
 
-/** Exact live lesson percentage matching backend `lessonProgressService.applyWatchReport`. */
-function computeLessonPercent(watchedSeconds, duration) {
-  if (!duration || watchedSeconds <= 0) return 0;
-  const endTolerance = Math.max(1.5, Math.min(5, duration * 0.002));
-  if (duration - watchedSeconds <= endTolerance) return 100;
-  return Math.min(99, Math.max(1, Math.round((watchedSeconds / duration) * 100)));
+/**
+ * Merges a freshly fetched lesson list with any higher monotonic in-memory
+ * progress (for example, an in-flight unmount flush from the lesson just left),
+ * preventing stale GET responses from regressing sidebar progress.
+ */
+function mergeLessonListPreservingProgress(prevLessons = [], freshLessons = []) {
+  const prevById = new Map((prevLessons || []).map((l) => [String(l._id), l]));
+  return (freshLessons || []).map((fresh) => {
+    const prev = prevById.get(String(fresh._id));
+    if (!prev?.progress) return fresh;
+    const pPrev = prev.progress;
+    const pFresh = fresh.progress || {};
+    const prevRanges = Array.isArray(pPrev.watchedRanges) ? pPrev.watchedRanges : [];
+    const freshRanges = Array.isArray(pFresh.watchedRanges) ? pFresh.watchedRanges : [];
+    const mergedRanges = mergeWatchedRanges([...prevRanges, ...freshRanges]);
+    const prevDur = Math.max(Number(fresh.duration) || 0, Number(pFresh.duration) || 0, Number(pPrev.duration) || 0);
+    const mergedRangeSec = prevDur > 0 ? Math.min(prevDur, totalRangeSeconds(mergedRanges)) : totalRangeSeconds(mergedRanges);
+    const watchedSeconds = Math.max(
+      Number(pFresh.watchedSeconds) || 0,
+      Number(pPrev.watchedSeconds) || 0,
+      Math.round(mergedRangeSec * 100) / 100
+    );
+    const percent = Math.max(
+      Number(pFresh.percent) || 0,
+      Number(pPrev.percent) || 0,
+      computeLessonPercent(watchedSeconds, prevDur)
+    );
+    const prevTs = pPrev.updatedAt ? new Date(pPrev.updatedAt).getTime() : 0;
+    const freshTs = pFresh.updatedAt ? new Date(pFresh.updatedAt).getTime() : 0;
+    return {
+      ...fresh,
+      progress: {
+        position: freshTs >= prevTs ? pFresh.position ?? pPrev.position ?? 0 : pPrev.position ?? 0,
+        duration: prevDur,
+        percent,
+        watchedSeconds,
+        watchedRanges: mergedRanges,
+        completed: Boolean(pPrev.completed || pFresh.completed),
+        updatedAt: freshTs >= prevTs ? pFresh.updatedAt || pPrev.updatedAt || null : pPrev.updatedAt || null,
+      },
+    };
+  });
 }
 
 export default function CourseLearning() {
@@ -75,11 +112,11 @@ export default function CourseLearning() {
   const [liveSnapshot, setLiveSnapshot] = useState({ percent: 0, watchedSeconds: 0, position: 0 });
 
   const lessonsRef = useRef([]);
-  const lastSavedAt = useRef(0);
-  const saveSeqRef = useRef(0);
-  const lastSave = useRef(Promise.resolve(null));
-  const pendingRetryRef = useRef(null);
-  const retryTimerRef = useRef(null);
+  const lastSavedAtByLessonRef = useRef(new Map());
+  const saveSeqByLessonRef = useRef(new Map());
+  const inFlightSaveByLessonRef = useRef(new Map());
+  const pendingRetryByLessonRef = useRef(new Map());
+  const retryTimersByLessonRef = useRef(new Map());
   const tabsRef = useRef(null);
 
   useEffect(() => {
@@ -87,8 +124,10 @@ export default function CourseLearning() {
   }, [lessons]);
 
   useEffect(() => {
+    const timers = retryTimersByLessonRef.current;
     return () => {
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
     };
   }, []);
 
@@ -96,51 +135,60 @@ export default function CourseLearning() {
     let cancelled = false;
     setStatus('loading');
     setLiveSnapshot({ percent: 0, watchedSeconds: 0, position: 0 });
-    lastSavedAt.current = 0;
-    pendingRetryRef.current = null;
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
 
-    Promise.all([getCourse(courseId), getCourseLessons(courseId), getProgress(lessonId)])
-      .then(([courseData, lessonData, progressData]) => {
-        if (cancelled) return;
-        if (courseData.isSuspended) {
-          setError(
-            courseData.suspensionReason
-              ? `Your access to this course is suspended: ${courseData.suspensionReason}`
-              : 'Your access to this course is suspended'
-          );
-          setStatus('error');
-          return;
-        }
-        const mergedLessons = lessonData.map((l) =>
-          l._id === lessonId && progressData
-            ? {
-                ...l,
-                progress: {
-                  position: progressData.position ?? l.progress?.position ?? 0,
-                  percent: progressData.percent ?? l.progress?.percent ?? 0,
-                  watchedSeconds: progressData.watchedSeconds ?? l.progress?.watchedSeconds ?? 0,
-                  watchedRanges: progressData.watchedRanges ?? l.progress?.watchedRanges ?? [],
-                  completed: Boolean(progressData.completed ?? l.progress?.completed),
-                  updatedAt: progressData.updatedAt ?? l.progress?.updatedAt ?? null,
-                },
-              }
-            : l
+    const load = async () => {
+      // Let any previous lesson's unmount flush finish before reading fresh course progress.
+      const pendingFlushes = [...inFlightSaveByLessonRef.current.values()];
+      if (pendingFlushes.length > 0) {
+        await Promise.allSettled(pendingFlushes);
+      }
+
+      const [courseData, lessonData, progressData] = await Promise.all([
+        getCourse(courseId),
+        getCourseLessons(courseId),
+        getProgress(lessonId),
+      ]);
+      if (cancelled) return;
+      if (courseData.isSuspended) {
+        setError(
+          courseData.suspensionReason
+            ? `Your access to this course is suspended: ${courseData.suspensionReason}`
+            : 'Your access to this course is suspended'
         );
-        setCourse(courseData);
-        setLessons(mergedLessons);
-        // Finished lessons restart from the top; unfinished ones resume without counting resume seek.
-        setResumeAt(progressData.completed ? 0 : progressData.position || 0);
-        setStatus('ready');
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setError(toErrorMessage(err));
         setStatus('error');
-      });
+        return;
+      }
+      const withActiveProgress = lessonData.map((l) =>
+        l._id === lessonId && progressData
+          ? {
+              ...l,
+              progress: {
+                position: progressData.position ?? l.progress?.position ?? 0,
+                duration: Math.max(Number(l.duration) || 0, Number(progressData.duration) || 0, Number(l.progress?.duration) || 0),
+                percent: Math.max(Number(progressData.percent) || 0, Number(l.progress?.percent) || 0),
+                watchedSeconds: Math.max(Number(progressData.watchedSeconds) || 0, Number(l.progress?.watchedSeconds) || 0),
+                watchedRanges: mergeWatchedRanges([
+                  ...(Array.isArray(l.progress?.watchedRanges) ? l.progress.watchedRanges : []),
+                  ...(Array.isArray(progressData.watchedRanges) ? progressData.watchedRanges : []),
+                ]),
+                completed: Boolean(progressData.completed ?? l.progress?.completed),
+                updatedAt: progressData.updatedAt ?? l.progress?.updatedAt ?? null,
+              },
+            }
+          : l
+      );
+      setCourse(courseData);
+      setLessons((prev) => mergeLessonListPreservingProgress(prev, withActiveProgress));
+      // Finished lessons restart from the top; unfinished ones resume without counting resume seek.
+      setResumeAt(progressData?.completed ? 0 : progressData?.position || 0);
+      setStatus('ready');
+    };
+
+    load().catch((err) => {
+      if (cancelled) return;
+      setError(toErrorMessage(err));
+      setStatus('error');
+    });
 
     return () => {
       cancelled = true;
@@ -193,7 +241,7 @@ export default function CourseLearning() {
     () =>
       getCourseLessons(courseId)
         .then((fresh) => {
-          setLessons(fresh);
+          setLessons((prev) => mergeLessonListPreservingProgress(prev, fresh));
           return fresh;
         })
         .catch(() => null),
@@ -202,41 +250,61 @@ export default function CourseLearning() {
 
   const flushProgressToServer = useCallback(
     (payload, { keepalive = false } = {}) => {
+      const targetLessonId = String(payload.lessonId);
       const enrichedPayload = { ...payload, clientTs: payload.clientTs || Date.now() };
-      const reqSeq = ++saveSeqRef.current;
+      const reqSeq = (saveSeqByLessonRef.current.get(targetLessonId) || 0) + 1;
+      saveSeqByLessonRef.current.set(targetLessonId, reqSeq);
+      lastSavedAtByLessonRef.current.set(targetLessonId, Date.now());
 
-      if (keepalive) {
-        saveProgressKeepalive(enrichedPayload);
-      }
-      lastSavedAt.current = Date.now();
-      const targetLessonId = enrichedPayload.lessonId;
+      const requestPromise = keepalive
+        ? saveProgressKeepalive(enrichedPayload).then((data) => {
+            if (!data) throw new Error('Keepalive progress save did not return data');
+            return data;
+          })
+        : saveProgress(enrichedPayload);
 
-      lastSave.current = saveProgress(enrichedPayload)
+      const trackedPromise = requestPromise
         .then((saved) => {
-          pendingRetryRef.current = null;
-          if (retryTimerRef.current) {
-            clearTimeout(retryTimerRef.current);
-            retryTimerRef.current = null;
+          pendingRetryByLessonRef.current.delete(targetLessonId);
+          const timer = retryTimersByLessonRef.current.get(targetLessonId);
+          if (timer) {
+            clearTimeout(timer);
+            retryTimersByLessonRef.current.delete(targetLessonId);
           }
-          // Ignore stale out-of-order response overwriting newer position, while preserving monotonic watch totals
-          const isStaleResponse = reqSeq < saveSeqRef.current;
+          // Ignore stale out-of-order response overwriting newer position for THIS lesson,
+          // while preserving monotonic watched totals and merged ranges.
+          const latestSeq = saveSeqByLessonRef.current.get(targetLessonId) || reqSeq;
+          const isStaleResponse = reqSeq < latestSeq;
           setLessons((prev) =>
             prev.map((l) => {
-              if (l._id !== targetLessonId) return l;
+              if (String(l._id) !== targetLessonId) return l;
               const prevProg = l.progress || {};
-              const nextWatchedSeconds = Math.max(prevProg.watchedSeconds || 0, saved.watchedSeconds || 0);
-              const nextPercent = Math.max(prevProg.percent || 0, saved.percent || 0);
-              const nextWatchedRanges =
-                totalRangeSeconds(saved.watchedRanges || []) >= totalRangeSeconds(prevProg.watchedRanges || [])
-                  ? saved.watchedRanges
-                  : prevProg.watchedRanges || [];
+              const nextDuration = Math.max(
+                Number(l.duration) || 0,
+                Number(prevProg.duration) || 0,
+                Number(saved.duration) || 0
+              );
+              const mergedRanges = mergeWatchedRanges([
+                ...(Array.isArray(prevProg.watchedRanges) ? prevProg.watchedRanges : []),
+                ...(Array.isArray(saved.watchedRanges) ? saved.watchedRanges : []),
+              ]);
+              const nextWatchedSeconds = Math.max(
+                Number(prevProg.watchedSeconds) || 0,
+                Number(saved.watchedSeconds) || 0
+              );
+              const nextPercent = Math.max(
+                Number(prevProg.percent) || 0,
+                Number(saved.percent) || 0,
+                computeLessonPercent(nextWatchedSeconds, nextDuration)
+              );
               return {
                 ...l,
                 progress: {
                   position: isStaleResponse ? prevProg.position ?? saved.position : saved.position,
+                  duration: nextDuration,
                   percent: nextPercent,
                   watchedSeconds: nextWatchedSeconds,
-                  watchedRanges: nextWatchedRanges,
+                  watchedRanges: mergedRanges,
                   completed: Boolean(prevProg.completed || saved.completed),
                   updatedAt: saved.updatedAt || prevProg.updatedAt,
                 },
@@ -244,23 +312,35 @@ export default function CourseLearning() {
             })
           );
           if (saved.justCompleted) refreshLessons();
+          try {
+            window.dispatchEvent(new CustomEvent('lms:progress-updated', { detail: saved }));
+          } catch {
+            /* ignore custom event errors */
+          }
           return saved;
         })
         .catch(() => {
-          // Allow immediate retry on next playback tick and schedule resilient background retry.
-          lastSavedAt.current = 0;
-          pendingRetryRef.current = enrichedPayload;
-          if (!retryTimerRef.current) {
-            retryTimerRef.current = setTimeout(() => {
-              retryTimerRef.current = null;
-              const pending = pendingRetryRef.current;
+          // Allow immediate retry on next playback tick and schedule resilient background retry for this lesson.
+          lastSavedAtByLessonRef.current.set(targetLessonId, 0);
+          pendingRetryByLessonRef.current.set(targetLessonId, enrichedPayload);
+          if (!retryTimersByLessonRef.current.has(targetLessonId)) {
+            const timer = setTimeout(() => {
+              retryTimersByLessonRef.current.delete(targetLessonId);
+              const pending = pendingRetryByLessonRef.current.get(targetLessonId);
               if (pending) flushProgressToServer(pending);
             }, RETRY_DELAY_MS);
+            retryTimersByLessonRef.current.set(targetLessonId, timer);
           }
           return null;
+        })
+        .finally(() => {
+          if (inFlightSaveByLessonRef.current.get(targetLessonId) === trackedPromise) {
+            inFlightSaveByLessonRef.current.delete(targetLessonId);
+          }
         });
 
-      return lastSave.current;
+      inFlightSaveByLessonRef.current.set(targetLessonId, trackedPromise);
+      return trackedPromise;
     },
     [refreshLessons]
   );
@@ -273,21 +353,33 @@ export default function CourseLearning() {
   const handleProgress = useCallback(
     (position, duration, force = false, watched = [], options = {}) => {
       if (!duration || !Number.isFinite(duration)) return;
-      const targetLessonId = options?.lessonId || lessonId;
+      const targetLessonId = String(options?.lessonId || lessonId);
 
-      const activeLesson = lessonsRef.current.find((l) => l._id === targetLessonId);
+      const activeLesson = lessonsRef.current.find((l) => String(l._id) === targetLessonId);
       const savedRanges = Array.isArray(activeLesson?.progress?.watchedRanges)
         ? activeLesson.progress.watchedRanges
         : [];
       const merged = mergeWatchedRanges([...savedRanges, ...(Array.isArray(watched) ? watched : [])]);
-      const mergedSeconds = Math.min(duration, Math.round(totalRangeSeconds(merged) * 100) / 100);
-      const effectiveDuration = Math.max(duration, Number(activeLesson?.duration) || 0);
+      const effectiveDuration = Math.max(
+        duration,
+        Number(activeLesson?.duration) || 0,
+        Number(activeLesson?.progress?.duration) || 0
+      );
+      const mergedSeconds = Math.min(effectiveDuration, Math.round(totalRangeSeconds(merged) * 100) / 100);
       const computedPercent = computeLessonPercent(mergedSeconds, effectiveDuration);
 
-      if (targetLessonId === lessonId) {
+      if (targetLessonId === String(lessonId)) {
         setLiveSnapshot((prev) => {
-          const nextSeconds = Math.max(prev.watchedSeconds, mergedSeconds, activeLesson?.progress?.watchedSeconds || 0);
-          const nextPercent = Math.max(prev.percent, computedPercent, activeLesson?.progress?.percent || 0);
+          const nextSeconds = Math.max(
+            prev.watchedSeconds,
+            mergedSeconds,
+            Number(activeLesson?.progress?.watchedSeconds) || 0
+          );
+          const nextPercent = Math.max(
+            prev.percent,
+            computedPercent,
+            Number(activeLesson?.progress?.percent) || 0
+          );
           const nextPosition = Number.isFinite(position) ? Math.max(0, position) : prev.position;
           if (
             nextSeconds === prev.watchedSeconds &&
@@ -301,17 +393,20 @@ export default function CourseLearning() {
       }
 
       const now = Date.now();
-      if (!force && now - lastSavedAt.current < SAVE_INTERVAL_MS) return;
+      const lastSavedAt = lastSavedAtByLessonRef.current.get(targetLessonId) || 0;
+      const minInterval = options?.saveOnSeek ? SEEK_SAVE_THROTTLE_MS : SAVE_INTERVAL_MS;
+      if (!force && now - lastSavedAt < minInterval) return;
 
-      flushProgressToServer({ lessonId: targetLessonId, position, duration, watched }, options);
+      flushProgressToServer({ lessonId: targetLessonId, position, duration: effectiveDuration, watched }, options);
     },
     [lessonId, flushProgressToServer]
   );
 
   /** At the end of the video, flush final progress save and advance to the next lesson. */
   const handleEnded = async () => {
-    await lastSave.current;
-    const fresh = (await refreshLessons()) || lessons;
+    const pending = inFlightSaveByLessonRef.current.get(String(lessonId));
+    if (pending) await pending;
+    const fresh = (await refreshLessons()) || lessonsRef.current;
     const at = fresh.findIndex((l) => l._id === lessonId);
     const upcoming = at >= 0 ? fresh[at + 1] : null;
     if (upcoming) navigate(`/learn/${courseId}/${upcoming._id}`);

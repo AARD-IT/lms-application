@@ -122,6 +122,8 @@ async function saveProgress(req, res, next) {
         const finalPosition = isStalePosition && existing ? existing.position : report.position;
         const nextCompleted = priorCompleted || finalPercent >= learning.lessonCompletePercent;
 
+        const finalDuration = Math.max(Number(existing?.duration) || 0, report.duration);
+
         const saved = await Progress.findOneAndUpdate(
           { studentId: req.student.id, lessonId },
           {
@@ -129,7 +131,7 @@ async function saveProgress(req, res, next) {
             lessonId,
             courseId: lesson.courseId,
             position: finalPosition,
-            duration: report.duration,
+            duration: finalDuration,
             percent: finalPercent,
             watchedSeconds: finalWatchedSeconds,
             watchedRanges: report.watchedRanges,

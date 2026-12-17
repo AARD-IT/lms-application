@@ -115,7 +115,11 @@ export default function VideoPlayer({
   const hideControlsTimer = useRef(null);
   const resumeApplied = useRef(false);
   const seekingInitGuard = useRef(false);
+  const isSeekingRef = useRef(false);
   const sessionRangesRef = useRef([]);
+  const activeSegmentRef = useRef(null);
+  const lastTickTimeRef = useRef(null);
+  const lastTickWallRef = useRef(null);
   const onProgressRef = useRef(onProgress);
   const lessonIdRef = useRef(lessonId);
 
@@ -127,10 +131,26 @@ export default function VideoPlayer({
     lessonIdRef.current = lessonId;
   }, [lessonId]);
 
+  const commitActiveSegment = useCallback(() => {
+    const seg = activeSegmentRef.current;
+    if (seg && Number.isFinite(seg.start) && Number.isFinite(seg.end) && seg.end > seg.start + 0.05) {
+      const merged = mergeWatchedRanges([...sessionRangesRef.current, [seg.start, seg.end]]);
+      sessionRangesRef.current = merged.map((r) => [r.start, r.end]);
+    }
+    activeSegmentRef.current = null;
+    lastTickTimeRef.current = null;
+    lastTickWallRef.current = null;
+  }, []);
+
   const collectPlayedRanges = useCallback((video) => {
     const raw = playedRanges(video);
-    if (raw.length > 0) {
-      const merged = mergeWatchedRanges([...sessionRangesRef.current, ...raw]);
+    const seg = activeSegmentRef.current;
+    const active =
+      seg && Number.isFinite(seg.start) && Number.isFinite(seg.end) && seg.end > seg.start + 0.05
+        ? [[seg.start, seg.end]]
+        : [];
+    if (raw.length > 0 || active.length > 0) {
+      const merged = mergeWatchedRanges([...sessionRangesRef.current, ...raw, ...active]);
       sessionRangesRef.current = merged.map((r) => [r.start, r.end]);
     }
     return sessionRangesRef.current;
@@ -145,6 +165,7 @@ export default function VideoPlayer({
     const flush = (keepalive = false) => {
       const video = videoRef.current;
       if (!video || !Number.isFinite(video.duration) || !video.duration) return;
+      commitActiveSegment();
       const spans = collectPlayedRanges(video);
       if (!spans.length) return;
       onProgressRef.current?.(video.currentTime, video.duration, true, spans, {
@@ -161,9 +182,9 @@ export default function VideoPlayer({
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onPageHide);
-      flush(false);
+      flush(true);
     };
-  }, [collectPlayedRanges, src]);
+  }, [collectPlayedRanges, commitActiveSegment, src]);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isWaiting, setIsWaiting] = useState(true);
@@ -182,7 +203,11 @@ export default function VideoPlayer({
   useEffect(() => {
     resumeApplied.current = false;
     seekingInitGuard.current = false;
+    isSeekingRef.current = false;
     sessionRangesRef.current = [];
+    activeSegmentRef.current = null;
+    lastTickTimeRef.current = null;
+    lastTickWallRef.current = null;
     setSpeedOpen(false);
     setError(null);
     setIsWaiting(true);
@@ -307,6 +332,7 @@ export default function VideoPlayer({
     // Range requests, so the browser can jump straight to that byte offset.
     if (!resumeApplied.current && startAt > 0 && startAt < video.duration - 5) {
       seekingInitGuard.current = true;
+      isSeekingRef.current = true;
       video.currentTime = startAt;
     }
     resumeApplied.current = true;
@@ -314,25 +340,73 @@ export default function VideoPlayer({
 
   const handleTimeUpdate = (event) => {
     const video = event.currentTarget;
-    setCurrent(video.currentTime);
-    onProgress?.(video.currentTime, video.duration, false, collectPlayedRanges(video));
+    const nowTime = video.currentTime;
+    setCurrent(nowTime);
+
+    if (
+      !video.paused &&
+      !video.seeking &&
+      !isSeekingRef.current &&
+      !seekingInitGuard.current &&
+      Number.isFinite(video.duration) &&
+      video.duration > 0
+    ) {
+      const nowWall = Date.now();
+      if (lastTickTimeRef.current === null) {
+        lastTickTimeRef.current = nowTime;
+        lastTickWallRef.current = nowWall;
+      } else {
+        const dt = nowTime - lastTickTimeRef.current;
+        const wallDtSec = Math.max(0.05, (nowWall - (lastTickWallRef.current || nowWall)) / 1000);
+        const rate = Math.max(0.5, Number(video.playbackRate) || 1);
+        const maxMediaStep = Math.max(4, wallDtSec * rate * 1.5 + 1.5);
+        if (dt > 0 && dt <= maxMediaStep) {
+          if (!activeSegmentRef.current) {
+            activeSegmentRef.current = { start: lastTickTimeRef.current, end: nowTime };
+          } else {
+            activeSegmentRef.current.end = nowTime;
+          }
+        } else if (Math.abs(dt) > 0.05) {
+          // Sudden jump without a seek event: commit prior watched segment without bridging the gap.
+          commitActiveSegment();
+        }
+        lastTickTimeRef.current = nowTime;
+        lastTickWallRef.current = nowWall;
+      }
+    }
+
+    onProgress?.(nowTime, video.duration, false, collectPlayedRanges(video), {
+      lessonId: lessonIdRef.current,
+    });
 
     if (video.buffered.length) {
       setBuffered(video.buffered.end(video.buffered.length - 1));
     }
   };
 
+  const handleSeeking = () => {
+    commitActiveSegment();
+    isSeekingRef.current = true;
+  };
+
   const handleSeeked = (event) => {
     const video = event.currentTarget;
     setCurrent(video.currentTime);
+    isSeekingRef.current = false;
+    activeSegmentRef.current = null;
     if (seekingInitGuard.current) {
       seekingInitGuard.current = false;
+      lastTickTimeRef.current = video.paused ? null : video.currentTime;
+      lastTickWallRef.current = video.paused ? null : Date.now();
       return;
     }
+    lastTickTimeRef.current = video.paused ? null : video.currentTime;
+    lastTickWallRef.current = video.paused ? null : Date.now();
     const spans = collectPlayedRanges(video);
     if (video.duration) {
       onProgress?.(video.currentTime, video.duration, Boolean(video.paused), spans, {
         lessonId: lessonIdRef.current,
+        saveOnSeek: true,
       });
     }
   };
@@ -388,6 +462,7 @@ export default function VideoPlayer({
         onClick={togglePlay}
         onLoadedMetadata={handleLoadedMetadata}
         onTimeUpdate={handleTimeUpdate}
+        onSeeking={handleSeeking}
         onSeeked={handleSeeked}
         onPlay={() => {
           const video = videoRef.current;
@@ -395,17 +470,35 @@ export default function VideoPlayer({
             video.defaultPlaybackRate = playbackRate;
             video.playbackRate = playbackRate;
           }
+          if (video && !video.seeking && !isSeekingRef.current) {
+            lastTickTimeRef.current = video.currentTime;
+            lastTickWallRef.current = Date.now();
+          }
           setIsPlaying(true);
           revealControls();
         }}
         onPause={() => {
           setIsPlaying(false);
           setShowControls(true);
+          commitActiveSegment();
           const video = videoRef.current;
-          onProgress?.(video?.currentTime ?? 0, video?.duration ?? 0, true, collectPlayedRanges(video));
+          onProgress?.(video?.currentTime ?? 0, video?.duration ?? 0, true, collectPlayedRanges(video), {
+            lessonId: lessonIdRef.current,
+          });
         }}
-        onWaiting={() => setIsWaiting(true)}
-        onPlaying={() => setIsWaiting(false)}
+        onWaiting={() => {
+          setIsWaiting(true);
+          commitActiveSegment();
+        }}
+        onPlaying={() => {
+          setIsWaiting(false);
+          isSeekingRef.current = false;
+          const video = videoRef.current;
+          if (video) {
+            lastTickTimeRef.current = video.currentTime;
+            lastTickWallRef.current = Date.now();
+          }
+        }}
         onCanPlay={() => setIsWaiting(false)}
         onEnded={() => {
           setIsPlaying(false);
@@ -414,7 +507,23 @@ export default function VideoPlayer({
           // differ from the file) together with what was actually played —
           // reaching the end by skipping ahead does not complete the lesson.
           const video = videoRef.current;
-          if (video?.duration) onProgress?.(video.duration, video.duration, true, collectPlayedRanges(video));
+          if (video?.duration) {
+            if (
+              lastTickTimeRef.current !== null &&
+              !isSeekingRef.current &&
+              video.duration - lastTickTimeRef.current > 0 &&
+              video.duration - lastTickTimeRef.current <= Math.max(4, (video.playbackRate || 1) * 3)
+            ) {
+              activeSegmentRef.current = {
+                start: activeSegmentRef.current?.start ?? lastTickTimeRef.current,
+                end: video.duration,
+              };
+            }
+            commitActiveSegment();
+            onProgress?.(video.duration, video.duration, true, collectPlayedRanges(video), {
+              lessonId: lessonIdRef.current,
+            });
+          }
           onEnded?.();
         }}
         onError={() => {

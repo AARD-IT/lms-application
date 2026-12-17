@@ -358,6 +358,10 @@ export const syncLearnerToSheets = (id) =>
   api.post(`/admin/learners/${id}/sync-sheets`).then((r) => r.data);
 export const syncAllLearnersToSheets = (options = {}) =>
   api.post('/admin/learners-sheets/sync-all', options).then((r) => r.data);
+export const reconcileLearnersSheets = (options = {}) =>
+  api.post('/admin/learners-sheets/reconcile', options).then((r) => r.data);
+export const getLearnersSheetsFailures = (limit = 20) =>
+  api.get('/admin/learners-sheets/failures', { params: { limit } }).then((r) => r.data);
 export const testLearnersSheets = (spreadsheetId) =>
   api.get('/admin/learners-sheets/test', { params: spreadsheetId ? { spreadsheetId } : undefined }).then((r) => r.data);
 
@@ -603,9 +607,11 @@ export const saveProgressKeepalive = (payload) => {
       keepalive: true,
       headers,
       body: JSON.stringify(payload),
-    }).catch(() => {});
+    })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .catch(() => null);
   } catch {
-    return Promise.resolve();
+    return Promise.resolve(null);
   }
 };
 

@@ -22,6 +22,7 @@ const User = require('../models/User');
 const DeviceActivation = require('../models/DeviceActivation');
 const Package = require('../models/Package');
 const CouponRedemption = require('../models/CouponRedemption');
+const ActivityLog = require('../models/ActivityLog');
 const settingsService = require('./settingsService');
 const {
   FIXED_PIN_CATEGORIES,
@@ -294,6 +295,246 @@ async function withSheetsRetry(operation, { label = 'sheets-api', retries = 3, b
   throw lastError;
 }
 
+const sheetWriteLocks = new Map();
+
+/**
+ * Serializes write operations targeting the same spreadsheet+worksheet so
+ * concurrent requests or background syncs never interleave or collide on row indices.
+ */
+async function withSheetWriteLock(spreadsheetId, sheetTitle, fn) {
+  const lockKey = `${String(spreadsheetId || '').trim()}::${String(sheetTitle || '').trim().toLowerCase()}`;
+  const prev = sheetWriteLocks.get(lockKey) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  sheetWriteLocks.set(lockKey, chained);
+
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (sheetWriteLocks.get(lockKey) === chained) {
+      sheetWriteLocks.delete(lockKey);
+    }
+  }
+}
+
+/**
+ * Discovers the canonical header row, column mapping, data rows, and true bottom
+ * row of a worksheet dynamically without assuming Row 1 or touching shifted/manual blocks.
+ * Aborts immediately if the sheet has data but valid headers cannot be verified.
+ */
+async function inspectWorksheetTable(
+  sheets,
+  spreadsheetId,
+  targetSheet,
+  {
+    columnMapFn,
+    requiredKeys = ['User ID', 'Email Address'],
+    defaultHeaders = [],
+    valueRenderOption = 'FORMATTED_VALUE',
+    allowInitializeIfBlank = true,
+  } = {}
+) {
+  const res = await withSheetsRetry(
+    () => sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A1:ZZ`, { valueRenderOption }),
+    { label: `inspectTable:${targetSheet}` }
+  );
+  const allRows = res.data?.values || [];
+  const hasAnyContent = allRows.some(
+    (row) => Array.isArray(row) && row.some((cell) => String(cell ?? '').trim() !== '')
+  );
+
+  if (!hasAnyContent) {
+    if (!allowInitializeIfBlank || !defaultHeaders.length) {
+      const err = new Error(`Worksheet "${targetSheet}" is empty and missing required header structure.`);
+      err.code = 'HEADER_ROW_MISSING';
+      throw err;
+    }
+    const headers = [...defaultHeaders];
+    await withSheetsRetry(
+      () =>
+        sheets.spreadsheets.values.update({
+          spreadsheetId,
+          range: `'${targetSheet}'!1:1`,
+          valueInputOption: valueRenderOption === 'FORMULA' ? 'RAW' : 'USER_ENTERED',
+          requestBody: { values: [headers] },
+        }),
+      { label: `initHeaders:${targetSheet}` }
+    );
+    return {
+      headerRowNumber: 1,
+      headerColOffset: 0,
+      headers,
+      columnMap: columnMapFn(headers),
+      dataRows: [],
+      lastDataRowNumber: 1,
+      initialized: true,
+    };
+  }
+
+  let bestMatch = null;
+  for (let rIdx = 0; rIdx < allRows.length; rIdx += 1) {
+    const row = allRows[rIdx] || [];
+    // Evaluate colOffset 0 first, then any first non-empty col offset if needed
+    const firstNonEmptyIdx = row.findIndex((cell) => String(cell ?? '').trim() !== '');
+    if (firstNonEmptyIdx === -1) continue;
+
+    const offsetsToTry = firstNonEmptyIdx === 0 ? [0] : [firstNonEmptyIdx];
+    for (const offset of offsetsToTry) {
+      const rawSlice = row.slice(offset);
+      const mapped = columnMapFn(rawSlice);
+      const hasAllRequired = requiredKeys.every((req) => mapped.includes(req));
+      if (!hasAllRequired) continue;
+
+      const candidate = {
+        headerRowNumber: rIdx + 1,
+        headerColOffset: offset,
+        headers: rawSlice,
+        columnMap: mapped,
+      };
+      // Prefer table starting at column A (offset 0) over a shifted fragment
+      if (offset === 0) {
+        bestMatch = candidate;
+        break;
+      }
+      if (!bestMatch) bestMatch = candidate;
+    }
+    if (bestMatch && bestMatch.headerColOffset === 0) break;
+  }
+
+  if (!bestMatch) {
+    const err = new Error(
+      `Expected headers [${requiredKeys.join(', ')}] were not found in "${targetSheet}". Write aborted to protect existing worksheet data.`
+    );
+    err.code = 'HEADER_ROW_MISSING';
+    throw err;
+  }
+
+  const { headerRowNumber, headerColOffset, headers, columnMap } = bestMatch;
+  const rawDataRows = allRows.slice(headerRowNumber);
+  const dataRows = rawDataRows.map((row) =>
+    headerColOffset > 0 ? (row || []).slice(headerColOffset) : row || []
+  );
+
+  let lastDataRowNumber = headerRowNumber;
+  for (let i = dataRows.length - 1; i >= 0; i -= 1) {
+    const slice = (dataRows[i] || []).slice(0, headers.length);
+    const hasNonFormulaData = slice.some((cell) => {
+      const s = String(cell ?? '').trim();
+      return s !== '' && !s.startsWith('=');
+    });
+    if (hasNonFormulaData) {
+      lastDataRowNumber = headerRowNumber + 1 + i;
+      break;
+    }
+  }
+
+  return {
+    headerRowNumber,
+    headerColOffset,
+    headers,
+    columnMap,
+    dataRows,
+    lastDataRowNumber,
+    initialized: false,
+  };
+}
+
+/**
+ * Safely appends rows strictly AFTER `lastDataRowNumber` (which is >= `headerRowNumber`)
+ * using an anchored table bottom range + `INSERT_ROWS`. Never targets `A1` blindly and
+ * verifies via optional `idempotencyCheckFn` before retrying after transient failures.
+ */
+async function appendRowsBottomOnly({
+  sheets,
+  spreadsheetId,
+  targetSheet,
+  headerRowNumber,
+  headerColOffset = 0,
+  headersLength,
+  lastDataRowNumber,
+  rows,
+  valueInputOption = 'RAW',
+  idempotencyCheckFn = null,
+}) {
+  if (!rows || rows.length === 0) {
+    return { appendedStartRow: null, updatedRange: '', deduplicated: false };
+  }
+  if (!Number.isInteger(headerRowNumber) || headerRowNumber < 1) {
+    throw new Error(`Refusing append to "${targetSheet}": invalid headerRowNumber (${headerRowNumber}).`);
+  }
+  const anchorRow = Math.max(headerRowNumber, Number(lastDataRowNumber) || headerRowNumber);
+  if (anchorRow < headerRowNumber || anchorRow < 1) {
+    throw new Error(`Refusing append to "${targetSheet}": invalid anchorRow (${anchorRow}).`);
+  }
+
+  const startColLetter = columnIndexToA1(headerColOffset);
+  const endColLetter = columnIndexToA1(headerColOffset + Math.max(1, headersLength) - 1);
+  const appendRange = `'${targetSheet}'!${startColLetter}${anchorRow}:${endColLetter}${anchorRow}`;
+  const paddedRows =
+    headerColOffset > 0
+      ? rows.map((r) => [...Array(headerColOffset).fill(''), ...r])
+      : rows;
+
+  let attempt = 0;
+  const maxRetries = 3;
+  while (attempt <= maxRetries) {
+    try {
+      const appendRes = await sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: appendRange,
+        valueInputOption,
+        insertDataOption: 'INSERT_ROWS',
+        requestBody: { values: paddedRows },
+      });
+
+      const updatedRange = appendRes.data?.updates?.updatedRange || '';
+      const rowMatch = updatedRange.match(/![A-Z]+(\d+)/i);
+      const parsedStartRow = rowMatch ? parseInt(rowMatch[1], 10) : anchorRow + 1;
+
+      if (parsedStartRow <= headerRowNumber || parsedStartRow <= 1) {
+        throw new Error(
+          `Sheets append safeguard triggered on "${targetSheet}": returned row ${parsedStartRow} is not below header row ${headerRowNumber} (range=${updatedRange}).`
+        );
+      }
+
+      return { appendedStartRow: parsedStartRow, updatedRange, deduplicated: false };
+    } catch (err) {
+      if (attempt >= maxRetries || !isTransientSheetsError(err)) {
+        throw err;
+      }
+      if (typeof idempotencyCheckFn === 'function') {
+        const existingRow = await idempotencyCheckFn().catch(() => null);
+        if (existingRow && existingRow > headerRowNumber) {
+          return {
+            appendedStartRow: existingRow,
+            updatedRange: `'${targetSheet}'!${startColLetter}${existingRow}`,
+            deduplicated: true,
+          };
+        }
+      }
+      const delayMs = 500 * Math.pow(2, attempt);
+      console.warn(`[sheets-sync] Append retry ${attempt + 1}/${maxRetries} on "${targetSheet}" after ${delayMs}ms: ${err.message}`);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      attempt += 1;
+    }
+  }
+}
+
+function onboardingRowHasChanges(headers = [], columnMap = [], nextRow = [], existingRow = []) {
+  for (let i = 0; i < headers.length; i += 1) {
+    if (columnMap[i] === 'Last Synced At') continue;
+    const prevVal = existingRow[i] === undefined || existingRow[i] === null ? '' : String(existingRow[i]).trim();
+    const nextVal = nextRow[i] === undefined || nextRow[i] === null ? '' : String(nextRow[i]).trim();
+    if (prevVal !== nextVal) return true;
+  }
+  return false;
+}
+
 /**
  * Resolves header strings into canonical rowDict field keys.
  */
@@ -311,48 +552,14 @@ function buildColumnMap(headers) {
  * safely without overwriting or reordering existing columns.
  */
 async function ensureSheetHeaders(sheets, spreadsheetId, targetSheet) {
-  const headerRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!1:1`);
-  let headers = headerRes.data.values?.[0] || [];
-
-  if (!headers || headers.length === 0 || !headers.some((h) => String(h).trim() !== '')) {
-    headers = [...SPREADSHEET_COLUMNS];
-    await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: `'${targetSheet}'!1:1`,
-      valueInputOption: 'USER_ENTERED',
-      requestBody: { values: [headers] },
-    });
-    console.log(`[sheets-sync] Initialized header row in sheet "${targetSheet}".`);
-    return headers;
-  }
-
-  const addedHeaders = [];
-  for (const requiredHeader of REQUIRED_SHEET_HEADERS) {
-    const reqNorm = normalizeKey(requiredHeader);
-    const exists = headers.some(
-      (h) => normalizeKey(h) === reqNorm || FIELD_SYNONYMS[normalizeKey(h)] === requiredHeader
-    );
-    if (!exists) {
-      headers.push(requiredHeader);
-      addedHeaders.push(requiredHeader);
-    }
-  }
-
-  if (addedHeaders.length > 0) {
-    try {
-      await sheets.spreadsheets.values.update({
-        spreadsheetId,
-        range: `'${targetSheet}'!1:1`,
-        valueInputOption: 'USER_ENTERED',
-        requestBody: { values: [headers] },
-      });
-      console.log(`[sheets-sync] Appended header(s) [${addedHeaders.join(', ')}] to "${targetSheet}".`);
-    } catch (hdrErr) {
-      console.warn(`[sheets-sync] Could not append header(s) to "${targetSheet}":`, hdrErr.message);
-    }
-  }
-
-  return headers;
+  const table = await inspectWorksheetTable(sheets, spreadsheetId, targetSheet, {
+    columnMapFn: buildColumnMap,
+    requiredKeys: ['User ID', 'Email Address'],
+    defaultHeaders: SPREADSHEET_COLUMNS,
+    valueRenderOption: 'FORMATTED_VALUE',
+    allowInitializeIfBlank: true,
+  });
+  return table.headers;
 }
 
 /**
@@ -502,6 +709,10 @@ function extractOnboardingSheetCategory(existingRowData = [], columnMap = []) {
   if (isMeaningfulSheetCell(rawPackage)) {
     const resolved = resolveCategoryByInput(rawPackage);
     if (resolved) return { categoryConfig: resolved, invalidValue: null };
+    const couponTierResolved = resolveCouponTierByInput(rawPackage);
+    if (couponTierResolved || /^(course access|custom package)$/i.test(rawPackage)) {
+      return { categoryConfig: null, invalidValue: null };
+    }
     return { categoryConfig: null, invalidValue: rawPackage };
   }
 
@@ -666,6 +877,114 @@ async function recordSheetsVerificationState(studentId, email, fields) {
 }
 
 /**
+ * Persists structured Google Sheets synchronization failure diagnostics into ActivityLog
+ * so admins can audit exact learner, source record, failed field, error reason, and time.
+ */
+async function logSheetsSyncFailure({
+  learner = null,
+  sourceRecord = 'LMS Enrolment Sync',
+  failedField = 'sync',
+  errorReason = 'Unknown synchronization error',
+} = {}) {
+  try {
+    if (!mongoose.connection || mongoose.connection.readyState !== 1) return null;
+    const learnerId = learner?._id ? String(learner._id) : '';
+    const email = String(learner?.email || '').trim().toLowerCase();
+    const timestamp = new Date();
+    return await ActivityLog.create({
+      actorId: learner?._id || undefined,
+      actorName: learner?.name || 'Google Sheets Sync',
+      actorEmail: email || 'system@analyticsavenue.in',
+      actorType: 'system',
+      activityGroup: 'admin',
+      category: 'enrolment',
+      action: 'sheets.sync_failed',
+      summary: `Sheets sync failure (${sourceRecord} -> ${failedField}) for ${email || learnerId || 'batch'}: ${String(errorReason).slice(0, 220)}`,
+      entityType: 'user',
+      entityId: learnerId,
+      meta: {
+        learnerId,
+        email,
+        sourceRecord,
+        failedField,
+        errorReason: String(errorReason),
+        timestamp: timestamp.toISOString(),
+      },
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function getSheetsSyncFailures({ limit = 50 } = {}) {
+  if (!mongoose.connection || mongoose.connection.readyState !== 1) return [];
+  const rows = await ActivityLog.find({ action: 'sheets.sync_failed' })
+    .sort({ createdAt: -1 })
+    .limit(Math.max(1, Math.min(Number(limit) || 50, 200)))
+    .lean();
+  return rows.map((r) => ({
+    id: String(r._id),
+    learnerId: r.meta?.learnerId || r.entityId || '',
+    email: r.meta?.email || r.actorEmail || '',
+    learnerName: r.actorName || '',
+    sourceRecord: r.meta?.sourceRecord || '',
+    failedField: r.meta?.failedField || '',
+    errorReason: r.meta?.errorReason || r.summary || '',
+    timestamp: r.meta?.timestamp || (r.createdAt ? new Date(r.createdAt).toISOString() : ''),
+  }));
+}
+
+async function syncMetadataFromRosterOrOnboarding({ user, activation, matchedCat, matchedTab }) {
+  if (!user || !matchedCat) return activation;
+  const now = new Date();
+  let updatedAct = activation;
+
+  if (activation) {
+    const patch = {};
+    if (activation.sheetsVerificationStatus !== 'verified') {
+      patch.sheetsVerificationStatus = 'verified';
+      patch.sheetsVerifiedAt = activation.sheetsVerifiedAt || now;
+      patch.sheetsVerificationError = '';
+    }
+    if (!activation.sheetsVerifiedCategory && matchedCat.category) {
+      patch.sheetsVerifiedCategory = matchedCat.category;
+    }
+    if (!activation.sheetsVerifiedTab && matchedTab) {
+      patch.sheetsVerifiedTab = matchedTab;
+    }
+    if (!activation.pinCategory && matchedCat.category) {
+      patch.pinCategory = matchedCat.category;
+    }
+    if (Object.keys(patch).length > 0) {
+      updatedAct = await DeviceActivation.findByIdAndUpdate(
+        activation._id,
+        { $set: patch },
+        { new: true }
+      ).lean();
+    }
+  }
+
+  if (['A', 'B'].includes(matchedCat.category)) {
+    const expectedClass = matchedCat.category === 'A' ? 'Class A' : 'Class B';
+    if (user.programEnrolled !== 'Enrolled' || user.programEnrolledClass !== expectedClass) {
+      const userPatch = {
+        programEnrolled: 'Enrolled',
+        programEnrolledClass: expectedClass,
+        programEnrolledSyncedAt: now,
+      };
+      if (typeof user.save === 'function') {
+        Object.assign(user, userPatch);
+        await User.findByIdAndUpdate(user._id, { $set: userPatch }).catch(() => {});
+      } else {
+        await User.findByIdAndUpdate(user._id, { $set: userPatch }).catch(() => {});
+      }
+    }
+  }
+
+  return updatedAct;
+}
+
+/**
  * Resolves package/category eligibility from Google Sheets ('lms onboarding profile'
  * and the Class A/B/C roster workbook) and automatically authorizes + sends a
  * deduplicated activation PIN notification without overwriting explicit Admin overrides.
@@ -679,17 +998,19 @@ async function resolveAndAutoAuthorizeFromSheets({
   options = {},
   rosterSnapshot = null,
 }) {
-  if (!user || user.role !== 'student' || user.status === 'deleted' || !user.profileCompleted) {
+  if (!user || user.role !== 'student' || user.status === 'deleted') {
     return { status: 'skipped', activation };
   }
 
-  if (
+  const isManualPreserved = Boolean(
     activation &&
-    (activation.authorizationSource === 'manual' ||
-      activation.sheetsOverrideByAdmin ||
-      (activation.paymentStatus === 'verified' && !activation.authorizationSource && activation.paymentVerifiedBy))
-  ) {
-    return { status: 'manual_preserved', activation };
+      (activation.authorizationSource === 'manual' ||
+        activation.sheetsOverrideByAdmin ||
+        (activation.paymentStatus === 'verified' && !activation.authorizationSource && activation.paymentVerifiedBy))
+  );
+
+  if (!user.profileCompleted && !isManualPreserved && !activation) {
+    return { status: 'skipped', activation };
   }
 
   const onboardingInfo = extractOnboardingSheetCategory(existingRowData || [], columnMap);
@@ -697,7 +1018,7 @@ async function resolveAndAutoAuthorizeFromSheets({
   const rosterSpreadsheetId =
     options.rosterSpreadsheetId !== undefined
       ? options.rosterSpreadsheetId
-      : process.env.LMS_STUDENT_SPREADSHEET_ID || '';
+      : process.env.LMS_STUDENT_SPREADSHEET_ID || DEFAULT_VENDOR_SPREADSHEET_ID;
 
   let rosterMatch = { matched: false, categoryConfig: null, tabTitle: '' };
   if (rosterSpreadsheetId && !options.skipRosterCheck) {
@@ -710,9 +1031,24 @@ async function resolveAndAutoAuthorizeFromSheets({
       });
     } catch (rosterErr) {
       const formatted = formatSyncError(rosterErr, rosterSpreadsheetId, getServiceAccountEmail());
+      if (isManualPreserved) {
+        await logSheetsSyncFailure({
+          learner: user,
+          sourceRecord: 'External Vendors Checklist',
+          failedField: 'sheetsVerificationStatus',
+          errorReason: formatted,
+        });
+        return { status: 'manual_preserved', activation };
+      }
       const failedAct = await recordSheetsVerificationState(user._id, user.email, {
         sheetsVerificationStatus: 'failed',
         sheetsVerificationError: formatted,
+      });
+      await logSheetsSyncFailure({
+        learner: user,
+        sourceRecord: 'External Vendors Checklist',
+        failedField: 'sheetsVerificationStatus',
+        errorReason: formatted,
       });
       return { status: 'failed', error: formatted, activation: failedAct };
     }
@@ -735,12 +1071,32 @@ async function resolveAndAutoAuthorizeFromSheets({
     matchedTab = 'Onboarding Sheet';
   }
 
+  if (isManualPreserved) {
+    const repairedActivation = matchedCat
+      ? await syncMetadataFromRosterOrOnboarding({ user, activation, matchedCat, matchedTab })
+      : activation;
+    return { status: 'manual_preserved', activation: repairedActivation };
+  }
+
+  if (!user.profileCompleted) {
+    const repairedActivation = matchedCat
+      ? await syncMetadataFromRosterOrOnboarding({ user, activation, matchedCat, matchedTab })
+      : activation;
+    return { status: 'skipped', activation: repairedActivation };
+  }
+
   if (!matchedCat) {
     if (onboardingInfo.invalidValue) {
       const errMsg = `Unrecognized package/category in Google Sheets: "${onboardingInfo.invalidValue}"`;
       const failedAct = await recordSheetsVerificationState(user._id, user.email, {
         sheetsVerificationStatus: 'failed',
         sheetsVerificationError: errMsg,
+      });
+      await logSheetsSyncFailure({
+        learner: user,
+        sourceRecord: 'LMS Onboarding Profile',
+        failedField: 'Assigned Package / Assigned PIN Category',
+        errorReason: errMsg,
       });
       return { status: 'failed', error: errMsg, activation: failedAct };
     }
@@ -764,6 +1120,13 @@ async function resolveAndAutoAuthorizeFromSheets({
       notify: true,
     });
 
+    await syncMetadataFromRosterOrOnboarding({
+      user,
+      activation: authResult.activation,
+      matchedCat,
+      matchedTab,
+    });
+
     return {
       status: 'verified',
       category: matchedCat.category,
@@ -777,6 +1140,12 @@ async function resolveAndAutoAuthorizeFromSheets({
     const failedAct = await recordSheetsVerificationState(user._id, user.email, {
       sheetsVerificationStatus: 'failed',
       sheetsVerificationError: msg,
+    });
+    await logSheetsSyncFailure({
+      learner: user,
+      sourceRecord: matchedTab || 'Google Sheets',
+      failedField: 'applyCategoryAuthorization',
+      errorReason: msg,
     });
     return { status: 'failed', error: msg, activation: failedAct };
   }
@@ -826,144 +1195,182 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
       { label: 'selectAppropriateSheet' }
     );
 
-    const headers = await withSheetsRetry(
-      () => ensureSheetHeaders(sheets, spreadsheetId, targetSheet),
-      { label: 'ensureSheetHeaders' }
-    );
-    const columnMap = buildColumnMap(headers);
-
-    // Fetch all existing rows (from row 2 downwards) to search for existing learner
-    const dataRes = await withSheetsRetry(
-      () => sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`),
-      { label: 'readExistingRows' }
-    );
-    const existingRows = dataRes.data.values || [];
-
-    // Identify index of 'User ID' and 'Email Address' in headers
-    const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
-    const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
-
-    const learnerIdStr = String(user._id || user.id || '').trim();
-    const learnerEmailStr = String(user.email || '').trim().toLowerCase();
-
-    let targetRowIndex = -1; // 1-based index in sheet
-
-    for (let i = 0; i < existingRows.length; i++) {
-      const r = existingRows[i];
-      const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
-      const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
-
-      if (
-        (learnerIdStr && rowUserId && rowUserId === learnerIdStr) ||
-        (learnerEmailStr && rowEmail && rowEmail === learnerEmailStr)
-      ) {
-        targetRowIndex = i + 2; // +2 because 1 is header and 0-indexed array starts at row 2
-        break;
-      }
-    }
-
-    const existingRowData = targetRowIndex > 0 ? existingRows[targetRowIndex - 2] || [] : [];
-
-    // Automatically verify eligibility / assigned package from Google Sheets
-    // BEFORE composing the updated row dictionary written back to the sheet.
-    const autoAuth = await resolveAndAutoAuthorizeFromSheets({
-      user,
-      activation,
-      existingRowData,
-      columnMap,
-      sheets,
-      options,
-    });
-    if (autoAuth?.activation) {
-      activation =
-        typeof autoAuth.activation.toObject === 'function'
-          ? autoAuth.activation.toObject()
-          : autoAuth.activation;
-    }
-
-    const syncedAt = new Date();
-    const effectiveAccess = await resolveEffectiveStudentAccess(user).catch(() => null);
-
-    // Prepare standard dictionary of all onboarding fields using resolved activation & access state
-    const rowDict = prepareLearnerSpreadsheetRow(user, activation, { syncedAt, effectiveAccess });
-
-    let action = 'appended';
-
-    if (targetRowIndex > 0) {
-      // UPDATE EXISTING ROW in-place (preserves any unmapped/manual columns)
-      const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
-
-      await withSheetsRetry(
-        () =>
-          sheets.spreadsheets.values.update({
-            spreadsheetId,
-            range: `'${targetSheet}'!A${targetRowIndex}`,
-            valueInputOption: 'USER_ENTERED',
-            requestBody: { values: [updatedRow] },
-          }),
-        { label: `updateRow:${user.email}` }
-      );
-
-      action = 'updated';
-      console.log(
-        `[sheets-sync] Successfully updated row ${targetRowIndex} for ${user.email} (Activation Status="${rowDict['Activation Status']}") in "${targetSheet}".`
-      );
-    } else {
-      // APPEND NEW ROW
-      const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
-      const appendRes = await withSheetsRetry(
-        () =>
-          sheets.spreadsheets.values.append({
-            spreadsheetId,
-            range: `'${targetSheet}'!A1`,
-            valueInputOption: 'USER_ENTERED',
-            insertDataOption: 'INSERT_ROWS',
-            requestBody: { values: [newRow] },
-          }),
-        { label: `appendRow:${user.email}` }
-      );
-
-      action = 'appended';
-      // Extract updated range row if available
-      const updatedRange = appendRes.data.updates?.updatedRange || '';
-      const rowMatch = updatedRange.match(/!A(\d+)/);
-      if (rowMatch) targetRowIndex = parseInt(rowMatch[1], 10);
-      console.log(`[sheets-sync] Successfully appended new row for ${user.email} (Activation Status="${rowDict['Activation Status']}") in "${targetSheet}".`);
-    }
-
-    // Update user sync state in LMS database
-    user.googleSheetsSyncStatus = 'synced';
-    user.googleSheetsSyncedAt = syncedAt;
-    user.googleSheetsSyncError = '';
-    if (targetRowIndex > 0) user.googleSheetsRowIndex = targetRowIndex;
-    user.googleSheetsTabName = targetSheet;
-
-    if (typeof user.save === 'function') {
-      await user.save();
-    } else {
-      await User.findByIdAndUpdate(user._id, {
-        googleSheetsSyncStatus: 'synced',
-        googleSheetsSyncedAt: user.googleSheetsSyncedAt,
-        googleSheetsSyncError: '',
-        googleSheetsRowIndex: user.googleSheetsRowIndex,
-        googleSheetsTabName: targetSheet,
+    return await withSheetWriteLock(spreadsheetId, targetSheet, async () => {
+      const table = await inspectWorksheetTable(sheets, spreadsheetId, targetSheet, {
+        columnMapFn: buildColumnMap,
+        requiredKeys: ['User ID', 'Email Address'],
+        defaultHeaders: SPREADSHEET_COLUMNS,
+        valueRenderOption: 'FORMATTED_VALUE',
+        allowInitializeIfBlank: true,
       });
-    }
 
-    return {
-      success: true,
-      action,
-      sheet: targetSheet,
-      rowIndex: targetRowIndex,
-      spreadsheetId,
-      autoVerification: {
-        status: autoAuth?.status || 'skipped',
-        category: autoAuth?.category || '',
-        sheetsTab: autoAuth?.sheetsTab || '',
-        notificationSent: Boolean(autoAuth?.notificationSentNow),
-        error: autoAuth?.error || '',
-      },
-    };
+      let { headerRowNumber, headerColOffset, headers, columnMap, dataRows: existingRows, lastDataRowNumber } = table;
+
+      // Append only missing required headers at headerRowNumber if safe
+      const missingOnboardingHeaders = REQUIRED_SHEET_HEADERS.filter((reqHdr) => {
+        const reqNorm = normalizeKey(reqHdr);
+        return !headers.some(
+          (h) => normalizeKey(h) === reqNorm || FIELD_SYNONYMS[normalizeKey(h)] === reqHdr
+        );
+      });
+      if (missingOnboardingHeaders.length > 0 && headerColOffset === 0) {
+        const updatedHeaders = [...headers, ...missingOnboardingHeaders];
+        await withSheetsRetry(
+          () =>
+            sheets.spreadsheets.values.update({
+              spreadsheetId,
+              range: `'${targetSheet}'!${headerRowNumber}:${headerRowNumber}`,
+              valueInputOption: 'USER_ENTERED',
+              requestBody: { values: [updatedHeaders] },
+            }),
+          { label: `appendMissingHeaders:${targetSheet}` }
+        );
+        headers = updatedHeaders;
+        columnMap = buildColumnMap(headers);
+      }
+
+      const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
+      const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
+
+      const learnerIdStr = String(user._id || user.id || '').trim();
+      const learnerEmailStr = String(user.email || '').trim().toLowerCase();
+
+      let targetRowIndex = -1;
+      let emailFallbackRowIndex = -1;
+
+      for (let i = 0; i < existingRows.length; i++) {
+        const r = existingRows[i];
+        const rowNumber = headerRowNumber + 1 + i;
+        const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
+        const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
+
+        if (learnerIdStr && rowUserId && rowUserId === learnerIdStr) {
+          targetRowIndex = rowNumber;
+          break;
+        }
+        if (
+          emailFallbackRowIndex === -1 &&
+          learnerEmailStr &&
+          rowEmail &&
+          rowEmail === learnerEmailStr &&
+          (!rowUserId || rowUserId === learnerIdStr)
+        ) {
+          emailFallbackRowIndex = rowNumber;
+        }
+      }
+      if (targetRowIndex === -1 && emailFallbackRowIndex !== -1) {
+        targetRowIndex = emailFallbackRowIndex;
+      }
+
+      const existingRowData =
+        targetRowIndex > headerRowNumber ? existingRows[targetRowIndex - (headerRowNumber + 1)] || [] : [];
+
+      const autoAuth = await resolveAndAutoAuthorizeFromSheets({
+        user,
+        activation,
+        existingRowData,
+        columnMap,
+        sheets,
+        options,
+      });
+      if (autoAuth?.activation) {
+        activation =
+          typeof autoAuth.activation.toObject === 'function'
+            ? autoAuth.activation.toObject()
+            : autoAuth.activation;
+      }
+
+      const syncedAt = new Date();
+      const effectiveAccess = await resolveEffectiveStudentAccess(user).catch(() => null);
+      const rowDict = prepareLearnerSpreadsheetRow(user, activation, { syncedAt, effectiveAccess });
+
+      let action = 'unchanged';
+
+      if (targetRowIndex > headerRowNumber) {
+        const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
+        if (onboardingRowHasChanges(headers, columnMap, updatedRow, existingRowData)) {
+          const startColLetter = columnIndexToA1(headerColOffset);
+          await withSheetsRetry(
+            () =>
+              sheets.spreadsheets.values.update({
+                spreadsheetId,
+                range: `'${targetSheet}'!${startColLetter}${targetRowIndex}`,
+                valueInputOption: 'USER_ENTERED',
+                requestBody: { values: [updatedRow] },
+              }),
+            { label: `updateRow:${user.email}` }
+          );
+          action = 'updated';
+          console.log(
+            `[sheets-sync] Updated row ${targetRowIndex} in "${targetSheet}" for ${learnerIdStr} (Activation Status="${rowDict['Activation Status']}").`
+          );
+        }
+      } else {
+        const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
+        const appendResult = await appendRowsBottomOnly({
+          sheets,
+          spreadsheetId,
+          targetSheet,
+          headerRowNumber,
+          headerColOffset,
+          headersLength: headers.length,
+          lastDataRowNumber,
+          rows: [newRow],
+          valueInputOption: 'USER_ENTERED',
+          idempotencyCheckFn: async () => {
+            const checkRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A${headerRowNumber + 1}:ZZ`);
+            const rowsNow = checkRes.data?.values || [];
+            for (let k = rowsNow.length - 1; k >= 0; k -= 1) {
+              const rowSlice = headerColOffset > 0 ? (rowsNow[k] || []).slice(headerColOffset) : rowsNow[k] || [];
+              const rid = userIdColIdx !== -1 ? String(rowSlice[userIdColIdx] || '').trim() : '';
+              const rem = emailColIdx !== -1 ? String(rowSlice[emailColIdx] || '').trim().toLowerCase() : '';
+              if ((learnerIdStr && rid === learnerIdStr) || (learnerEmailStr && rem === learnerEmailStr && !rid)) {
+                return headerRowNumber + 1 + k;
+              }
+            }
+            return null;
+          },
+        });
+        targetRowIndex = appendResult.appendedStartRow;
+        action = appendResult.deduplicated ? 'unchanged' : 'appended';
+        console.log(
+          `[sheets-sync] ${action} row ${targetRowIndex} in "${targetSheet}" (${appendResult.updatedRange}) for ${learnerIdStr}.`
+        );
+      }
+
+      user.googleSheetsSyncStatus = 'synced';
+      user.googleSheetsSyncedAt = syncedAt;
+      user.googleSheetsSyncError = '';
+      if (targetRowIndex > 0) user.googleSheetsRowIndex = targetRowIndex;
+      user.googleSheetsTabName = targetSheet;
+
+      if (typeof user.save === 'function') {
+        await user.save();
+      } else {
+        await User.findByIdAndUpdate(user._id, {
+          googleSheetsSyncStatus: 'synced',
+          googleSheetsSyncedAt: user.googleSheetsSyncedAt,
+          googleSheetsSyncError: '',
+          googleSheetsRowIndex: user.googleSheetsRowIndex,
+          googleSheetsTabName: targetSheet,
+        });
+      }
+
+      return {
+        success: true,
+        action,
+        sheet: targetSheet,
+        rowIndex: targetRowIndex,
+        spreadsheetId,
+        autoVerification: {
+          status: autoAuth?.status || 'skipped',
+          category: autoAuth?.category || '',
+          sheetsTab: autoAuth?.sheetsTab || '',
+          notificationSent: Boolean(autoAuth?.notificationSentNow),
+          error: autoAuth?.error || '',
+        },
+      };
+    });
   } catch (err) {
     const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
     console.error(`[sheets-sync] Synchronization failed for learner ${user.email}:`, errorMsg);
@@ -986,6 +1393,12 @@ async function syncLearnerProfileToSheets(userOrId, options = {}) {
           sheetsVerificationError: errorMsg,
         });
       }
+      await logSheetsSyncFailure({
+        learner: user,
+        sourceRecord: 'LMS Onboarding Profile',
+        failedField: 'row_sync',
+        errorReason: errorMsg,
+      });
     } catch (saveErr) {
       console.error('[sheets-sync] Could not record sync status to DB:', saveErr.message);
     }
@@ -1107,224 +1520,259 @@ async function migrateHistoricalLearners(options = {}) {
       options.tabName || configuredTab || DEFAULT_TAB_NAME
     );
 
-    // 2. Ensure headers & build column-to-data mapping
-    const headers = await ensureSheetHeaders(sheets, spreadsheetId, targetSheet);
-    const columnMap = buildColumnMap(headers);
+    return await withSheetWriteLock(spreadsheetId, targetSheet, async () => {
+      const table = await inspectWorksheetTable(sheets, spreadsheetId, targetSheet, {
+        columnMapFn: buildColumnMap,
+        requiredKeys: ['User ID', 'Email Address'],
+        defaultHeaders: SPREADSHEET_COLUMNS,
+        valueRenderOption: 'FORMATTED_VALUE',
+        allowInitializeIfBlank: true,
+      });
 
-    const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
-    const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
+      let { headerRowNumber, headerColOffset, headers, columnMap, dataRows: existingRows, lastDataRowNumber } = table;
 
-    // 3. Read all existing rows (row 2 downwards) to build existing row index map
-    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`);
-    const existingRows = dataRes.data.values || [];
-
-    const rowMapByUserId = new Map();
-    const rowMapByEmail = new Map();
-
-    for (let i = 0; i < existingRows.length; i++) {
-      const r = existingRows[i];
-      const sheetRowNumber = i + 2; // Row 1 is header
-      const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
-      const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
-
-      if (rowUserId) rowMapByUserId.set(rowUserId, sheetRowNumber);
-      if (rowEmail) rowMapByEmail.set(rowEmail, sheetRowNumber);
-    }
-
-    // 4. Query eligible learners from MongoDB
-    const query = {
-      role: 'student',
-      status: { $ne: 'deleted' },
-      email: { $not: /@deleted\.local$/i },
-    };
-
-    if (options.onlyCompleted) {
-      query.profileCompleted = true;
-    }
-    if (options.onlyPending) {
-      query.googleSheetsSyncStatus = { $ne: 'synced' };
-    }
-
-    const learners = await User.find(query).sort({ createdAt: 1 });
-    const learnerIds = learners.map((l) => l._id);
-
-    // Fetch activations for all learners
-    const activations = await DeviceActivation.find({ studentId: { $in: learnerIds } })
-      .populate('packageId', 'name identifier slug tier')
-      .lean();
-    const activationMap = new Map();
-    for (const a of activations) {
-      activationMap.set(String(a.studentId), a);
-    }
-
-    const batchUpdates = [];
-    const newRowsToAppend = [];
-    const appendLearnerMeta = [];
-    const updateLearnerMeta = [];
-    const errors = [];
-
-    // Fetch class roster workbook snapshot once for batch auto-verification
-    let rosterSnapshot = null;
-    let rosterSnapshotError = null;
-    const rosterSpreadsheetId =
-      options.rosterSpreadsheetId !== undefined
-        ? options.rosterSpreadsheetId
-        : process.env.LMS_STUDENT_SPREADSHEET_ID || '';
-    if (rosterSpreadsheetId && !options.skipRosterCheck) {
-      try {
-        rosterSnapshot = await fetchRosterSnapshot({
-          spreadsheetId: rosterSpreadsheetId,
-          sheetsClient: options.rosterSheetsClient || sheets,
-        });
-      } catch (snapErr) {
-        rosterSnapshotError = formatSyncError(snapErr, rosterSpreadsheetId, serviceEmail);
+      const missingOnboardingHeaders = REQUIRED_SHEET_HEADERS.filter((reqHdr) => {
+        const reqNorm = normalizeKey(reqHdr);
+        return !headers.some(
+          (h) => normalizeKey(h) === reqNorm || FIELD_SYNONYMS[normalizeKey(h)] === reqHdr
+        );
+      });
+      if (missingOnboardingHeaders.length > 0 && headerColOffset === 0) {
+        const updatedHeaders = [...headers, ...missingOnboardingHeaders];
+        await withSheetsRetry(
+          () =>
+            sheets.spreadsheets.values.update({
+              spreadsheetId,
+              range: `'${targetSheet}'!${headerRowNumber}:${headerRowNumber}`,
+              valueInputOption: 'USER_ENTERED',
+              requestBody: { values: [updatedHeaders] },
+            }),
+          { label: `appendMissingHeaders:${targetSheet}` }
+        );
+        headers = updatedHeaders;
+        columnMap = buildColumnMap(headers);
       }
-    }
 
-    const now = new Date();
+      const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
+      const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
 
-    for (const learner of learners) {
-      const learnerIdStr = String(learner._id).trim();
-      const learnerEmailStr = String(learner.email || '').trim().toLowerCase();
+      const rowMapByUserId = new Map();
+      const rowMapByEmail = new Map();
 
-      const existingRowIdx =
-        (learnerIdStr && rowMapByUserId.get(learnerIdStr)) ||
-        (learnerEmailStr && rowMapByEmail.get(learnerEmailStr)) ||
-        null;
+      for (let i = 0; i < existingRows.length; i++) {
+        const r = existingRows[i];
+        const sheetRowNumber = headerRowNumber + 1 + i;
+        const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
+        const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
 
-      const existingRowData = existingRowIdx ? existingRows[existingRowIdx - 2] || [] : [];
-      let activation = activationMap.get(learnerIdStr) || null;
+        if (rowUserId && !rowMapByUserId.has(rowUserId)) rowMapByUserId.set(rowUserId, sheetRowNumber);
+        if (rowEmail && !rowUserId && !rowMapByEmail.has(rowEmail)) rowMapByEmail.set(rowEmail, sheetRowNumber);
+      }
 
-      if (learner.profileCompleted && !options.skipAutoAuthorization) {
-        if (rosterSnapshotError) {
-          await recordSheetsVerificationState(learner._id, learner.email, {
-            sheetsVerificationStatus: 'failed',
-            sheetsVerificationError: rosterSnapshotError,
+      const query = {
+        role: 'student',
+        status: { $ne: 'deleted' },
+        email: { $not: /@deleted\.local$/i },
+      };
+
+      if (options.onlyCompleted) {
+        query.profileCompleted = true;
+      }
+      if (options.onlyPending) {
+        query.googleSheetsSyncStatus = { $ne: 'synced' };
+      }
+
+      const learners = await User.find(query).sort({ createdAt: 1 });
+      const learnerIds = learners.map((l) => l._id);
+
+      const activations = await DeviceActivation.find({ studentId: { $in: learnerIds } })
+        .populate('packageId', 'name identifier slug tier')
+        .lean();
+      const activationMap = new Map();
+      for (const a of activations) {
+        activationMap.set(String(a.studentId), a);
+      }
+
+      const batchUpdates = [];
+      const newRowsToAppend = [];
+      const appendLearnerMeta = [];
+      const updateLearnerMeta = [];
+      const unchangedLearnerMeta = [];
+      const errors = [];
+
+      let rosterSnapshot = options.rosterSnapshot || null;
+      let rosterSnapshotError = null;
+      const rosterSpreadsheetId =
+        options.rosterSpreadsheetId !== undefined
+          ? options.rosterSpreadsheetId
+          : process.env.LMS_STUDENT_SPREADSHEET_ID || DEFAULT_VENDOR_SPREADSHEET_ID;
+      if (!rosterSnapshot && rosterSpreadsheetId && !options.skipRosterCheck) {
+        try {
+          rosterSnapshot = await fetchRosterSnapshot({
+            spreadsheetId: rosterSpreadsheetId,
+            sheetsClient: options.rosterSheetsClient || sheets,
           });
-        } else {
-          const autoAuth = await resolveAndAutoAuthorizeFromSheets({
-            user: learner,
-            activation,
-            existingRowData,
-            columnMap,
-            sheets,
-            options: { ...options, skipRosterCheck: Boolean(!rosterSpreadsheetId || options.skipRosterCheck) },
-            rosterSnapshot,
-          });
-          if (autoAuth?.activation) {
-            activation =
-              typeof autoAuth.activation.toObject === 'function'
-                ? autoAuth.activation.toObject()
-                : autoAuth.activation;
-          }
+        } catch (snapErr) {
+          rosterSnapshotError = formatSyncError(snapErr, rosterSpreadsheetId, serviceEmail);
         }
       }
 
-      const effectiveAccess = await resolveEffectiveStudentAccess(learner).catch(() => null);
-      const rowDict = prepareLearnerSpreadsheetRow(learner, activation, { syncedAt: now, effectiveAccess });
+      const now = new Date();
+      const startColLetter = columnIndexToA1(headerColOffset);
 
-      if (existingRowIdx) {
-        // UPDATE existing row
-        const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
+      for (const learner of learners) {
+        const learnerIdStr = String(learner._id).trim();
+        const learnerEmailStr = String(learner.email || '').trim().toLowerCase();
 
-        batchUpdates.push({
-          range: `'${targetSheet}'!A${existingRowIdx}`,
-          values: [updatedRow],
-        });
-        updateLearnerMeta.push({
-          learner,
-          rowIndex: existingRowIdx,
-        });
-      } else {
-        // APPEND new row
-        const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
-        newRowsToAppend.push(newRow);
-        appendLearnerMeta.push({
-          learner,
-        });
+        const existingRowIdx =
+          (learnerIdStr && rowMapByUserId.get(learnerIdStr)) ||
+          (learnerEmailStr && rowMapByEmail.get(learnerEmailStr)) ||
+          null;
+
+        const existingRowData =
+          existingRowIdx && existingRowIdx > headerRowNumber
+            ? existingRows[existingRowIdx - (headerRowNumber + 1)] || []
+            : [];
+        let activation = activationMap.get(learnerIdStr) || null;
+
+        if ((learner.profileCompleted || activation) && !options.skipAutoAuthorization) {
+          if (rosterSnapshotError) {
+            await recordSheetsVerificationState(learner._id, learner.email, {
+              sheetsVerificationStatus: 'failed',
+              sheetsVerificationError: rosterSnapshotError,
+            });
+            await logSheetsSyncFailure({
+              learner,
+              sourceRecord: 'External Vendors Checklist',
+              failedField: 'rosterSnapshot',
+              errorReason: rosterSnapshotError,
+            });
+            errors.push({ email: learner.email, error: rosterSnapshotError });
+          } else {
+            const autoAuth = await resolveAndAutoAuthorizeFromSheets({
+              user: learner,
+              activation,
+              existingRowData,
+              columnMap,
+              sheets,
+              options: { ...options, skipRosterCheck: Boolean(!rosterSpreadsheetId || options.skipRosterCheck) },
+              rosterSnapshot,
+            });
+            if (autoAuth?.activation) {
+              activation =
+                typeof autoAuth.activation.toObject === 'function'
+                  ? autoAuth.activation.toObject()
+                  : autoAuth.activation;
+            }
+            if (autoAuth?.status === 'failed' && autoAuth?.error) {
+              errors.push({ email: learner.email, error: autoAuth.error });
+            }
+          }
+        }
+
+        const effectiveAccess = await resolveEffectiveStudentAccess(learner).catch(() => null);
+        const rowDict = prepareLearnerSpreadsheetRow(learner, activation, { syncedAt: now, effectiveAccess });
+
+        if (existingRowIdx && existingRowIdx > headerRowNumber) {
+          const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
+          if (onboardingRowHasChanges(headers, columnMap, updatedRow, existingRowData)) {
+            batchUpdates.push({
+              range: `'${targetSheet}'!${startColLetter}${existingRowIdx}`,
+              values: [updatedRow],
+            });
+            updateLearnerMeta.push({
+              learner,
+              rowIndex: existingRowIdx,
+            });
+          } else {
+            unchangedLearnerMeta.push({
+              learner,
+              rowIndex: existingRowIdx,
+            });
+          }
+        } else {
+          const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
+          newRowsToAppend.push(newRow);
+          appendLearnerMeta.push({
+            learner,
+          });
+        }
       }
-    }
 
-    // Execute batch updates if any
-    if (batchUpdates.length > 0) {
-      await withSheetsRetry(
-        () =>
-          sheets.spreadsheets.values.batchUpdate({
-            spreadsheetId,
-            requestBody: {
-              valueInputOption: 'USER_ENTERED',
-              data: batchUpdates,
-            },
-          }),
-        { label: 'migrateBatchUpdate' }
+      if (batchUpdates.length > 0) {
+        await withSheetsRetry(
+          () =>
+            sheets.spreadsheets.values.batchUpdate({
+              spreadsheetId,
+              requestBody: {
+                valueInputOption: 'USER_ENTERED',
+                data: batchUpdates,
+              },
+            }),
+          { label: 'migrateBatchUpdate' }
+        );
+
+        for (const item of updateLearnerMeta) {
+          await User.findByIdAndUpdate(item.learner._id, {
+            googleSheetsSyncStatus: 'synced',
+            googleSheetsSyncedAt: now,
+            googleSheetsSyncError: '',
+            googleSheetsRowIndex: item.rowIndex,
+            googleSheetsTabName: targetSheet,
+          });
+        }
+      }
+
+      let nextAppendRow = Math.max(headerRowNumber, lastDataRowNumber) + 1;
+      if (newRowsToAppend.length > 0) {
+        const appendRes = await appendRowsBottomOnly({
+          sheets,
+          spreadsheetId,
+          targetSheet,
+          headerRowNumber,
+          headerColOffset,
+          headersLength: headers.length,
+          lastDataRowNumber,
+          rows: newRowsToAppend,
+          valueInputOption: 'USER_ENTERED',
+        });
+        nextAppendRow = appendRes.appendedStartRow || nextAppendRow;
+
+        for (let i = 0; i < appendLearnerMeta.length; i++) {
+          const item = appendLearnerMeta[i];
+          const assignedRow = nextAppendRow + i;
+          await User.findByIdAndUpdate(item.learner._id, {
+            googleSheetsSyncStatus: 'synced',
+            googleSheetsSyncedAt: now,
+            googleSheetsSyncError: '',
+            googleSheetsRowIndex: assignedRow,
+            googleSheetsTabName: targetSheet,
+          });
+        }
+      }
+
+      const insertedCount = newRowsToAppend.length;
+      const updatedCount = batchUpdates.length;
+      const unchangedCount = unchangedLearnerMeta.length;
+
+      console.log(
+        `[sheets-sync] Historical migration complete: ${learners.length} processed (${insertedCount} inserted, ${updatedCount} updated, ${unchangedCount} unchanged, ${errors.length} failed) in "${targetSheet}".`
       );
 
-      for (const item of updateLearnerMeta) {
-        await User.findByIdAndUpdate(item.learner._id, {
-          googleSheetsSyncStatus: 'synced',
-          googleSheetsSyncedAt: now,
-          googleSheetsSyncError: '',
-          googleSheetsRowIndex: item.rowIndex,
-          googleSheetsTabName: targetSheet,
-        });
-      }
-    }
-
-    // Execute append if any
-    let nextAppendRow = existingRows.length + 2;
-    if (newRowsToAppend.length > 0) {
-      const appendRes = await withSheetsRetry(
-        () =>
-          sheets.spreadsheets.values.append({
-            spreadsheetId,
-            range: `'${targetSheet}'!A1`,
-            valueInputOption: 'USER_ENTERED',
-            insertDataOption: 'INSERT_ROWS',
-            requestBody: {
-              values: newRowsToAppend,
-            },
-          }),
-        { label: 'migrateAppend' }
-      );
-
-      const updatedRange = appendRes.data.updates?.updatedRange || '';
-      const rowMatch = updatedRange.match(/!A(\d+)/);
-      if (rowMatch) {
-        nextAppendRow = parseInt(rowMatch[1], 10);
-      }
-
-      for (let i = 0; i < appendLearnerMeta.length; i++) {
-        const item = appendLearnerMeta[i];
-        const assignedRow = nextAppendRow + i;
-        await User.findByIdAndUpdate(item.learner._id, {
-          googleSheetsSyncStatus: 'synced',
-          googleSheetsSyncedAt: now,
-          googleSheetsSyncError: '',
-          googleSheetsRowIndex: assignedRow,
-          googleSheetsTabName: targetSheet,
-        });
-      }
-    }
-
-    const insertedCount = newRowsToAppend.length;
-    const updatedCount = batchUpdates.length;
-
-    console.log(
-      `[sheets-sync] Historical migration complete: ${learners.length} processed (${insertedCount} inserted, ${updatedCount} updated, ${errors.length} failed) in "${targetSheet}".`
-    );
-
-    return {
-      success: true,
-      total: learners.length,
-      processed: learners.length,
-      inserted: insertedCount,
-      updated: updatedCount,
-      skipped: 0,
-      failed: errors.length,
-      errors,
-      sheet: targetSheet,
-      spreadsheetId,
-    };
+      return {
+        success: true,
+        total: learners.length,
+        processed: learners.length,
+        inserted: insertedCount,
+        updated: updatedCount,
+        unchanged: unchangedCount,
+        skipped: 0,
+        failed: errors.length,
+        errors,
+        sheet: targetSheet,
+        spreadsheetId,
+      };
+    });
   } catch (err) {
     const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
     console.error('[sheets-sync] Historical migration failed:', errorMsg);
@@ -1672,9 +2120,17 @@ async function buildSignupTrackingExtra(user, { programResult = null, existingRo
     CouponRedemption.findOne({ studentId: user._id }).sort({ createdAt: -1 }).lean(),
   ]);
 
+  const activeCoupon = effective.activeCouponEntitlement;
+  const latestCoupon = effective.latestCouponEntitlement;
+  const hasRedeemedCouponAccess = Boolean(
+    activeCoupon || (latestAttempt?.status === 'redeemed' && effective.effectiveAccessStatus === 'Active')
+  );
+
   let programEnrolled = user.programEnrolled || '';
   if (programResult?.checked) {
-    programEnrolled = programResult.programEnrolled;
+    programEnrolled = programResult.enrolled || hasRedeemedCouponAccess ? 'Enrolled' : 'Not Enrolled';
+  } else if (hasRedeemedCouponAccess) {
+    programEnrolled = 'Enrolled';
   } else if (!programEnrolled) {
     programEnrolled = 'Not Enrolled';
   }
@@ -1682,6 +2138,9 @@ async function buildSignupTrackingExtra(user, { programResult = null, existingRo
   const matchedClass = programResult?.checked
     ? programResult.matchedClass || ''
     : user.programEnrolledClass || '';
+  const activeCouponLabel = activeCoupon
+    ? resolveCouponTierByInput(activeCoupon.packageTier)?.label || activeCoupon.packageName || ''
+    : latestAttempt?.couponPackageLabel || '';
   const enrollmentCategory =
     matchedClass === 'Class A'
       ? 'Category A'
@@ -1689,10 +2148,10 @@ async function buildSignupTrackingExtra(user, { programResult = null, existingRo
       ? 'Category B'
       : user.fullLmsCouponApproved
       ? 'Admin Approved'
+      : hasRedeemedCouponAccess && activeCouponLabel
+      ? activeCouponLabel
       : 'Not Enrolled';
 
-  const activeCoupon = effective.activeCouponEntitlement;
-  const latestCoupon = effective.latestCouponEntitlement;
   let couponApplied = '';
   let couponCode = '';
   let couponRedemptionStatus = 'Not Redeemed';
@@ -1749,10 +2208,10 @@ async function buildSignupTrackingExtra(user, { programResult = null, existingRo
  * matches in `Enrollment Lookup` are preserved AND active redeemed LMS package
  * coupons evaluate to `Enrolled`.
  */
-function buildProgramEnrolledFormula({ rowNumber, columnMap = [] }) {
+function buildProgramEnrolledFormula({ rowNumber, columnMap = [], headerColOffset = 0 }) {
   const colLetter = (canonicalName, fallbackLetter) => {
     const idx = columnMap.findIndex((k) => k === canonicalName);
-    return idx !== -1 ? columnIndexToA1(idx) : fallbackLetter;
+    return idx !== -1 ? columnIndexToA1(headerColOffset + idx) : fallbackLetter;
   };
   const emailCol = colLetter('Email Address', 'E');
   const lmsStatusCol = colLetter('LMS Access Status', 'P');
@@ -1773,80 +2232,102 @@ function buildProgramEnrolledFormula({ rowNumber, columnMap = [] }) {
  * Returns false if already equal to `targetFormula` or if an unrelated custom
  * formula is present.
  */
+const SIGNUP_LMS_OWNED_FIELDS = new Set([
+  'User ID',
+  'First Name',
+  'Last Name',
+  'Full Name',
+  'Email Address',
+  'Phone Number',
+  'Signup Date & Time',
+  'Account Role',
+  'Registration Status',
+  'Profile Completed',
+  'Coupon Applied',
+  'Coupon Code',
+  'Access Package',
+  'Enrollment Method',
+  'LMS Access Status',
+  'Enrollment Category',
+  'Enrollment Source',
+  'Coupon Redemption Status',
+]);
+
+const SIGNUP_PRESERVE_NON_EMPTY_FIELDS = new Set([
+  'Phone Number',
+  'First Name',
+  'Last Name',
+  'Full Name',
+  'Coupon Applied',
+  'Coupon Code',
+]);
+
 function shouldWriteProgramEnrolledFormula(existingCell, targetFormula) {
   const existing = String(existingCell ?? '').trim();
   if (existing === targetFormula) return false;
   if (!existing || !existing.startsWith('=')) return true;
+  if (existing.includes("'Enrollment Lookup'!A:A") && existing.includes('"Redeemed"')) {
+    return false;
+  }
   return existing.includes("'Enrollment Lookup'!A:A") && existing.includes("'Enrollment Lookup'!B:B");
 }
 
 /**
- * Builds targeted range update entries for a Signup row, preserving `RAW`
- * encoding on all user/backend data cells and applying `USER_ENTERED` solely
- * for the `Program Enrolled` formula cell.
+ * Builds minimal cell-level update entries ONLY for changed LMS-owned Signup columns.
+ * Never touches unchanged cells, unrelated/manual columns, or existing spreadsheet formulas,
+ * and refuses writes to row 1 or header rows.
  */
 function buildSignupRowUpdateRequests({
   targetSheet,
   rowNumber,
-  headers,
-  columnMap,
-  rowDict,
+  headerRowNumber = 1,
+  headerColOffset = 0,
+  headers = [],
+  columnMap = [],
+  rowDict = {},
   existingRowData = [],
 }) {
-  const updatedRow = buildAlignedRow(headers, columnMap, rowDict, existingRowData);
-  const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
   const rawRequests = [];
   const formulaRequests = [];
-
-  if (programColIdx === -1) {
-    if (!rowsEqualShallow(existingRowData, updatedRow)) {
-      rawRequests.push({ range: `'${targetSheet}'!A${rowNumber}`, values: [updatedRow] });
-    }
+  if (!Number.isInteger(rowNumber) || rowNumber <= 1 || rowNumber <= headerRowNumber) {
     return { rawRequests, formulaRequests };
   }
 
-  const targetFormula = buildProgramEnrolledFormula({ rowNumber, columnMap });
-  const existingKCell = String(existingRowData[programColIdx] ?? '');
-  const needsFormulaUpgrade = shouldWriteProgramEnrolledFormula(existingKCell, targetFormula);
-  const preserveKAsFormula = existingKCell.trim().startsWith('=') || needsFormulaUpgrade;
+  const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
+  if (programColIdx !== -1) {
+    const targetFormula = buildProgramEnrolledFormula({ rowNumber, columnMap, headerColOffset });
+    const existingKCell = String(existingRowData[programColIdx] ?? '');
+    if (shouldWriteProgramEnrolledFormula(existingKCell, targetFormula)) {
+      const programColLetter = columnIndexToA1(headerColOffset + programColIdx);
+      formulaRequests.push({
+        range: `'${targetSheet}'!${programColLetter}${rowNumber}`,
+        values: [[targetFormula]],
+      });
+    }
+  }
 
-  if (needsFormulaUpgrade) {
-    const programColLetter = columnIndexToA1(programColIdx);
-    formulaRequests.push({
-      range: `'${targetSheet}'!${programColLetter}${rowNumber}`,
-      values: [[targetFormula]],
+  for (let colOffset = 0; colOffset < headers.length; colOffset += 1) {
+    const fieldKey = columnMap[colOffset];
+    if (!fieldKey || fieldKey === 'Program Enrolled') continue;
+    if (!SIGNUP_LMS_OWNED_FIELDS.has(fieldKey)) continue;
+    if (rowDict[fieldKey] === undefined) continue;
+
+    const existingRaw = existingRowData[colOffset];
+    const existingStr = existingRaw === undefined || existingRaw === null ? '' : String(existingRaw);
+    // Never overwrite formula cells
+    if (existingStr.trim().startsWith('=')) continue;
+
+    const nextStr = rowDict[fieldKey] === null || rowDict[fieldKey] === undefined ? '' : String(rowDict[fieldKey]);
+    if (SIGNUP_PRESERVE_NON_EMPTY_FIELDS.has(fieldKey) && existingStr.trim() !== '' && nextStr.trim() === '') {
+      continue;
+    }
+    if (existingStr.trim() === nextStr.trim()) continue;
+
+    const colLetter = columnIndexToA1(headerColOffset + colOffset);
+    rawRequests.push({
+      range: `'${targetSheet}'!${colLetter}${rowNumber}`,
+      values: [[nextStr]],
     });
-  }
-
-  if (!preserveKAsFormula) {
-    if (!rowsEqualShallow(existingRowData, updatedRow)) {
-      rawRequests.push({ range: `'${targetSheet}'!A${rowNumber}`, values: [updatedRow] });
-    }
-    return { rawRequests, formulaRequests };
-  }
-
-  // Split RAW updates around `Program Enrolled` so formula cells are never overwritten with RAW strings
-  if (programColIdx > 0) {
-    const leftExisting = existingRowData.slice(0, programColIdx);
-    const leftNext = updatedRow.slice(0, programColIdx);
-    if (!rowsEqualShallow(leftExisting, leftNext)) {
-      const endCol = columnIndexToA1(programColIdx - 1);
-      rawRequests.push({
-        range: `'${targetSheet}'!A${rowNumber}:${endCol}${rowNumber}`,
-        values: [leftNext],
-      });
-    }
-  }
-  if (programColIdx + 1 < updatedRow.length) {
-    const startCol = columnIndexToA1(programColIdx + 1);
-    const rightExisting = existingRowData.slice(programColIdx + 1);
-    const rightNext = updatedRow.slice(programColIdx + 1);
-    if (!rowsEqualShallow(rightExisting, rightNext)) {
-      rawRequests.push({
-        range: `'${targetSheet}'!${startCol}${rowNumber}`,
-        values: [rightNext],
-      });
-    }
   }
 
   return { rawRequests, formulaRequests };
@@ -1900,44 +2381,14 @@ async function selectSignupSheet(sheetsApi, spreadsheetId, preferredTab = SIGNUP
  * missing signup headers safely without removing or reordering existing columns.
  */
 async function ensureSignupSheetHeaders(sheets, spreadsheetId, targetSheet) {
-  const headerRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!1:1`);
-  const headers = [...(headerRes.data.values?.[0] || [])];
-
-  if (headers.length === 0 || !headers.some((h) => String(h || '').trim() !== '')) {
-    const initialHeaders = [...SIGNUP_SPREADSHEET_COLUMNS];
-    await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: `'${targetSheet}'!1:1`,
-      valueInputOption: 'RAW',
-      requestBody: { values: [initialHeaders] },
-    });
-    console.log(`[sheets-signup] Initialized header row in "${targetSheet}".`);
-    return initialHeaders;
-  }
-
-  const addedHeaders = [];
-  for (const col of SIGNUP_SPREADSHEET_COLUMNS) {
-    const colNorm = normalizeKey(col);
-    const exists = headers.some(
-      (h) => normalizeKey(h) === colNorm || SIGNUP_FIELD_SYNONYMS[normalizeKey(h)] === col
-    );
-    if (!exists) {
-      headers.push(col);
-      addedHeaders.push(col);
-    }
-  }
-
-  if (addedHeaders.length > 0) {
-    await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: `'${targetSheet}'!1:1`,
-      valueInputOption: 'RAW',
-      requestBody: { values: [headers] },
-    });
-    console.log(`[sheets-signup] Appended missing header(s) [${addedHeaders.join(', ')}] in "${targetSheet}".`);
-  }
-
-  return headers;
+  const table = await inspectWorksheetTable(sheets, spreadsheetId, targetSheet, {
+    columnMapFn: buildSignupColumnMap,
+    requiredKeys: ['User ID', 'Email Address'],
+    defaultHeaders: SIGNUP_SPREADSHEET_COLUMNS,
+    valueRenderOption: 'FORMULA',
+    allowInitializeIfBlank: true,
+  });
+  return table.headers;
 }
 
 function isEligibleStudentSignup(user) {
@@ -1988,166 +2439,217 @@ async function syncStudentSignupToSheets(userOrId, options = {}) {
       options.sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
 
     const targetSheet = await selectSignupSheet(sheets, spreadsheetId, requestedTab);
-    const headers = await ensureSignupSheetHeaders(sheets, spreadsheetId, targetSheet);
-    const columnMap = buildSignupColumnMap(headers);
 
-    const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
-    const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
-
-    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`, {
-      valueRenderOption: 'FORMULA',
-    });
-    const existingRows = dataRes.data.values || [];
-
-    const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
-    const learnerIdStr = String(user._id || user.id || '').trim();
-    const learnerEmailStr = String(user.email || '').trim().toLowerCase();
-
-    // Prefer LMS User ID first; fall back to normalized Email Address
-    let targetRowIndex = -1;
-    let emailFallbackRowIndex = -1;
-    for (let i = 0; i < existingRows.length; i++) {
-      const r = existingRows[i];
-      const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
-      const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
-      if (learnerIdStr && rowUserId && rowUserId === learnerIdStr) {
-        targetRowIndex = i + 2;
-        break;
-      }
-      if (emailFallbackRowIndex === -1 && learnerEmailStr && rowEmail && rowEmail === learnerEmailStr) {
-        emailFallbackRowIndex = i + 2;
-      }
-    }
-    if (targetRowIndex === -1 && emailFallbackRowIndex !== -1) {
-      targetRowIndex = emailFallbackRowIndex;
-    }
-
-    const existingRowData = targetRowIndex > 0 ? existingRows[targetRowIndex - 2] || [] : [];
-
-    // Independent System A lookup (Class A / Class B read-only check). Never blocks if roster lookup errors.
-    let programResult = null;
-    try {
-      programResult = await verifyExternalProgramEnrollment({
-        email: user.email,
-        vendorSpreadsheetId: options.vendorSpreadsheetId,
-        sheetsClient: options.vendorSheetsClient || sheets,
-        snapshot: options.vendorSnapshot || null,
+    return await withSheetWriteLock(spreadsheetId, targetSheet, async () => {
+      const table = await inspectWorksheetTable(sheets, spreadsheetId, targetSheet, {
+        columnMapFn: buildSignupColumnMap,
+        requiredKeys: ['User ID', 'Email Address'],
+        defaultHeaders: SIGNUP_SPREADSHEET_COLUMNS,
+        valueRenderOption: 'FORMULA',
+        allowInitializeIfBlank: true,
       });
-    } catch (programErr) {
-      console.warn('[sheets-signup] Vendor Class A/B check skipped:', programErr.message);
-    }
 
-    const extraFields = await buildSignupTrackingExtra(user, {
-      programResult,
-      existingRowData,
-      columnMap,
-    });
-    const rowDict = prepareSignupSpreadsheetRow(user, extraFields);
-    let action = 'unchanged';
+      const { headerRowNumber, headerColOffset, headers, columnMap, dataRows: existingRows, lastDataRowNumber } = table;
+      const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
+      const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
+      const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
+      const learnerIdStr = String(user._id || user.id || '').trim();
+      const learnerEmailStr = String(user.email || '').trim().toLowerCase();
 
-    if (targetRowIndex > 0) {
-      const { rawRequests, formulaRequests } = buildSignupRowUpdateRequests({
-        targetSheet,
-        rowNumber: targetRowIndex,
-        headers,
-        columnMap,
-        rowDict,
+      // Match User ID first; only use normalized Email Address on rows without a conflicting User ID
+      let targetRowIndex = -1;
+      let emailFallbackRowIndex = -1;
+      for (let i = 0; i < existingRows.length; i++) {
+        const r = existingRows[i];
+        const rowNumber = headerRowNumber + 1 + i;
+        const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
+        const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
+        if (learnerIdStr && rowUserId && rowUserId === learnerIdStr) {
+          targetRowIndex = rowNumber;
+          break;
+        }
+        if (
+          emailFallbackRowIndex === -1 &&
+          learnerEmailStr &&
+          rowEmail &&
+          rowEmail === learnerEmailStr &&
+          (!rowUserId || rowUserId === learnerIdStr)
+        ) {
+          emailFallbackRowIndex = rowNumber;
+        }
+      }
+      if (targetRowIndex === -1 && emailFallbackRowIndex !== -1) {
+        targetRowIndex = emailFallbackRowIndex;
+      }
+
+      const existingRowData =
+        targetRowIndex > headerRowNumber ? existingRows[targetRowIndex - (headerRowNumber + 1)] || [] : [];
+
+      // Independent System A lookup (Class A / Class B read-only check). Never blocks if roster lookup errors.
+      let programResult = null;
+      try {
+        programResult = await verifyExternalProgramEnrollment({
+          email: user.email,
+          vendorSpreadsheetId: options.vendorSpreadsheetId,
+          sheetsClient: options.vendorSheetsClient || sheets,
+          snapshot: options.vendorSnapshot || null,
+        });
+      } catch (programErr) {
+        console.warn('[sheets-signup] Vendor Class A/B check skipped:', programErr.message);
+      }
+
+      const extraFields = await buildSignupTrackingExtra(user, {
+        programResult,
         existingRowData,
+        columnMap,
       });
-      if (rawRequests.length > 0) {
-        await sheets.spreadsheets.values.batchUpdate({
-          spreadsheetId,
-          requestBody: {
-            valueInputOption: 'RAW',
-            data: rawRequests,
-          },
+      const rowDict = prepareSignupSpreadsheetRow(user, extraFields);
+      let action = 'unchanged';
+
+      if (targetRowIndex > headerRowNumber) {
+        const { rawRequests, formulaRequests } = buildSignupRowUpdateRequests({
+          targetSheet,
+          rowNumber: targetRowIndex,
+          headerRowNumber,
+          headerColOffset,
+          headers,
+          columnMap,
+          rowDict,
+          existingRowData,
         });
-        action = 'updated';
-      }
-      if (formulaRequests.length > 0) {
-        await sheets.spreadsheets.values.batchUpdate({
-          spreadsheetId,
-          requestBody: {
-            valueInputOption: 'USER_ENTERED',
-            data: formulaRequests,
-          },
-        });
-        action = 'updated';
-      }
-    } else {
-      const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
-      if (programColIdx !== -1) {
-        newRow[programColIdx] = '';
-      }
-      const appendRes = await sheets.spreadsheets.values.append({
-        spreadsheetId,
-        range: `'${targetSheet}'!A1`,
-        valueInputOption: 'RAW',
-        insertDataOption: 'INSERT_ROWS',
-        requestBody: { values: [newRow] },
-      });
-      action = 'appended';
-      const updatedRange = appendRes.data.updates?.updatedRange || '';
-      const rowMatch = updatedRange.match(/!A(\d+)/);
-      if (rowMatch) {
-        targetRowIndex = parseInt(rowMatch[1], 10);
+        if (rawRequests.length > 0) {
+          await withSheetsRetry(
+            () =>
+              sheets.spreadsheets.values.batchUpdate({
+                spreadsheetId,
+                requestBody: {
+                  valueInputOption: 'RAW',
+                  data: rawRequests,
+                },
+              }),
+            { label: `signupUpdateRaw:${learnerIdStr}` }
+          );
+          action = 'updated';
+        }
+        if (formulaRequests.length > 0) {
+          await withSheetsRetry(
+            () =>
+              sheets.spreadsheets.values.batchUpdate({
+                spreadsheetId,
+                requestBody: {
+                  valueInputOption: 'USER_ENTERED',
+                  data: formulaRequests,
+                },
+              }),
+            { label: `signupUpdateFormula:${learnerIdStr}` }
+          );
+          action = 'updated';
+        }
+        if (action === 'updated') {
+          console.log(
+            `[sheets-signup] op=UPDATE signupId=${learnerIdStr} row=${targetRowIndex} cells=${rawRequests.length + formulaRequests.length} result=success`
+          );
+        }
       } else {
-        targetRowIndex = existingRows.length + 2;
-      }
-
-      if (programColIdx !== -1 && targetRowIndex > 0) {
-        const programColLetter = columnIndexToA1(programColIdx);
-        const formula = buildProgramEnrolledFormula({ rowNumber: targetRowIndex, columnMap });
-        await sheets.spreadsheets.values.batchUpdate({
+        const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
+        if (programColIdx !== -1) {
+          newRow[programColIdx] = '';
+        }
+        const appendResult = await appendRowsBottomOnly({
+          sheets,
           spreadsheetId,
-          requestBody: {
-            valueInputOption: 'USER_ENTERED',
-            data: [
-              {
-                range: `'${targetSheet}'!${programColLetter}${targetRowIndex}`,
-                values: [[formula]],
-              },
-            ],
+          targetSheet,
+          headerRowNumber,
+          headerColOffset,
+          headersLength: headers.length,
+          lastDataRowNumber,
+          rows: [newRow],
+          valueInputOption: 'RAW',
+          idempotencyCheckFn: async () => {
+            const checkRes = await sheetsApiGetSafe(
+              sheets,
+              spreadsheetId,
+              `'${targetSheet}'!A${headerRowNumber + 1}:ZZ`,
+              { valueRenderOption: 'FORMULA' }
+            );
+            const rowsNow = checkRes.data?.values || [];
+            for (let k = rowsNow.length - 1; k >= 0; k -= 1) {
+              const rowSlice = headerColOffset > 0 ? (rowsNow[k] || []).slice(headerColOffset) : rowsNow[k] || [];
+              const rid = userIdColIdx !== -1 ? String(rowSlice[userIdColIdx] || '').trim() : '';
+              if (learnerIdStr && rid === learnerIdStr) {
+                return headerRowNumber + 1 + k;
+              }
+            }
+            return null;
           },
         });
+        targetRowIndex = appendResult.appendedStartRow;
+        action = appendResult.deduplicated ? 'unchanged' : 'appended';
+
+        if (!appendResult.deduplicated && programColIdx !== -1 && targetRowIndex > headerRowNumber) {
+          const programColLetter = columnIndexToA1(headerColOffset + programColIdx);
+          const formula = buildProgramEnrolledFormula({ rowNumber: targetRowIndex, columnMap, headerColOffset });
+          await withSheetsRetry(
+            () =>
+              sheets.spreadsheets.values.batchUpdate({
+                spreadsheetId,
+                requestBody: {
+                  valueInputOption: 'USER_ENTERED',
+                  data: [
+                    {
+                      range: `'${targetSheet}'!${programColLetter}${targetRowIndex}`,
+                      values: [[formula]],
+                    },
+                  ],
+                },
+              }),
+            { label: `signupAppendFormula:${learnerIdStr}` }
+          );
+        }
+        console.log(
+          `[sheets-signup] op=APPEND signupId=${learnerIdStr} range=${appendResult.updatedRange} deduplicated=${appendResult.deduplicated} result=success`
+        );
       }
-    }
 
-    const syncedAt = new Date();
-    const updateDoc = {
-      googleSheetsSignupSyncStatus: 'synced',
-      googleSheetsSignupSyncedAt: syncedAt,
-      googleSheetsSignupSyncError: '',
-      googleSheetsSignupTabName: targetSheet,
-      signupAccessSyncPending: false,
-      signupAccessSyncError: '',
-      signupAccessSyncedAt: syncedAt,
-    };
-    if (programResult?.checked) {
-      updateDoc.programEnrolled = programResult.programEnrolled;
-      updateDoc.programEnrolledClass = programResult.matchedClass || '';
-      updateDoc.programEnrolledCheckedAt = syncedAt;
-    } else if (!user.programEnrolled) {
-      updateDoc.programEnrolled = extraFields.programEnrolled;
-    }
-    if (targetRowIndex > 0) {
-      updateDoc.googleSheetsSignupRowIndex = targetRowIndex;
-    }
+      const syncedAt = new Date();
+      const updateDoc = {
+        googleSheetsSignupSyncStatus: 'synced',
+        googleSheetsSignupSyncedAt: syncedAt,
+        googleSheetsSignupSyncError: '',
+        googleSheetsSignupTabName: targetSheet,
+        signupAccessSyncPending: false,
+        signupAccessSyncError: '',
+        signupAccessSyncedAt: syncedAt,
+      };
+      if (programResult?.checked) {
+        updateDoc.programEnrolled =
+          programResult.enrolled || extraFields.couponRedemptionStatus === 'Redeemed'
+            ? 'Enrolled'
+            : 'Not Enrolled';
+        updateDoc.programEnrolledClass = programResult.matchedClass || '';
+        updateDoc.programEnrolledCheckedAt = syncedAt;
+      } else if (!user.programEnrolled || extraFields.couponRedemptionStatus === 'Redeemed') {
+        updateDoc.programEnrolled = extraFields.programEnrolled;
+      }
+      if (targetRowIndex > 0) {
+        updateDoc.googleSheetsSignupRowIndex = targetRowIndex;
+      }
 
-    await User.findByIdAndUpdate(user._id, updateDoc);
-    if (typeof user === 'object') {
-      Object.assign(user, updateDoc);
-    }
+      await User.findByIdAndUpdate(user._id, updateDoc);
+      if (typeof user === 'object') {
+        Object.assign(user, updateDoc);
+      }
 
-    return {
-      success: true,
-      action,
-      sheet: targetSheet,
-      rowIndex: targetRowIndex,
-      spreadsheetId,
-      programEnrolled: extraFields.programEnrolled,
-      tracking: extraFields,
-    };
+      return {
+        success: true,
+        action,
+        sheet: targetSheet,
+        rowIndex: targetRowIndex,
+        spreadsheetId,
+        programEnrolled: extraFields.programEnrolled,
+        tracking: extraFields,
+      };
+    });
   } catch (err) {
     const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
     console.error(`[sheets-signup] Sync failed for ${user.email}:`, errorMsg);
@@ -2204,226 +2706,263 @@ async function backfillHistoricalSignups(options = {}) {
       options.sheetsClient || google.sheets({ version: 'v4', auth: getAuthClient() });
 
     const targetSheet = await selectSignupSheet(sheets, spreadsheetId, requestedTab);
-    const headers = await ensureSignupSheetHeaders(sheets, spreadsheetId, targetSheet);
-    const columnMap = buildSignupColumnMap(headers);
 
-    const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
-    const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
-
-    const dataRes = await sheetsApiGetSafe(sheets, spreadsheetId, `'${targetSheet}'!A2:ZZ`, {
-      valueRenderOption: 'FORMULA',
-    });
-    const existingRows = dataRes.data.values || [];
-
-    const rowMapByUserId = new Map();
-    const rowMapByEmail = new Map();
-
-    for (let i = 0; i < existingRows.length; i++) {
-      const r = existingRows[i];
-      const sheetRowNumber = i + 2;
-      const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
-      const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
-      if (rowUserId && !rowMapByUserId.has(rowUserId)) rowMapByUserId.set(rowUserId, sheetRowNumber);
-      if (rowEmail && !rowMapByEmail.has(rowEmail)) rowMapByEmail.set(rowEmail, sheetRowNumber);
-    }
-
-    let vendorSnapshot = options.vendorSnapshot || null;
-    if (!vendorSnapshot && !options.skipVendorCheck) {
-      try {
-        vendorSnapshot = await fetchVendorChecklistSnapshot({
-          spreadsheetId: options.vendorSpreadsheetId,
-          sheetsClient: options.vendorSheetsClient || sheets,
-        });
-      } catch (snapErr) {
-        console.warn('[sheets-signup] Vendor snapshot unavailable during batch sync:', snapErr.message);
-      }
-    }
-
-    const students = await User.find(query).sort({ createdAt: 1, _id: 1 }).lean();
-
-    const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
-    const batchUpdates = [];
-    const formulaUpdates = [];
-    const updateLearnerMeta = [];
-    const unchangedLearnerMeta = [];
-    const newRowsToAppend = [];
-    const appendLearnerMeta = [];
-    const seenIds = new Set();
-    const seenEmails = new Set();
-
-    for (const student of students) {
-      const learnerIdStr = String(student._id).trim();
-      const learnerEmailStr = String(student.email || '').trim().toLowerCase();
-
-      if ((learnerIdStr && seenIds.has(learnerIdStr)) || (learnerEmailStr && seenEmails.has(learnerEmailStr))) {
-        continue;
-      }
-      if (learnerIdStr) seenIds.add(learnerIdStr);
-      if (learnerEmailStr) seenEmails.add(learnerEmailStr);
-
-      const existingRowIdx =
-        (learnerIdStr && rowMapByUserId.get(learnerIdStr)) ||
-        (learnerEmailStr && rowMapByEmail.get(learnerEmailStr)) ||
-        null;
-
-      const existingRowData = existingRowIdx ? existingRows[existingRowIdx - 2] || [] : [];
-
-      const programResult = vendorSnapshot
-        ? await verifyExternalProgramEnrollment({
-            email: student.email,
-            snapshot: vendorSnapshot,
-          })
-        : null;
-
-      const extraFields = await buildSignupTrackingExtra(student, {
-        programResult,
-        existingRowData,
-        columnMap,
+    return await withSheetWriteLock(spreadsheetId, targetSheet, async () => {
+      const table = await inspectWorksheetTable(sheets, spreadsheetId, targetSheet, {
+        columnMapFn: buildSignupColumnMap,
+        requiredKeys: ['User ID', 'Email Address'],
+        defaultHeaders: SIGNUP_SPREADSHEET_COLUMNS,
+        valueRenderOption: 'FORMULA',
+        allowInitializeIfBlank: true,
       });
 
-      const rowDict = prepareSignupSpreadsheetRow(student, extraFields);
+      const { headerRowNumber, headerColOffset, headers, columnMap, dataRows: existingRows, lastDataRowNumber } = table;
+      const userIdColIdx = columnMap.findIndex((k) => k === 'User ID');
+      const emailColIdx = columnMap.findIndex((k) => k === 'Email Address');
 
-      if (existingRowIdx) {
-        const { rawRequests, formulaRequests } = buildSignupRowUpdateRequests({
-          targetSheet,
-          rowNumber: existingRowIdx,
-          headers,
-          columnMap,
-          rowDict,
+      const rowMapByUserId = new Map();
+      const rowMapByEmail = new Map();
+
+      for (let i = 0; i < existingRows.length; i++) {
+        const r = existingRows[i];
+        const sheetRowNumber = headerRowNumber + 1 + i;
+        const rowUserId = userIdColIdx !== -1 && r[userIdColIdx] ? String(r[userIdColIdx]).trim() : '';
+        const rowEmail = emailColIdx !== -1 && r[emailColIdx] ? String(r[emailColIdx]).trim().toLowerCase() : '';
+        if (rowUserId && !rowMapByUserId.has(rowUserId)) rowMapByUserId.set(rowUserId, sheetRowNumber);
+        if (rowEmail && !rowUserId && !rowMapByEmail.has(rowEmail)) rowMapByEmail.set(rowEmail, sheetRowNumber);
+      }
+
+      let vendorSnapshot = options.vendorSnapshot || null;
+      if (!vendorSnapshot && !options.skipVendorCheck) {
+        try {
+          vendorSnapshot = await fetchVendorChecklistSnapshot({
+            spreadsheetId: options.vendorSpreadsheetId,
+            sheetsClient: options.vendorSheetsClient || sheets,
+          });
+        } catch (snapErr) {
+          console.warn('[sheets-signup] Vendor snapshot unavailable during batch sync:', snapErr.message);
+        }
+      }
+
+      const students = await User.find(query).sort({ createdAt: 1, _id: 1 }).lean();
+
+      const programColIdx = columnMap.findIndex((k) => k === 'Program Enrolled');
+      const batchUpdates = [];
+      const formulaUpdates = [];
+      const updateLearnerMeta = [];
+      const unchangedLearnerMeta = [];
+      const newRowsToAppend = [];
+      const appendLearnerMeta = [];
+      const seenIds = new Set();
+
+      for (const student of students) {
+        const learnerIdStr = String(student._id).trim();
+        if (learnerIdStr && seenIds.has(learnerIdStr)) continue;
+        if (learnerIdStr) seenIds.add(learnerIdStr);
+
+        const learnerEmailStr = String(student.email || '').trim().toLowerCase();
+        const existingRowIdx =
+          (learnerIdStr && rowMapByUserId.get(learnerIdStr)) ||
+          (learnerEmailStr && rowMapByEmail.get(learnerEmailStr)) ||
+          null;
+
+        const existingRowData =
+          existingRowIdx && existingRowIdx > headerRowNumber
+            ? existingRows[existingRowIdx - (headerRowNumber + 1)] || []
+            : [];
+
+        const programResult = vendorSnapshot
+          ? await verifyExternalProgramEnrollment({
+              email: student.email,
+              snapshot: vendorSnapshot,
+            })
+          : null;
+
+        const extraFields = await buildSignupTrackingExtra(student, {
+          programResult,
           existingRowData,
+          columnMap,
         });
-        if (rawRequests.length === 0 && formulaRequests.length === 0) {
-          unchangedLearnerMeta.push({ student, rowIndex: existingRowIdx, programResult });
+
+        const rowDict = prepareSignupSpreadsheetRow(student, extraFields);
+
+        if (existingRowIdx && existingRowIdx > headerRowNumber) {
+          const { rawRequests, formulaRequests } = buildSignupRowUpdateRequests({
+            targetSheet,
+            rowNumber: existingRowIdx,
+            headerRowNumber,
+            headerColOffset,
+            headers,
+            columnMap,
+            rowDict,
+            existingRowData,
+          });
+          if (rawRequests.length === 0 && formulaRequests.length === 0) {
+            unchangedLearnerMeta.push({
+              student,
+              rowIndex: existingRowIdx,
+              programResult,
+              programEnrolledResolved: extraFields.programEnrolled,
+            });
+          } else {
+            if (rawRequests.length > 0) batchUpdates.push(...rawRequests);
+            if (formulaRequests.length > 0) formulaUpdates.push(...formulaRequests);
+            updateLearnerMeta.push({
+              student,
+              rowIndex: existingRowIdx,
+              programResult,
+              programEnrolledResolved: extraFields.programEnrolled,
+            });
+          }
         } else {
-          if (rawRequests.length > 0) batchUpdates.push(...rawRequests);
-          if (formulaRequests.length > 0) formulaUpdates.push(...formulaRequests);
-          updateLearnerMeta.push({ student, rowIndex: existingRowIdx, programResult });
+          const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
+          if (programColIdx !== -1) {
+            newRow[programColIdx] = '';
+          }
+          newRowsToAppend.push(newRow);
+          appendLearnerMeta.push({
+            student,
+            programResult,
+            programEnrolledResolved: extraFields.programEnrolled,
+          });
         }
-      } else {
-        const newRow = buildAlignedRow(headers, columnMap, rowDict, []);
-        if (programColIdx !== -1) {
-          newRow[programColIdx] = '';
-        }
-        newRowsToAppend.push(newRow);
-        appendLearnerMeta.push({ student, programResult });
-      }
-    }
-
-    const now = new Date();
-
-    // Update changed existing rows in chunks (RAW data + USER_ENTERED formula)
-    const UPDATE_CHUNK = 250;
-    for (let i = 0; i < batchUpdates.length; i += UPDATE_CHUNK) {
-      const chunk = batchUpdates.slice(i, i + UPDATE_CHUNK);
-      await sheets.spreadsheets.values.batchUpdate({
-        spreadsheetId,
-        requestBody: {
-          valueInputOption: 'RAW',
-          data: chunk,
-        },
-      });
-    }
-    for (let i = 0; i < formulaUpdates.length; i += UPDATE_CHUNK) {
-      const chunk = formulaUpdates.slice(i, i + UPDATE_CHUNK);
-      await sheets.spreadsheets.values.batchUpdate({
-        spreadsheetId,
-        requestBody: {
-          valueInputOption: 'USER_ENTERED',
-          data: chunk,
-        },
-      });
-    }
-
-    for (const item of [...updateLearnerMeta, ...unchangedLearnerMeta]) {
-      const updateFields = {
-        googleSheetsSignupSyncStatus: 'synced',
-        googleSheetsSignupSyncedAt: now,
-        googleSheetsSignupSyncError: '',
-        googleSheetsSignupRowIndex: item.rowIndex,
-        googleSheetsSignupTabName: targetSheet,
-        signupAccessSyncPending: false,
-        signupAccessSyncError: '',
-        signupAccessSyncedAt: now,
-      };
-      if (item.programResult?.checked) {
-        updateFields.programEnrolled = item.programResult.programEnrolled;
-        updateFields.programEnrolledClass = item.programResult.matchedClass || '';
-        updateFields.programEnrolledCheckedAt = now;
-      }
-      await User.findByIdAndUpdate(item.student._id, updateFields);
-    }
-
-    // Append missing student signups in chunks
-    let nextAppendRow = existingRows.length + 2;
-    const APPEND_CHUNK = 500;
-    let appendedOffset = 0;
-    for (let i = 0; i < newRowsToAppend.length; i += APPEND_CHUNK) {
-      const rowChunk = newRowsToAppend.slice(i, i + APPEND_CHUNK);
-      const metaChunk = appendLearnerMeta.slice(i, i + APPEND_CHUNK);
-
-      const appendRes = await sheets.spreadsheets.values.append({
-        spreadsheetId,
-        range: `'${targetSheet}'!A1`,
-        valueInputOption: 'RAW',
-        insertDataOption: 'INSERT_ROWS',
-        requestBody: { values: rowChunk },
-      });
-
-      const updatedRange = appendRes.data.updates?.updatedRange || '';
-      const rowMatch = updatedRange.match(/!A(\d+)/);
-      const chunkStartRow = rowMatch ? parseInt(rowMatch[1], 10) : nextAppendRow + appendedOffset;
-
-      if (programColIdx !== -1 && metaChunk.length > 0) {
-        const programColLetter = columnIndexToA1(programColIdx);
-        const appendedFormulaUpdates = metaChunk.map((_, j) => {
-          const rowNum = chunkStartRow + j;
-          return {
-            range: `'${targetSheet}'!${programColLetter}${rowNum}`,
-            values: [[buildProgramEnrolledFormula({ rowNumber: rowNum, columnMap })]],
-          };
-        });
-        await sheets.spreadsheets.values.batchUpdate({
-          spreadsheetId,
-          requestBody: {
-            valueInputOption: 'USER_ENTERED',
-            data: appendedFormulaUpdates,
-          },
-        });
       }
 
-      for (let j = 0; j < metaChunk.length; j++) {
-        const item = metaChunk[j];
+      const now = new Date();
+
+      const UPDATE_CHUNK = 250;
+      for (let i = 0; i < batchUpdates.length; i += UPDATE_CHUNK) {
+        const chunk = batchUpdates.slice(i, i + UPDATE_CHUNK);
+        await withSheetsRetry(
+          () =>
+            sheets.spreadsheets.values.batchUpdate({
+              spreadsheetId,
+              requestBody: {
+                valueInputOption: 'RAW',
+                data: chunk,
+              },
+            }),
+          { label: 'signupBatchUpdateRaw' }
+        );
+      }
+      for (let i = 0; i < formulaUpdates.length; i += UPDATE_CHUNK) {
+        const chunk = formulaUpdates.slice(i, i + UPDATE_CHUNK);
+        await withSheetsRetry(
+          () =>
+            sheets.spreadsheets.values.batchUpdate({
+              spreadsheetId,
+              requestBody: {
+                valueInputOption: 'USER_ENTERED',
+                data: chunk,
+              },
+            }),
+          { label: 'signupBatchUpdateFormula' }
+        );
+      }
+
+      for (const item of [...updateLearnerMeta, ...unchangedLearnerMeta]) {
         const updateFields = {
           googleSheetsSignupSyncStatus: 'synced',
           googleSheetsSignupSyncedAt: now,
           googleSheetsSignupSyncError: '',
-          googleSheetsSignupRowIndex: chunkStartRow + j,
+          googleSheetsSignupRowIndex: item.rowIndex,
           googleSheetsSignupTabName: targetSheet,
           signupAccessSyncPending: false,
           signupAccessSyncError: '',
           signupAccessSyncedAt: now,
         };
         if (item.programResult?.checked) {
-          updateFields.programEnrolled = item.programResult.programEnrolled;
+          updateFields.programEnrolled = item.programEnrolledResolved || item.programResult.programEnrolled;
           updateFields.programEnrolledClass = item.programResult.matchedClass || '';
           updateFields.programEnrolledCheckedAt = now;
+        } else if (item.programEnrolledResolved === 'Enrolled') {
+          updateFields.programEnrolled = 'Enrolled';
         }
         await User.findByIdAndUpdate(item.student._id, updateFields);
       }
-      appendedOffset += rowChunk.length;
-    }
 
-    return {
-      success: true,
-      spreadsheetId,
-      sheet: targetSheet,
-      total: students.length,
-      inserted: newRowsToAppend.length,
-      updated: updateLearnerMeta.length,
-      unchanged: unchangedLearnerMeta.length,
-      failed: 0,
-      errors: [],
-    };
+      let currentAnchorRow = Math.max(headerRowNumber, lastDataRowNumber);
+      const APPEND_CHUNK = 500;
+      for (let i = 0; i < newRowsToAppend.length; i += APPEND_CHUNK) {
+        const rowChunk = newRowsToAppend.slice(i, i + APPEND_CHUNK);
+        const metaChunk = appendLearnerMeta.slice(i, i + APPEND_CHUNK);
+
+        const appendResult = await appendRowsBottomOnly({
+          sheets,
+          spreadsheetId,
+          targetSheet,
+          headerRowNumber,
+          headerColOffset,
+          headersLength: headers.length,
+          lastDataRowNumber: currentAnchorRow,
+          rows: rowChunk,
+          valueInputOption: 'RAW',
+        });
+
+        const chunkStartRow = appendResult.appendedStartRow || currentAnchorRow + 1;
+        currentAnchorRow = chunkStartRow + rowChunk.length - 1;
+
+        if (programColIdx !== -1 && metaChunk.length > 0) {
+          const programColLetter = columnIndexToA1(headerColOffset + programColIdx);
+          const appendedFormulaUpdates = metaChunk.map((_, j) => {
+            const rowNum = chunkStartRow + j;
+            return {
+              range: `'${targetSheet}'!${programColLetter}${rowNum}`,
+              values: [[buildProgramEnrolledFormula({ rowNumber: rowNum, columnMap, headerColOffset })]],
+            };
+          });
+          await withSheetsRetry(
+            () =>
+              sheets.spreadsheets.values.batchUpdate({
+                spreadsheetId,
+                requestBody: {
+                  valueInputOption: 'USER_ENTERED',
+                  data: appendedFormulaUpdates,
+                },
+              }),
+            { label: 'signupBatchAppendFormula' }
+          );
+        }
+
+        for (let j = 0; j < metaChunk.length; j++) {
+          const item = metaChunk[j];
+          const updateFields = {
+            googleSheetsSignupSyncStatus: 'synced',
+            googleSheetsSignupSyncedAt: now,
+            googleSheetsSignupSyncError: '',
+            googleSheetsSignupRowIndex: chunkStartRow + j,
+            googleSheetsSignupTabName: targetSheet,
+            signupAccessSyncPending: false,
+            signupAccessSyncError: '',
+            signupAccessSyncedAt: now,
+          };
+          if (item.programResult?.checked) {
+            updateFields.programEnrolled = item.programEnrolledResolved || item.programResult.programEnrolled;
+            updateFields.programEnrolledClass = item.programResult.matchedClass || '';
+            updateFields.programEnrolledCheckedAt = now;
+          } else if (item.programEnrolledResolved === 'Enrolled') {
+            updateFields.programEnrolled = 'Enrolled';
+          }
+          await User.findByIdAndUpdate(item.student._id, updateFields);
+        }
+      }
+
+      console.log(
+        `[sheets-signup] Backfill complete: ${students.length} total (${newRowsToAppend.length} inserted, ${updateLearnerMeta.length} updated, ${unchangedLearnerMeta.length} unchanged) in "${targetSheet}".`
+      );
+
+      return {
+        success: true,
+        spreadsheetId,
+        sheet: targetSheet,
+        total: students.length,
+        inserted: newRowsToAppend.length,
+        updated: updateLearnerMeta.length,
+        unchanged: unchangedLearnerMeta.length,
+        failed: 0,
+        errors: [],
+      };
+    });
   } catch (err) {
     const errorMsg = formatSyncError(err, spreadsheetId, serviceEmail);
     console.error('[sheets-signup] Backfill failed:', errorMsg);
@@ -2433,6 +2972,12 @@ async function backfillHistoricalSignups(options = {}) {
           googleSheetsSignupSyncStatus: 'failed',
           googleSheetsSignupSyncError: errorMsg,
         },
+      });
+      await logSheetsSyncFailure({
+        learner: null,
+        sourceRecord: requestedTab || 'Signup',
+        failedField: 'signup_batch_sync',
+        errorReason: errorMsg,
       });
     } catch {}
     return {
@@ -2454,6 +2999,64 @@ async function retryFailedSignupSyncs(options = {}) {
   return backfillHistoricalSignups({ ...options, onlyPending: true });
 }
 
+let scheduledSheetsSyncTimer = null;
+let scheduledSheetsSyncRunning = false;
+
+/**
+ * Full two-stage reconciliation across External Vendors Checklist, LMS Onboarding Profile,
+ * MongoDB User/DeviceActivation metadata, and Signup tab without overwriting valid LMS state.
+ */
+async function reconcileAllSheetsAndLms(options = {}) {
+  const onboarding = await migrateHistoricalLearners({
+    ...options,
+    onlyCompleted: false,
+    onlyPending: false,
+  });
+  const signups = await backfillHistoricalSignups({
+    ...options,
+    onlyPending: false,
+  });
+  return {
+    success: Boolean(onboarding?.success && signups?.success),
+    syncedAt: new Date().toISOString(),
+    onboarding,
+    signups,
+  };
+}
+
+function startScheduledSheetsSyncLoop() {
+  if (scheduledSheetsSyncTimer) return scheduledSheetsSyncTimer;
+  if (String(process.env.DISABLE_SCHEDULED_SHEETS_SYNC || '').toLowerCase() === 'true') {
+    return null;
+  }
+
+  const parsedMs = Number(process.env.SHEETS_SYNC_INTERVAL_MS);
+  const intervalMs =
+    Number.isFinite(parsedMs) && parsedMs >= 60 * 1000 ? parsedMs : 15 * 60 * 1000;
+
+  const runSafe = async () => {
+    if (scheduledSheetsSyncRunning) return;
+    if (!mongoose.connection || mongoose.connection.readyState !== 1) return;
+    scheduledSheetsSyncRunning = true;
+    try {
+      const res = await reconcileAllSheetsAndLms();
+      if (!res.success) {
+        console.warn('[sheets-sync] Scheduled reconciliation finished with errors.');
+      }
+    } catch (err) {
+      console.error('[sheets-sync] Scheduled reconciliation error:', err?.message || err);
+    } finally {
+      scheduledSheetsSyncRunning = false;
+    }
+  };
+
+  scheduledSheetsSyncTimer = setInterval(runSafe, intervalMs);
+  if (typeof scheduledSheetsSyncTimer.unref === 'function') {
+    scheduledSheetsSyncTimer.unref();
+  }
+  return scheduledSheetsSyncTimer;
+}
+
 module.exports = {
   syncLearnerProfileToSheets,
   migrateHistoricalLearners,
@@ -2462,6 +3065,10 @@ module.exports = {
   syncStudentSignupToSheets,
   backfillHistoricalSignups,
   retryFailedSignupSyncs,
+  reconcileAllSheetsAndLms,
+  getSheetsSyncFailures,
+  logSheetsSyncFailure,
+  startScheduledSheetsSyncLoop,
   verifyExternalProgramEnrollment,
   fetchVendorChecklistSnapshot,
   selectSignupSheet,
@@ -2478,6 +3085,11 @@ module.exports = {
   buildProgramEnrolledFormula,
   shouldWriteProgramEnrolledFormula,
   buildSignupColumnMap,
+  buildSignupRowUpdateRequests,
+  buildSignupTrackingExtra,
+  inspectWorksheetTable,
+  appendRowsBottomOnly,
+  withSheetWriteLock,
   DEFAULT_SPREADSHEET_ID,
   DEFAULT_TAB_NAME,
   SIGNUP_SPREADSHEET_ID,

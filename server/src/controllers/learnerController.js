@@ -27,6 +27,8 @@ const {
   syncLearnerProfileToSheets,
   migrateHistoricalLearners,
   backfillHistoricalSignups,
+  reconcileAllSheetsAndLms,
+  getSheetsSyncFailures,
   syncStudentSignupToSheets,
   testWorkbookConnection,
   getTargetSpreadsheetId,
@@ -277,6 +279,12 @@ async function listLearners(req, res, next) {
         isSuspended: learner.status === 'suspended',
         enrolmentCategory: 'not_enrolled',
         lmsAccessStatus: learner.status === 'suspended' ? 'Suspended' : 'Not Enrolled',
+        pinCategory: '',
+        categoryLabel: '',
+        categoryAccessLabel: learner.status === 'suspended' ? 'Suspended' : 'Not Enrolled',
+        programEnrolmentLabel: 'Not Enrolled',
+        pinActivationStatus: '',
+        lmsAccessLabel: learner.status === 'suspended' ? 'LMS Access: Suspended' : 'Not Enrolled',
         programName: '',
         programNames: [],
         enrolledAt: null,
@@ -505,6 +513,9 @@ async function setLearnerFullAccess(req, res, next) {
         entityId: learner._id,
       });
       await syncLearnerOnboardingSafely(learner, req);
+      syncStudentSignupToSheets(learner).catch((err) => {
+        console.error('[sheets-signup] Full access update sync error:', err.message);
+      });
     }
 
     res.json({ success: true, fullAccess: learner.fullAccess });
@@ -1123,8 +1134,11 @@ async function updateLearnerProfile(req, res, next) {
       entityId: learner._id,
     });
 
-    // Synchronize to Google Sheets
+    // Synchronize to Google Sheets (both onboarding & signup sheets)
     const syncResult = await syncLearnerProfileToSheets(learner);
+    syncStudentSignupToSheets(learner).catch((err) => {
+      console.error('[sheets-signup] Profile update sync error:', err.message);
+    });
 
     res.json({
       learner,
@@ -1231,6 +1245,34 @@ async function syncAllSignupsToSheets(req, res, next) {
   }
 }
 
+/** POST /api/admin/learners-sheets/reconcile — Full reconciliation across Onboarding + Signup + Vendor Checklist */
+async function reconcileSheets(req, res, next) {
+  try {
+    const result = await reconcileAllSheetsAndLms(req.body || {});
+    await activity.log(req, {
+      category: 'learner',
+      action: 'learner.sheets_reconciled',
+      summary: result.success
+        ? `Reconciled LMS & Google Sheets: Onboarding(${result.onboarding?.updated || 0} updated, ${result.onboarding?.inserted || 0} inserted), Signup(${result.signups?.updated || 0} updated, ${result.signups?.inserted || 0} inserted)`
+        : 'Google Sheets full reconciliation completed with warnings',
+      entityType: 'user',
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** GET /api/admin/learners-sheets/failures — Recent structured Sheets sync failure logs */
+async function getSheetsFailures(req, res, next) {
+  try {
+    const failures = await getSheetsSyncFailures({ limit: req.query?.limit || 25 });
+    res.json({ failures });
+  } catch (err) {
+    next(err);
+  }
+}
+
 /** PATCH /api/admin/learners/:id/full-lms-coupon-approval — Admin approves/revokes Full LMS coupon eligibility */
 async function setFullLmsCouponApproval(req, res, next) {
   try {
@@ -1285,5 +1327,7 @@ module.exports = {
   syncLearnerToSheets,
   syncAllLearnersToSheets,
   syncAllSignupsToSheets,
+  reconcileSheets,
+  getSheetsFailures,
   testSheetsConnection,
 };

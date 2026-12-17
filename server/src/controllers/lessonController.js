@@ -25,6 +25,7 @@ async function withProgress(lessons, studentId) {
       progress: progress
         ? {
             position: progress.position,
+            duration: progress.duration || lesson.duration || 0,
             percent: progress.percent,
             // Seconds of the video actually played (not just how far the seek bar went).
             watchedSeconds: progress.watchedSeconds || 0,
@@ -33,7 +34,15 @@ async function withProgress(lessons, studentId) {
             // Lets the dashboard order recent activity by real timestamps.
             updatedAt: progress.updatedAt,
           }
-        : { position: 0, percent: 0, watchedSeconds: 0, watchedRanges: [], completed: false, updatedAt: null },
+        : {
+            position: 0,
+            duration: lesson.duration || 0,
+            percent: 0,
+            watchedSeconds: 0,
+            watchedRanges: [],
+            completed: false,
+            updatedAt: null,
+          },
     };
   });
 }

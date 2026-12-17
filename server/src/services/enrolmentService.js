@@ -779,7 +779,9 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
   const [resolvedLearners, courses, grants, enrollments, activations, entitlements] = await Promise.all([
     Array.isArray(learners)
       ? Promise.resolve(learners)
-      : User.find(learnerFilter).select('_id name status fullAccess fullAccessGrantedAt createdAt').lean(),
+      : User.find(learnerFilter)
+          .select('_id name status fullAccess fullAccessGrantedAt createdAt programEnrolled programEnrolledClass')
+          .lean(),
     Course.find().select('_id title published').lean(),
     CourseAccess.find().select('studentId courseId active suspended source expiresAt createdAt').lean(),
     Enrollment.find({ status: 'completed' })
@@ -787,7 +789,7 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
       .lean(),
     DeviceActivation.find({ status: { $ne: 'revoked' } })
       .select(
-        'studentId authorizedCourses packageId packageIdentifier packageName pinCategory status paymentStatus isActivated activatedAt paymentVerifiedAt createdAt programBenefitsSnapshot'
+        'studentId authorizedCourses packageId packageIdentifier packageName pinCategory sheetsVerifiedCategory status paymentStatus isActivated activatedAt paymentVerifiedAt createdAt programBenefitsSnapshot'
       )
       .lean(),
     UserEntitlement.find({ status: 'active' })
@@ -1073,6 +1075,45 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
           : 'pending_activation'
         : 'not_enrolled';
 
+      const act = activationByStudent.get(sid);
+      const actCatInfo = act
+        ? resolveCategoryByInput(
+            act.pinCategory ||
+              act.sheetsVerifiedCategory ||
+              act.packageIdentifier ||
+              act.packageName
+          )
+        : null;
+      const classText = String(u.programEnrolledClass || '').trim();
+      const classCatMatch = classText.match(/\b([ABC])\b/i);
+      const rawPinCat =
+        String(act?.pinCategory || act?.sheetsVerifiedCategory || actCatInfo?.category || classCatMatch?.[1] || '')
+          .trim()
+          .toUpperCase();
+      const pinCategory = ['A', 'B', 'C'].includes(rawPinCat) ? rawPinCat : '';
+      const categoryLabel = pinCategory ? `Category ${pinCategory}` : '';
+      const programEnrolmentLabel = !isProgramEnrolled
+        ? 'Not Enrolled'
+        : categoryLabel
+        ? `${categoryLabel} – Enrolled`
+        : 'Program Enrolled';
+      const pinActivationStatus = act
+        ? act.isActivated || act.status === ACTIVATION_STATUS.ACTIVATED
+          ? 'Activated'
+          : act.paymentStatus === PAYMENT_STATUS.VERIFIED ||
+            [ACTIVATION_STATUS.COURSE_AUTHORIZED, ACTIVATION_STATUS.PIN_GENERATED].includes(act.status)
+          ? 'Awaiting Activation'
+          : ''
+        : '';
+      const lmsAccessLabel = isSuspended
+        ? 'LMS Access: Suspended'
+        : !isProgramEnrolled
+        ? 'Not Enrolled'
+        : hasLiveAccess
+        ? 'LMS Access: Active'
+        : 'PIN: Awaiting Activation';
+      const categoryAccessLabel = programEnrolmentLabel;
+
       byLearnerId.set(sid, {
         isProgramEnrolled,
         hasLiveAccess: !isSuspended && hasLiveAccess,
@@ -1082,6 +1123,12 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
         isSuspended,
         enrolmentCategory,
         lmsAccessStatus,
+        pinCategory,
+        categoryLabel,
+        categoryAccessLabel,
+        programEnrolmentLabel,
+        pinActivationStatus,
+        lmsAccessLabel,
         programName: meta?.programNames?.[0] || '',
         programNames: meta?.programNames || [],
         enrolledAt: meta?.enrolledAt || null,
