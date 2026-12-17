@@ -69,7 +69,15 @@ async function getOverview(req, res, next) {
     const byStatus = Object.fromEntries(paymentTotals.map((r) => [r._id, r]));
 
     res.json({
-      learners: { total: learners, newThisMonth: newLearners, suspended },
+      learners: {
+        total: enrolmentSummary.registeredTotal ?? learners,
+        newThisMonth: newLearners,
+        suspended: enrolmentSummary.suspendedTotal ?? suspended,
+        enrolled: enrolmentSummary.enrolledTotal ?? enrolmentSummary.totalLearners ?? 0,
+        notEnrolled: enrolmentSummary.notEnrolledTotal ?? 0,
+        suspendedEnrolled: enrolmentSummary.suspendedEnrolledLearners ?? 0,
+        suspendedNotEnrolled: enrolmentSummary.suspendedNotEnrolledLearners ?? 0,
+      },
       enrolments: {
         totalLearners: enrolmentSummary.totalLearners,
         totalCourseEnrolments: enrolmentSummary.totalCourseEnrolments,
@@ -77,6 +85,7 @@ async function getOverview(req, res, next) {
         monthCourseEnrolments: enrolmentSummary.monthCourseEnrolments,
         activatedLearners: enrolmentSummary.activatedLearners,
         pendingActivationLearners: enrolmentSummary.pendingActivationLearners,
+        suspendedEnrolledLearners: enrolmentSummary.suspendedEnrolledLearners ?? 0,
       },
       courses: { total: courses, published: publishedCourses },
       payments: {

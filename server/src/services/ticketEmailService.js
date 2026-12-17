@@ -419,13 +419,198 @@ async function sendNewTicketAdminNotification(ticket, { mailSender = mailService
 }
 
 /**
- * Safely retries failed ticket_created notifications without duplicating sent recipients.
+ * Resolves the ticket owner's registered email and name using their User record.
+ */
+async function resolveTicketOwnerRecipient(ticket) {
+  if (!ticket) return { email: '', name: '', skippedReason: 'Ticket missing' };
+  const User = require('../models/User');
+  let owner = null;
+  if (ticket.studentId) {
+    const studentObjectId = ticket.studentId?._id || ticket.studentId;
+    owner = await User.findById(studentObjectId).select('name email status').lean();
+  }
+  if (owner && owner.status === 'deleted') {
+    return { email: '', name: owner.name || ticket.studentName || 'Learner', skippedReason: 'Ticket owner account deleted' };
+  }
+  const cleanEmail = String(owner?.email || ticket.studentEmail || '').trim().toLowerCase();
+  const cleanName = String(owner?.name || ticket.studentName || 'Learner').trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { email: '', name: cleanName, skippedReason: 'No valid registered learner email address' };
+  }
+  return { email: cleanEmail, name: cleanName, skippedReason: '' };
+}
+
+/**
+ * Shared atomic delivery and retry/idempotency tracking for any ticket email notification.
+ */
+async function deliverTrackedTicketEmail({
+  ticket,
+  notificationType,
+  recipient,
+  recipientRole = 'student',
+  payload,
+  idempotencyKey = '',
+  payloadSnapshot = null,
+  mailSender = mailService.sendMail,
+  isRetry = false,
+  existingLogId = null,
+}) {
+  const cleanRecipient = String(recipient || '').trim().toLowerCase();
+  if (!cleanRecipient) {
+    return { recipient: '', sent: false, deliveryStatus: 'failed', error: 'Recipient email missing' };
+  }
+
+  let logDoc = null;
+  if (existingLogId) {
+    logDoc = await TicketNotification.findById(existingLogId);
+  } else if (notificationType === 'ticket_created') {
+    logDoc = await TicketNotification.findOne({
+      ticketObjectId: ticket._id,
+      notificationType: 'ticket_created',
+      recipient: cleanRecipient,
+    });
+  } else if (idempotencyKey) {
+    logDoc = await TicketNotification.findOne({
+      ticketObjectId: ticket._id,
+      notificationType,
+      recipient: cleanRecipient,
+      idempotencyKey,
+    });
+  }
+
+  if (logDoc) {
+    if (logDoc.deliveryStatus === 'sent' || logDoc.deliveryStatus === 'processing') {
+      return {
+        recipient: cleanRecipient,
+        skippedDuplicate: true,
+        sent: logDoc.deliveryStatus === 'sent',
+        deliveryStatus: logDoc.deliveryStatus,
+        provider: logDoc.provider || '',
+        messageId: logDoc.providerMessageId || '',
+        notificationId: String(logDoc._id),
+      };
+    }
+    if (!isRetry && logDoc.deliveryStatus === 'failed') {
+      return {
+        recipient: cleanRecipient,
+        skippedAlreadyFailed: true,
+        sent: false,
+        deliveryStatus: 'failed',
+        error: logDoc.errorDetails || 'Email delivery previously failed',
+        notificationId: String(logDoc._id),
+      };
+    }
+    const claimed = await TicketNotification.findOneAndUpdate(
+      { _id: logDoc._id, deliveryStatus: 'failed' },
+      { $set: { deliveryStatus: 'processing', lastAttemptAt: new Date() }, $inc: { retryCount: 1 } },
+      { new: true }
+    );
+    if (!claimed) {
+      return {
+        recipient: cleanRecipient,
+        skippedDuplicate: true,
+        sent: false,
+        deliveryStatus: logDoc.deliveryStatus,
+        notificationId: String(logDoc._id),
+      };
+    }
+    logDoc = claimed;
+  } else {
+    try {
+      logDoc = await TicketNotification.create({
+        ticketId: ticket.ticketId,
+        ticketObjectId: ticket._id,
+        notificationType,
+        recipient: cleanRecipient,
+        recipientRole,
+        subject: payload.subject,
+        deliveryStatus: 'processing',
+        idempotencyKey: idempotencyKey || `${notificationType}:${ticket._id}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+        payloadSnapshot,
+        lastAttemptAt: new Date(),
+      });
+    } catch (err) {
+      if (err && err.code === 11000) {
+        return { recipient: cleanRecipient, skippedDuplicate: true, sent: true, deliveryStatus: 'sent' };
+      }
+      throw err;
+    }
+  }
+
+  let res;
+  try {
+    res = await mailSender({
+      to: cleanRecipient,
+      subject: payload.subject,
+      text: payload.text,
+      html: payload.html,
+    });
+  } catch (err) {
+    res = { sent: false, provider: '', error: err?.message || 'Unexpected mail failure' };
+  }
+
+  const now = new Date();
+  if (res?.sent) {
+    await TicketNotification.updateOne(
+      { _id: logDoc._id },
+      {
+        $set: {
+          deliveryStatus: 'sent',
+          provider: res.provider || '',
+          providerMessageId: res.messageId || '',
+          sentAt: now,
+          lastAttemptAt: now,
+          nextRetryAt: null,
+          errorDetails: '',
+        },
+      }
+    );
+    return {
+      recipient: cleanRecipient,
+      sent: true,
+      deliveryStatus: 'sent',
+      provider: res.provider || '',
+      messageId: res.messageId || '',
+      notificationId: String(logDoc._id),
+    };
+  }
+
+  const retryAttempt = Number(logDoc.retryCount || 0);
+  const nextRetryAt =
+    retryAttempt < (logDoc.maxRetries || 3) ? new Date(now.getTime() + 60 * 1000 * 2 ** retryAttempt) : null;
+  const errMsg = String(res?.error || 'Email delivery failed').slice(0, 500);
+
+  await TicketNotification.updateOne(
+    { _id: logDoc._id },
+    {
+      $set: {
+        deliveryStatus: 'failed',
+        provider: res?.provider || '',
+        lastAttemptAt: now,
+        nextRetryAt,
+        errorDetails: errMsg,
+      },
+    }
+  );
+  return {
+    recipient: cleanRecipient,
+    sent: false,
+    deliveryStatus: 'failed',
+    provider: res?.provider || '',
+    error: errMsg,
+    notificationId: String(logDoc._id),
+  };
+}
+
+/**
+ * Safely retries failed ticket notifications (ticket_created, admin_reply, status_updated)
+ * without duplicating any already-sent recipient rows.
  */
 async function retryFailedTicketNotifications({ ticketObjectId = null, force = false, mailSender = mailService.sendMail } = {}) {
   const SupportTicket = require('../models/SupportTicket');
   const now = new Date();
   const filter = {
-    notificationType: 'ticket_created',
+    notificationType: { $in: ['ticket_created', 'admin_reply', 'status_updated'] },
     deliveryStatus: 'failed',
     ...(ticketObjectId ? { ticketObjectId } : {}),
     ...(force ? {} : { retryCount: { $lt: 3 }, $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: now } }] }),
@@ -445,13 +630,46 @@ async function retryFailedTicketNotifications({ ticketObjectId = null, force = f
   for (const log of failedLogs) {
     const ticket = ticketMap.get(String(log.ticketObjectId));
     if (!ticket) continue;
-    const payload = buildNewTicketEmailPayload(ticket);
-    const out = await deliverSupportTicketEmailForRecipient({
+
+    let payload = null;
+    let targetRecipient = log.recipient;
+
+    if (log.notificationType === 'ticket_created') {
+      payload = buildNewTicketEmailPayload(ticket);
+    } else {
+      const owner = await resolveTicketOwnerRecipient(ticket);
+      if (!owner.email) continue;
+      targetRecipient = owner.email;
+      const snap = log.payloadSnapshot || {};
+      if (log.notificationType === 'admin_reply') {
+        payload = buildAdminReplyEmailPayload(ticket, {
+          ownerName: owner.name,
+          replyMessage: snap.replyMessage || '',
+          adminName: snap.adminName || 'Support Team',
+          prevStatus: snap.prevStatus || '',
+          newStatus: snap.newStatus || ticket.status,
+        });
+      } else if (log.notificationType === 'status_updated') {
+        payload = buildStatusUpdateEmailPayload(ticket, {
+          ownerName: owner.name,
+          prevStatus: snap.prevStatus || '',
+          newStatus: snap.newStatus || ticket.status,
+          note: snap.note || '',
+        });
+      }
+    }
+
+    if (!payload) continue;
+
+    const out = await deliverTrackedTicketEmail({
       ticket,
-      recipient: log.recipient,
+      notificationType: log.notificationType,
+      recipient: targetRecipient,
+      recipientRole: log.recipientRole || 'student',
       payload,
       mailSender,
       isRetry: true,
+      existingLogId: log._id,
     });
     results.push(out);
     if (out.sent) sent += 1;
@@ -472,104 +690,161 @@ function startTicketRetryLoop() {
   if (typeof retryLoopTimer.unref === 'function') retryLoopTimer.unref();
 }
 
-/**
- * Email 2: Admin Reply
- * Sent to the student's registered email address
- */
-async function sendAdminReplyNotification(ticket, replyMessage, adminName = 'Support Team') {
-  const studentEmail = ticket.studentEmail;
-  const subject = `Update on Your Support Ticket – [${ticket.ticketId}]`;
+/** Builds Email 2 payload (Admin Reply, consolidated with Status Change if status also changed). */
+function buildAdminReplyEmailPayload(
+  ticket,
+  { ownerName = '', replyMessage = '', adminName = 'Support Team', prevStatus = '', newStatus = '' } = {}
+) {
+  const recipientName = ownerName || ticket.studentName || 'Learner';
+  const ticketSubject = ticket.issueTitle || `${ticket.technology} Support Query`;
+  const effectiveStatus = newStatus || ticket.status;
+  const statusChanged = Boolean(prevStatus && newStatus && prevStatus !== newStatus);
+  const prevStatusLabel = prevStatus ? STATUS_LABELS[prevStatus] || prevStatus : '';
+  const statusLabel = STATUS_LABELS[effectiveStatus] || effectiveStatus;
+  const subject = `Update on Your Support Ticket – ${ticket.ticketId}`;
   const ticketLink = `${appUrl()}/my-tickets/${ticket._id}`;
-  const statusLabel = STATUS_LABELS[ticket.status] || ticket.status;
   const replyTime = formatIST(new Date());
 
   const text = [
-    `Hi ${ticket.studentName},`,
+    `Hello ${recipientName},`,
     '',
-    `Our support team has responded to your ticket [${ticket.ticketId}] regarding ${ticket.technology}.`,
+    'Our support team has responded to your support ticket.',
     '',
-    `Current Status: ${statusLabel}`,
+    'Ticket Details:',
+    `Ticket ID: ${ticket.ticketId}`,
+    `Subject: ${ticketSubject}`,
+    `Admin Reply: ${replyMessage}`,
+    ...(statusChanged
+      ? [`Previous Status: ${prevStatusLabel}`, `New Status: ${statusLabel}`]
+      : [`Current Status: ${statusLabel}`]),
     `Updated On: ${replyTime}`,
     '',
-    'Admin Response:',
-    replyMessage,
+    `Please log in to your LMS dashboard to view the complete conversation and follow up if required: ${ticketLink}`,
     '',
-    `View and reply to your ticket here: ${ticketLink}`,
-    '',
-    'Best regards,',
+    'Regards,',
     'Analytics Avenue Support Team',
   ].join('\n');
 
   const contentHtml = `
     <p style="font-size:15px;color:#334155;margin:0 0 16px 0;">
-      Hi <strong>${escapeHtml(ticket.studentName)}</strong>,
+      Hello <strong>${escapeHtml(recipientName)}</strong>,
     </p>
     <p style="font-size:14px;color:#334155;margin:0 0 16px 0;line-height:1.5;">
-      Our support team has provided a response to your support ticket regarding <strong>${escapeHtml(ticket.technology)}</strong>.
+      Our support team has responded to your support ticket${statusChanged ? ' and updated its status' : ''}.
     </p>
-    <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:16px;margin-bottom:20px;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin-bottom:20px;font-size:13px;">
+      <tr>
+        <td style="padding:8px 12px;color:#64748B;font-weight:600;width:140px;background:#F8FAFC;border:1px solid #E2E8F0;">Ticket ID</td>
+        <td style="padding:8px 12px;color:#0F172A;font-weight:700;border:1px solid #E2E8F0;">${escapeHtml(ticket.ticketId)}</td>
+      </tr>
+      <tr>
+        <td style="padding:8px 12px;color:#64748B;font-weight:600;background:#F8FAFC;border:1px solid #E2E8F0;">Subject</td>
+        <td style="padding:8px 12px;color:#0F172A;font-weight:500;border:1px solid #E2E8F0;">${escapeHtml(ticketSubject)}</td>
+      </tr>
+      ${
+        statusChanged
+          ? `
+      <tr>
+        <td style="padding:8px 12px;color:#64748B;font-weight:600;background:#F8FAFC;border:1px solid #E2E8F0;">Previous Status</td>
+        <td style="padding:8px 12px;color:#475569;font-weight:500;border:1px solid #E2E8F0;">${escapeHtml(prevStatusLabel)}</td>
+      </tr>
+      <tr>
+        <td style="padding:8px 12px;color:#64748B;font-weight:600;background:#F8FAFC;border:1px solid #E2E8F0;">New Status</td>
+        <td style="padding:8px 12px;font-weight:700;color:${STATUS_COLORS[effectiveStatus] || '#4361EE'};border:1px solid #E2E8F0;">${escapeHtml(statusLabel)}</td>
+      </tr>`
+          : `
+      <tr>
+        <td style="padding:8px 12px;color:#64748B;font-weight:600;background:#F8FAFC;border:1px solid #E2E8F0;">Current Status</td>
+        <td style="padding:8px 12px;font-weight:700;color:${STATUS_COLORS[effectiveStatus] || '#4361EE'};border:1px solid #E2E8F0;">${escapeHtml(statusLabel)}</td>
+      </tr>`
+      }
+    </table>
+    <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-left:4px solid #4361EE;border-radius:8px;padding:16px;margin-bottom:20px;">
       <div style="font-size:12px;font-weight:600;color:#64748B;text-transform:uppercase;margin-bottom:8px;">
-        Response from ${escapeHtml(adminName)} &bull; ${escapeHtml(replyTime)}
+        Admin Reply &bull; ${escapeHtml(adminName)} &bull; ${escapeHtml(replyTime)}
       </div>
-      <div style="font-size:14px;color:#0F172A;white-space:pre-wrap;line-height:1.6;">
-        ${escapeHtml(replyMessage)}
-      </div>
-    </div>
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:20px;font-size:13px;">
-      <tr>
-        <td style="color:#64748B;padding:4px 0;">Ticket ID:</td>
-        <td style="font-weight:600;color:#0F172A;padding:4px 0;">${escapeHtml(ticket.ticketId)}</td>
-      </tr>
-      <tr>
-        <td style="color:#64748B;padding:4px 0;">Current Status:</td>
-        <td style="font-weight:600;color:${STATUS_COLORS[ticket.status] || '#4361EE'};padding:4px 0;">
-          ${escapeHtml(statusLabel)}
-        </td>
-      </tr>
-    </table>`;
+      <div style="font-size:14px;color:#0F172A;white-space:pre-wrap;line-height:1.6;">${escapeHtml(replyMessage)}</div>
+    </div>`;
 
   const html = wrapHtmlTemplate({
     title: subject,
-    heading: 'New Response on Your Support Ticket',
+    heading: statusChanged ? `Reply & Status Update: ${statusLabel}` : 'Update on Your Support Ticket',
     badgeText: statusLabel,
-    badgeColor: STATUS_COLORS[ticket.status] || '#4361EE',
+    badgeColor: STATUS_COLORS[effectiveStatus] || '#4361EE',
     contentHtml,
     ctaText: 'View Ticket & Conversation',
     ctaLink: ticketLink,
-    footerNote: 'If you have additional information to provide, please reply directly inside your My Tickets dashboard.',
+    footerNote: 'Please log in to your LMS dashboard to view the complete conversation and follow up if required.',
   });
 
-  const res = await mailService.sendMail({ to: studentEmail, subject, text, html });
-  await recordNotificationLog({
-    ticketId: ticket.ticketId,
-    ticketObjectId: ticket._id,
-    notificationType: 'admin_reply',
-    recipient: studentEmail,
-    recipientRole: 'student',
-    subject,
-    deliveryStatus: res.sent ? 'sent' : 'failed',
-    provider: res.provider,
-    errorDetails: res.error,
-  });
-
-  return res;
+  return { subject, text, html };
 }
 
 /**
- * Email 3: Ticket Status Updates
- * Sent to the student when ticket status changes
+ * Email 2: Admin Reply (consolidated with status change when both happen together)
+ * Sent strictly to the ticket owner's registered email address.
  */
-async function sendStatusUpdateNotification(ticket, newStatus, note = '') {
-  const studentEmail = ticket.studentEmail;
-  const statusLabel = STATUS_LABELS[newStatus] || newStatus;
-  const subject = `Status Update on Ticket [${ticket.ticketId}] – ${statusLabel}`;
+async function sendAdminReplyNotification(
+  ticket,
+  replyMessage,
+  adminName = 'Support Team',
+  { prevStatus = '', newStatus = '', idempotencyKey = '', mailSender = mailService.sendMail } = {}
+) {
+  const owner = await resolveTicketOwnerRecipient(ticket);
+  if (!owner.email) {
+    return { attempted: false, sent: false, recipient: '', error: owner.skippedReason };
+  }
+
+  const effectiveNewStatus = newStatus || ticket.status;
+  const payload = buildAdminReplyEmailPayload(ticket, {
+    ownerName: owner.name,
+    replyMessage,
+    adminName,
+    prevStatus,
+    newStatus: effectiveNewStatus,
+  });
+
+  const out = await deliverTrackedTicketEmail({
+    ticket,
+    notificationType: 'admin_reply',
+    recipient: owner.email,
+    recipientRole: 'student',
+    payload,
+    idempotencyKey,
+    payloadSnapshot: {
+      replyMessage: String(replyMessage || ''),
+      adminName,
+      prevStatus,
+      newStatus: effectiveNewStatus,
+    },
+    mailSender,
+    isRetry: false,
+  });
+
+  return { attempted: true, ...out, notificationType: 'admin_reply' };
+}
+
+/** Builds Email 3 payload (Ticket Status Change). */
+function buildStatusUpdateEmailPayload(
+  ticket,
+  { ownerName = '', prevStatus = '', newStatus = '', note = '' } = {}
+) {
+  const recipientName = ownerName || ticket.studentName || 'Learner';
+  const ticketSubject = ticket.issueTitle || `${ticket.technology} Support Query`;
+  const effectiveStatus = newStatus || ticket.status;
+  const prevStatusLabel = prevStatus ? STATUS_LABELS[prevStatus] || prevStatus : '—';
+  const statusLabel = STATUS_LABELS[effectiveStatus] || effectiveStatus;
+  const subject = `Support Ticket Status Updated – ${ticket.ticketId}`;
   const ticketLink = `${appUrl()}/my-tickets/${ticket._id}`;
   const updateTime = formatIST(new Date());
 
   let statusExplanation = '';
-  switch (newStatus) {
+  switch (effectiveStatus) {
+    case 'open':
+      statusExplanation = 'Your support ticket is currently open and queued for our support team.';
+      break;
     case 'under_review':
-      statusExplanation = 'Our technical and academic mentors are actively investigating your query and reviewing the proof provided.';
+      statusExplanation = 'Our technical and academic mentors are actively investigating your query and reviewing the details provided.';
       break;
     case 'awaiting_student_response':
       statusExplanation = 'We require some additional clarification or details from you to proceed. Please check the conversation history and reply.';
@@ -585,33 +860,53 @@ async function sendStatusUpdateNotification(ticket, newStatus, note = '') {
   }
 
   const text = [
-    `Hi ${ticket.studentName},`,
+    `Hello ${recipientName},`,
     '',
-    `Your support ticket [${ticket.ticketId}] status has been updated to: ${statusLabel}.`,
+    'The status of your support ticket has been updated by our support team.',
     '',
-    statusExplanation,
-    ...(note ? ['', `Note from Admin: ${note}`] : []),
-    '',
+    'Ticket Details:',
+    `Ticket ID: ${ticket.ticketId}`,
+    `Subject: ${ticketSubject}`,
+    `Previous Status: ${prevStatusLabel}`,
+    `New Status: ${statusLabel}`,
+    ...(note ? [`Note: ${note}`] : []),
     `Updated On: ${updateTime}`,
     '',
-    `View Ticket Details: ${ticketLink}`,
+    statusExplanation,
     '',
-    'Best regards,',
+    `Please log in to your LMS dashboard for further details: ${ticketLink}`,
+    '',
+    'Regards,',
     'Analytics Avenue Support Team',
   ].join('\n');
 
   const contentHtml = `
     <p style="font-size:15px;color:#334155;margin:0 0 16px 0;">
-      Hi <strong>${escapeHtml(ticket.studentName)}</strong>,
+      Hello <strong>${escapeHtml(recipientName)}</strong>,
     </p>
-    <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:20px;margin-bottom:20px;text-align:center;">
-      <span style="font-size:12px;color:#64748B;text-transform:uppercase;letter-spacing:0.5px;display:block;margin-bottom:6px;">
-        New Ticket Status
-      </span>
-      <span style="display:inline-block;padding:6px 16px;background:${STATUS_COLORS[newStatus] || '#4361EE'};color:#ffffff;font-size:14px;font-weight:700;border-radius:20px;">
-        ${escapeHtml(statusLabel)}
-      </span>
-      <p style="margin:14px 0 0 0;font-size:14px;color:#334155;line-height:1.5;">
+    <p style="font-size:14px;color:#334155;margin:0 0 16px 0;line-height:1.5;">
+      The status of your support ticket has been updated by our support team.
+    </p>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin-bottom:20px;font-size:13px;">
+      <tr>
+        <td style="padding:8px 12px;color:#64748B;font-weight:600;width:140px;background:#F8FAFC;border:1px solid #E2E8F0;">Ticket ID</td>
+        <td style="padding:8px 12px;color:#0F172A;font-weight:700;border:1px solid #E2E8F0;">${escapeHtml(ticket.ticketId)}</td>
+      </tr>
+      <tr>
+        <td style="padding:8px 12px;color:#64748B;font-weight:600;background:#F8FAFC;border:1px solid #E2E8F0;">Subject</td>
+        <td style="padding:8px 12px;color:#0F172A;font-weight:500;border:1px solid #E2E8F0;">${escapeHtml(ticketSubject)}</td>
+      </tr>
+      <tr>
+        <td style="padding:8px 12px;color:#64748B;font-weight:600;background:#F8FAFC;border:1px solid #E2E8F0;">Previous Status</td>
+        <td style="padding:8px 12px;color:#475569;font-weight:500;border:1px solid #E2E8F0;">${escapeHtml(prevStatusLabel)}</td>
+      </tr>
+      <tr>
+        <td style="padding:8px 12px;color:#64748B;font-weight:600;background:#F8FAFC;border:1px solid #E2E8F0;">New Status</td>
+        <td style="padding:8px 12px;font-weight:700;color:${STATUS_COLORS[effectiveStatus] || '#4361EE'};border:1px solid #E2E8F0;">${escapeHtml(statusLabel)}</td>
+      </tr>
+    </table>
+    <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:16px;margin-bottom:20px;">
+      <p style="margin:0;font-size:14px;color:#334155;line-height:1.5;">
         ${escapeHtml(statusExplanation)}
       </p>
       ${note ? `
@@ -628,29 +923,64 @@ async function sendStatusUpdateNotification(ticket, newStatus, note = '') {
     contentHtml,
     ctaText: 'Open Ticket in LMS',
     ctaLink: ticketLink,
-    footerNote: 'You received this notification because of an update on your support ticket.',
+    footerNote: 'Please log in to your LMS dashboard for further details.',
   });
 
-  const res = await mailService.sendMail({ to: studentEmail, subject, text, html });
-  await recordNotificationLog({
-    ticketId: ticket.ticketId,
-    ticketObjectId: ticket._id,
+  return { subject, text, html };
+}
+
+/**
+ * Email 3: Ticket Status Updates
+ * Sent strictly to the ticket owner's registered email address when ticket status changes.
+ */
+async function sendStatusUpdateNotification(
+  ticket,
+  newStatus,
+  note = '',
+  { prevStatus = '', idempotencyKey = '', mailSender = mailService.sendMail } = {}
+) {
+  if (prevStatus && newStatus === prevStatus) {
+    return { attempted: false, sent: false, skippedUnchanged: true, recipient: '' };
+  }
+
+  const owner = await resolveTicketOwnerRecipient(ticket);
+  if (!owner.email) {
+    return { attempted: false, sent: false, recipient: '', error: owner.skippedReason };
+  }
+
+  const payload = buildStatusUpdateEmailPayload(ticket, {
+    ownerName: owner.name,
+    prevStatus,
+    newStatus,
+    note,
+  });
+
+  const out = await deliverTrackedTicketEmail({
+    ticket,
     notificationType: 'status_updated',
-    recipient: studentEmail,
+    recipient: owner.email,
     recipientRole: 'student',
-    subject,
-    deliveryStatus: res.sent ? 'sent' : 'failed',
-    provider: res.provider,
-    errorDetails: res.error,
+    payload,
+    idempotencyKey,
+    payloadSnapshot: {
+      prevStatus,
+      newStatus,
+      note: String(note || ''),
+    },
+    mailSender,
+    isRetry: false,
   });
 
-  return res;
+  return { attempted: true, ...out, notificationType: 'status_updated' };
 }
 
 module.exports = {
   REQUIRED_SUPPORT_RECIPIENTS,
   resolveSupportNotificationRecipients,
+  resolveTicketOwnerRecipient,
   buildNewTicketEmailPayload,
+  buildAdminReplyEmailPayload,
+  buildStatusUpdateEmailPayload,
   sendNewTicketAdminNotification,
   retryFailedTicketNotifications,
   startTicketRetryLoop,

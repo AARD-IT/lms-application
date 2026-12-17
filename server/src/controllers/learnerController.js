@@ -20,7 +20,7 @@ const activity = require('../services/activityService');
 const mailService = require('../services/mailService');
 const settingsService = require('../services/settingsService');
 const lessonProgress = require('../services/lessonProgressService');
-const { grantCourseAccess, revokeCourseAccess, isGrantLive, setFullAccess } = require('../services/enrolmentService');
+const { grantCourseAccess, revokeCourseAccess, isGrantLive, setFullAccess, classifyLearnersEnrolment } = require('../services/enrolmentService');
 const { notifyUser } = require('../services/notificationService');
 const { sendResetLink } = require('./authController');
 const {
@@ -67,7 +67,7 @@ async function syncLearnerOnboardingSafely(learner, req) {
  */
 async function listLearners(req, res, next) {
   try {
-    const { search, courseId, status, payment, access, progress, tasks } = req.query;
+    const { search, courseId, status, payment, access, progress, tasks, enrolment } = req.query;
     const filter = { ...LEARNER_FILTER };
     const and = [];
 
@@ -107,10 +107,11 @@ async function listLearners(req, res, next) {
     if (access === 'full') filter.fullAccess = true;
     if (and.length) filter.$and = and;
 
-    const learners = await User.find(filter).sort({ createdAt: -1 }).limit(1000);
+    const learners = await User.find(filter).sort({ createdAt: -1 }).limit(5000);
     const ids = learners.map((l) => l._id);
 
-    const [grants, enrollments, completedCourseEnrollments, entitlements, submissions, progressRows, allLessonsList, assignments, materialCounts, activations] = await Promise.all([
+    const [classification, grants, enrollments, completedCourseEnrollments, entitlements, submissions, progressRows, allLessonsList, assignments, materialCounts, activations] = await Promise.all([
+      classifyLearnersEnrolment({ learners, includePerLearner: true }),
       CourseAccess.find({ studentId: { $in: ids } }).select('studentId courseId expiresAt active suspended').lean(),
       Enrollment.find({ studentId: { $in: ids }, amount: { $gt: 0 } }).select('studentId status amount'),
       Enrollment.find({ studentId: { $in: ids }, status: 'completed', courseId: { $ne: null } }).select('studentId courseId').lean(),
@@ -267,9 +268,25 @@ async function listLearners(req, res, next) {
       const scopedSubmissions = scopedCourse ? mine.filter((s) => String(s.courseId) === scopedCourse) : mine;
 
       const act = activationBy.get(key);
+      const cls = classification.byLearnerId.get(key) || {
+        isProgramEnrolled: false,
+        hasLiveAccess: false,
+        isActivatedLearner: false,
+        isPendingActivation: false,
+        isNotEnrolled: true,
+        isSuspended: learner.status === 'suspended',
+        enrolmentCategory: 'not_enrolled',
+        lmsAccessStatus: learner.status === 'suspended' ? 'Suspended' : 'Not Enrolled',
+        programName: '',
+        programNames: [],
+        enrolledAt: null,
+        sources: [],
+      };
 
       return {
         ...learner.toJSON(),
+        isProgramEnrolled: cls.isProgramEnrolled,
+        programEnrolment: cls,
         activation: act
           ? {
               status: act.status,
@@ -330,6 +347,11 @@ async function listLearners(req, res, next) {
     else if (tasks === 'awaiting_review') rows = rows.filter((r) => r.awaitingReview > 0);
     else if (tasks === 'needs_revision') rows = rows.filter((r) => r.needsRevision > 0);
     else if (tasks === 'none_submitted') rows = rows.filter((r) => r.submissionCount === 0);
+
+    if (enrolment === 'enrolled') rows = rows.filter((r) => r.programEnrolment?.isProgramEnrolled);
+    else if (enrolment === 'activated') rows = rows.filter((r) => r.programEnrolment?.isActivatedLearner);
+    else if (enrolment === 'pending_activation') rows = rows.filter((r) => r.programEnrolment?.isPendingActivation);
+    else if (enrolment === 'not_enrolled') rows = rows.filter((r) => r.programEnrolment?.isNotEnrolled);
 
     res.json(rows);
   } catch (err) {

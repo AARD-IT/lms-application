@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import {
   deleteLearner,
+  getAdminOverview,
   getCourses,
   getLearners,
   setLearnerStatus,
@@ -75,6 +76,32 @@ const ACCESS_OPTIONS = [
   ['none', 'No access yet'],
 ];
 
+const ENROLMENT_OPTIONS = [
+  ['enrolled', 'Program Enrolled'],
+  ['activated', 'Program Enrolled + Active Access'],
+  ['pending_activation', 'Program Enrolled + Pending Activation'],
+  ['not_enrolled', 'Not Enrolled in Any Program'],
+];
+
+const ENROLMENT_LABELS = {
+  enrolled: {
+    title: 'Program Enrolled Learners',
+    description: 'Learners with confirmed program enrolment (active, pending activation, or suspended).',
+  },
+  activated: {
+    title: 'Activated Learners (Program Enrolled + Active Access)',
+    description: 'Learners with confirmed program enrolment and active LMS account access.',
+  },
+  pending_activation: {
+    title: 'Pending Activation (Program Enrolled + Awaiting Activation)',
+    description: 'Learners with confirmed program enrolment whose LMS access is not yet activated.',
+  },
+  not_enrolled: {
+    title: 'Not Enrolled in Any Program',
+    description: 'Registered LMS learners without confirmed program enrolment.',
+  },
+};
+
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
 
 export default function AdminLearners() {
@@ -83,6 +110,7 @@ export default function AdminLearners() {
   const flash = useFlash();
 
   const [learners, setLearners] = useState([]);
+  const [overviewSummary, setOverviewSummary] = useState(null);
   const [courses, setCourses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -203,11 +231,14 @@ export default function AdminLearners() {
 
   usePageMeta('Learners', 'Registered learners, course access, and learning progress.');
 
+  const viewMode = params.get('view') || '';
+
   const filters = useMemo(
     () => ({
       search: params.get('search') || '',
       courseId: params.get('courseId') || '',
       status: params.get('status') || '',
+      enrolment: params.get('enrolment') || '',
       payment: params.get('payment') || '',
       access: params.get('access') || '',
       progress: params.get('progress') || '',
@@ -215,6 +246,18 @@ export default function AdminLearners() {
     }),
     [params]
   );
+
+  const selectRegisteredCategory = (cat) => {
+    const next = new URLSearchParams(params);
+    next.set('view', 'registered');
+    next.delete('enrolment');
+    next.delete('status');
+    if (cat === 'enrolled') next.set('enrolment', 'enrolled');
+    else if (cat === 'not_enrolled') next.set('enrolment', 'not_enrolled');
+    else if (cat === 'suspended') next.set('status', 'suspended');
+    setParams(next, { replace: true });
+    setPage(1);
+  };
 
   const setFilter = (key, value) => {
     const next = new URLSearchParams(params);
@@ -259,13 +302,14 @@ export default function AdminLearners() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
 
-  // Fetch learners list
+  // Fetch learners list & authoritative summary counts
   const loadLearners = useCallback(() => {
     setLoading(true);
     const active = Object.fromEntries(Object.entries(filters).filter(([, v]) => v));
-    getLearners(active)
-      .then((rows) => {
+    Promise.all([getLearners(active), getAdminOverview().catch(() => null)])
+      .then(([rows, overview]) => {
         setLearners(rows);
+        if (overview) setOverviewSummary(overview);
         setError('');
       })
       .catch((err) => setError(toErrorMessage(err)))
@@ -281,7 +325,9 @@ export default function AdminLearners() {
     const total = learners.length;
     const active = learners.filter((l) => l.status !== 'suspended').length;
     const suspended = learners.filter((l) => l.status === 'suspended').length;
-    const enrolled = learners.filter((l) => l.fullAccess || (l.courseCount || 0) > 0).length;
+    const enrolled = learners.filter(
+      (l) => l.isProgramEnrolled ?? l.programEnrolment?.isProgramEnrolled ?? (l.fullAccess || (l.courseCount || 0) > 0)
+    ).length;
     const paymentPending = learners.filter((l) => (l.pendingPayments || 0) > 0).length;
     const overdueTasks = learners.filter((l) => (l.tasksOverdue || 0) > 0).length;
     const completedAll = learners.filter((l) => l.progressState === 'completed').length;
@@ -387,6 +433,114 @@ export default function AdminLearners() {
 
       {flash.node}
       <Alert tone="error">{error}</Alert>
+
+      {/* Registered Learners Detailed Breakdown Categories */}
+      {viewMode === 'registered' && (
+        <section className="rounded-2xl border border-ink-100 bg-white p-4 shadow-sm sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 className="text-sm font-semibold text-ink-900">Registered Learners Breakdown</h2>
+              <p className="text-xs text-ink-500">
+                Inspect all registered LMS accounts by confirmed program enrolment and suspension state.
+              </p>
+            </div>
+            <span className="text-xs font-medium text-ink-500 tabular-nums">
+              Total Registered: <strong className="text-ink-900">{overviewSummary?.learners?.total ?? totals.total}</strong>
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+            <button
+              type="button"
+              onClick={() => selectRegisteredCategory('all')}
+              className={`rounded-xl border p-3 text-left transition ${
+                !filters.enrolment && !filters.status
+                  ? 'border-primary-500 bg-primary-50/70 ring-1 ring-primary-500/20'
+                  : 'border-ink-200 bg-white hover:border-ink-300'
+              }`}
+            >
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">All Registered</span>
+              <p className="mt-1 text-xl font-bold tabular-nums text-ink-900">
+                {overviewSummary?.learners?.total ?? totals.total}
+              </p>
+              <p className="text-[11px] text-ink-500">All non-deleted LMS accounts</p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectRegisteredCategory('enrolled')}
+              className={`rounded-xl border p-3 text-left transition ${
+                filters.enrolment === 'enrolled'
+                  ? 'border-primary-500 bg-primary-50/70 ring-1 ring-primary-500/20'
+                  : 'border-ink-200 bg-white hover:border-ink-300'
+              }`}
+            >
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-primary-700">
+                A. Program Enrolled
+              </span>
+              <p className="mt-1 text-xl font-bold tabular-nums text-primary-700">
+                {overviewSummary?.learners?.enrolled ?? overviewSummary?.enrolments?.totalLearners ?? totals.enrolled}
+              </p>
+              <p className="text-[11px] text-ink-500">Confirmed program enrolment</p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectRegisteredCategory('not_enrolled')}
+              className={`rounded-xl border p-3 text-left transition ${
+                filters.enrolment === 'not_enrolled'
+                  ? 'border-primary-500 bg-primary-50/70 ring-1 ring-primary-500/20'
+                  : 'border-ink-200 bg-white hover:border-ink-300'
+              }`}
+            >
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-600">
+                B. Not Enrolled in Any Program
+              </span>
+              <p className="mt-1 text-xl font-bold tabular-nums text-ink-900">
+                {overviewSummary?.learners?.notEnrolled ?? 0}
+              </p>
+              <p className="text-[11px] text-ink-500">Registered only, no program yet</p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectRegisteredCategory('suspended')}
+              className={`rounded-xl border p-3 text-left transition ${
+                filters.status === 'suspended'
+                  ? 'border-red-500 bg-red-50/60 ring-1 ring-red-500/20'
+                  : 'border-ink-200 bg-white hover:border-ink-300'
+              }`}
+            >
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-red-700">
+                C. Suspended Learners
+              </span>
+              <p className="mt-1 text-xl font-bold tabular-nums text-red-600">
+                {overviewSummary?.learners?.suspended ?? totals.suspended}
+              </p>
+              <p className="text-[11px] text-ink-500">Enrolment status kept separately</p>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Active Dashboard Card Filter Context Banner */}
+      {viewMode !== 'registered' && filters.enrolment && ENROLMENT_LABELS[filters.enrolment] && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary-200 bg-primary-50/60 px-4 py-3 text-xs">
+          <div>
+            <p className="font-semibold text-primary-900">
+              {ENROLMENT_LABELS[filters.enrolment].title}
+            </p>
+            <p className="mt-0.5 text-primary-800/80">
+              {ENROLMENT_LABELS[filters.enrolment].description}
+            </p>
+          </div>
+          <Link
+            to="/admin/learners?view=registered"
+            className="shrink-0 rounded-lg border border-primary-200 bg-white px-3 py-1.5 font-semibold text-primary-700 transition hover:bg-primary-50"
+          >
+            View Registered Breakdown
+          </Link>
+        </div>
+      )}
 
       {/* 2. Dynamic Real-Data Statistics Header */}
       <section className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
@@ -500,7 +654,26 @@ export default function AdminLearners() {
           </div>
 
           {/* Filter Dropdowns Grid */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
+            {/* Program Enrolment Filter */}
+            <div>
+              <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-500 mb-1">
+                Program Enrolment
+              </label>
+              <select
+                className="h-10 w-full rounded-xl border border-ink-200 bg-white px-3 text-[13px] text-ink-800 transition focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
+                value={filters.enrolment}
+                onChange={(e) => setFilter('enrolment', e.target.value)}
+              >
+                <option value="">All Enrolment States</option>
+                {ENROLMENT_OPTIONS.map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             {/* Account Status Filter */}
             <div>
               <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-500 mb-1">
@@ -681,8 +854,8 @@ export default function AdminLearners() {
                     <th scope="col" className="py-3 px-4 min-w-[12.5rem]">
                       Contact
                     </th>
-                    <th scope="col" className="py-3 px-4 min-w-[8rem]">
-                      Courses
+                    <th scope="col" className="py-3 px-4 min-w-[11rem]">
+                      Program &amp; Access
                     </th>
                     <th scope="col" className="py-3 px-4 min-w-[9.5rem]">
                       Progress
@@ -804,32 +977,49 @@ export default function AdminLearners() {
                           </div>
                         </td>
 
-                        {/* 3. Courses Column */}
+                        {/* 3. Program & Access Column */}
                         <td className="py-3.5 px-4">
-                          {learner.activation?.packageName && (
-                            <span className="inline-block px-1.5 py-0.5 mb-1 rounded bg-primary-50 text-[10.5px] font-semibold text-primary-700 ring-1 ring-primary-500/20">
-                              {learner.activation.packageName}
-                            </span>
-                          )}
-                          {learner.fullAccess ? (
-                            <Pill tone="blue">Full Access</Pill>
-                          ) : (
-                            <div>
-                              <span className="font-bold tabular-nums text-primary-700">
-                                {learner.courseCount || 0}
-                              </span>
-                              <span className="text-[12px] text-ink-500">
-                                {' '}
-                                course{(learner.courseCount || 0) === 1 ? '' : 's'}
-                              </span>
-                              {(learner.materialCount || 0) > 0 && (
-                                <p className="text-[11px] text-ink-400 mt-0.5">
-                                  + {learner.materialCount} shared material
-                                  {learner.materialCount === 1 ? '' : 's'}
+                          {(() => {
+                            const pe = learner.programEnrolment;
+                            const isEnrolled = pe ? pe.isProgramEnrolled : Boolean(learner.fullAccess || (learner.courseCount || 0) > 0);
+                            const accessStatus = pe?.lmsAccessStatus || (isSuspended ? 'Suspended' : isEnrolled ? 'Active' : 'Not Enrolled');
+                            const progLabel = pe?.programName || learner.activation?.packageName || (learner.fullAccess ? 'Full LMS Access' : '');
+                            const accessTone =
+                              accessStatus === 'Active'
+                                ? 'green'
+                                : accessStatus === 'Pending Activation'
+                                  ? 'amber'
+                                  : accessStatus === 'Suspended'
+                                    ? 'red'
+                                    : 'slate';
+                            return (
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <Pill tone={accessTone}>{accessStatus}</Pill>
+                                  {isSuspended && (
+                                    <Pill tone={isEnrolled ? 'blue' : 'slate'}>
+                                      {isEnrolled ? 'Program Enrolled' : 'Not Enrolled'}
+                                    </Pill>
+                                  )}
+                                </div>
+                                {progLabel && (
+                                  <p className="text-[11.5px] font-semibold text-ink-800 truncate max-w-[11rem]" title={progLabel}>
+                                    {progLabel}
+                                  </p>
+                                )}
+                                <p className="text-[11px] text-ink-500">
+                                  {pe?.enrolledAt ? `Enrolled ${formatDate(pe.enrolledAt)}` : ''}
+                                  {pe?.enrolledAt && !learner.fullAccess ? ' · ' : ''}
+                                  {learner.fullAccess
+                                    ? (pe?.enrolledAt ? 'Full Access' : 'Full Access')
+                                    : `${learner.courseCount || 0} course${(learner.courseCount || 0) === 1 ? '' : 's'}`}
+                                  {(learner.materialCount || 0) > 0
+                                    ? ` + ${learner.materialCount} material${learner.materialCount === 1 ? '' : 's'}`
+                                    : ''}
                                 </p>
-                              )}
-                            </div>
-                          )}
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         {/* 4. Learning Progress Column */}
@@ -1069,11 +1259,16 @@ export default function AdminLearners() {
                       )}
                     </div>
 
-                    {/* Courses & Progress */}
+                    {/* Courses & Program Enrolment */}
                     <div className="grid grid-cols-2 gap-2 text-xs">
                       <div className="rounded-xl border border-ink-100 p-2.5">
-                        <span className="text-[11px] font-medium text-ink-500">Course Access</span>
-                        <p className="mt-1 font-semibold text-ink-900">
+                        <span className="text-[11px] font-medium text-ink-500">Program &amp; Access</span>
+                        <p className="mt-1 font-semibold text-ink-900 truncate">
+                          {learner.programEnrolment?.programName ||
+                            (learner.fullAccess ? 'Full LMS Access' : learner.programEnrolment?.lmsAccessStatus || 'Not Enrolled')}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-ink-500">
+                          {learner.programEnrolment?.lmsAccessStatus || 'Not Enrolled'} ·{' '}
                           {learner.fullAccess
                             ? 'Full Access'
                             : `${learner.courseCount || 0} course${(learner.courseCount || 0) === 1 ? '' : 's'}`}

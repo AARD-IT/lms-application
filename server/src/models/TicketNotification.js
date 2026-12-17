@@ -17,6 +17,7 @@ const ticketNotificationSchema = new mongoose.Schema(
     provider: { type: String, default: '' },
     providerMessageId: { type: String, default: '' },
     idempotencyKey: { type: String, default: '' },
+    payloadSnapshot: { type: mongoose.Schema.Types.Mixed, default: null },
     retryCount: { type: Number, default: 0 },
     maxRetries: { type: Number, default: 3 },
     nextRetryAt: { type: Date, default: null },
@@ -31,6 +32,12 @@ const ticketNotificationSchema = new mongoose.Schema(
 ticketNotificationSchema.index(
   { ticketObjectId: 1, notificationType: 1, recipient: 1 },
   { unique: true, partialFilterExpression: { notificationType: 'ticket_created' } }
+);
+
+// Prevents duplicate reply/status notifications when retried with the same idempotencyKey.
+ticketNotificationSchema.index(
+  { ticketObjectId: 1, notificationType: 1, recipient: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $gt: '' } } }
 );
 
 module.exports = mongoose.model('TicketNotification', ticketNotificationSchema);
