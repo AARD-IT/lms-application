@@ -66,10 +66,19 @@ async function resolveCandidateEnrollmentCategory(user, { vendorSheetsClient = n
       checked = true;
       matchedClass = extCheck.matchedClass || '';
       programEnrolled = extCheck.programEnrolled || 'Not Enrolled';
-      // Persist latest read-only external class match on User without blocking callers
       if (user._id) {
+        let effectiveProgramEnrolled = programEnrolled;
+        if (effectiveProgramEnrolled !== 'Enrolled') {
+          const hasActiveCouponEnt = await UserEntitlement.exists({
+            studentId: user._id,
+            source: 'coupon',
+            status: 'active',
+          }).catch(() => null);
+          if (hasActiveCouponEnt) effectiveProgramEnrolled = 'Enrolled';
+        }
+        programEnrolled = effectiveProgramEnrolled;
         User.findByIdAndUpdate(user._id, {
-          programEnrolled,
+          programEnrolled: effectiveProgramEnrolled,
           programEnrolledClass: matchedClass,
           programEnrolledCheckedAt: new Date(),
         }).catch(() => {});
@@ -1041,6 +1050,16 @@ async function redeemAccessCouponForStudent({
     externalProgramEnrolledAtGrant: candidateState.programEnrolled === 'Enrolled',
   });
 
+  if (user.programEnrolled !== 'Enrolled') {
+    await User.findByIdAndUpdate(user._id, {
+      $set: {
+        programEnrolled: 'Enrolled',
+        programEnrolledCheckedAt: new Date(),
+      },
+    }).catch(() => {});
+    user.programEnrolled = 'Enrolled';
+  }
+
   if (linkedExternalPayment) {
     linkedExternalPayment.couponActivationStatus = 'redeemed';
     linkedExternalPayment.redeemedAt = new Date();
@@ -1089,7 +1108,9 @@ async function redeemAccessCouponForStudent({
         signupAccessSyncError: syncRes?.error || 'Signup sheet sync unavailable',
       }).catch(() => {});
     }
-    syncLearnerProfileToSheets(user).catch((err) => {
+    syncLearnerProfileToSheets(user, {
+      ...(signupSheetsClient ? { sheetsClient: signupSheetsClient } : {}),
+    }).catch((err) => {
       console.error('[sheets-sync] coupon redeem onboarding sync error:', err?.message || err);
     });
   } catch (syncErr) {
@@ -1106,6 +1127,7 @@ async function redeemAccessCouponForStudent({
     code: updatedCoupon.code,
     packageTier: entitlement.packageTier || '',
     packageName: resultingAccessPackage,
+    programEnrolled: user.programEnrolled || 'Enrolled',
     lmsAccessStatus: effective.effectiveAccessStatus || 'Active',
     enrollmentMethod: effective.effectiveEnrollmentMethod || 'Coupon',
     grantedCourses: resolvedTierCourses.map((c) => ({

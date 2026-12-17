@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Course = require('../models/Course');
 const CourseAccess = require('../models/CourseAccess');
 const DeviceActivation = require('../models/DeviceActivation');
@@ -125,10 +126,15 @@ async function resolvePinCourseIds(activation) {
  * Revoking or expiring one entitlement never removes access independently granted by another.
  */
 async function resolveEffectiveStudentAccess(studentOrId) {
-  const user =
-    studentOrId && typeof studentOrId === 'object' && studentOrId._id
-      ? studentOrId
-      : await User.findById(studentOrId).lean();
+  const isHydratedUser =
+    studentOrId &&
+    typeof studentOrId === 'object' &&
+    !mongoose.isValidObjectId(studentOrId) &&
+    Boolean(studentOrId._id) &&
+    (studentOrId.email !== undefined || studentOrId.role !== undefined);
+  const user = isHydratedUser
+    ? studentOrId
+    : await User.findById(studentOrId).lean();
 
   if (!user) {
     return {
@@ -333,13 +339,17 @@ async function resolveEffectiveStudentAccess(studentOrId) {
     activePackageCandidates[0]?.label ||
     (allowedCourseIdSet.size > 0 ? 'Course Access' : '');
 
-  let effectiveAccessStatus = '';
-  if (allowedCourseIdSet.size > 0 || user.fullAccess || isAdmin) {
+  let effectiveAccessStatus = 'Not Enrolled';
+  if (user.status === 'suspended') {
+    effectiveAccessStatus = 'Suspended';
+  } else if (allowedCourseIdSet.size > 0 || user.fullAccess || isAdmin) {
     effectiveAccessStatus = 'Active';
   } else if (pinIsPending || hasPendingEntitlement || pendingPackageEnrollments.length > 0) {
     effectiveAccessStatus = 'Pending';
   } else if (hasExpiredEntitlement || hasExpiredGrant || pinIsExpiredOrRevoked) {
     effectiveAccessStatus = 'Expired';
+  } else if (user.programEnrolled === 'Enrolled') {
+    effectiveAccessStatus = 'Pending';
   }
 
   const orderedSources = ['Coupon', 'PIN', 'Manual', 'Payment'].filter((s) => activeSourceTags.has(s));

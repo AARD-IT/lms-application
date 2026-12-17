@@ -179,6 +179,19 @@ export function totalRangeSeconds(ranges = []) {
 }
 
 /**
+ * Exact live lesson watched percentage matching backend `lessonProgressService.applyWatchReport`:
+ *   Watched % = (Unique Watched Duration / Total Video Duration) × 100
+ */
+export function computeLessonPercent(watchedSeconds, duration) {
+  const safeDuration = Number(duration) || 0;
+  const safeWatched = Math.max(0, Number(watchedSeconds) || 0);
+  if (safeDuration <= 0 || safeWatched <= 0) return 0;
+  const endTolerance = Math.max(1.5, Math.min(5, safeDuration * 0.002));
+  if (safeDuration - safeWatched <= endTolerance) return 100;
+  return Math.min(99, Math.max(1, Math.round((safeWatched / safeDuration) * 100)));
+}
+
+/**
  * Duration-based overall course progress matching backend `computeCourseProgress`:
  *   (Effective Watched Duration across lessons / Total Course Duration) × 100
  */

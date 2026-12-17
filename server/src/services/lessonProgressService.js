@@ -33,7 +33,7 @@ const MAX_DURATION_SECONDS = 24 * 60 * 60;
 // Total watched time a row may hold: this much, plus CREDIT_RATE seconds per
 // wall-clock second since its first report (2x playback speed plus jitter).
 // The player's first report goes out within a second of pressing play.
-const FIRST_REPORT_CREDIT_SECONDS = 45;
+const FIRST_REPORT_CREDIT_SECONDS = 90;
 const CREDIT_RATE = 2.2;
 
 /* --------------------------------------------------------------- ranges */
@@ -128,7 +128,7 @@ function applyWatchReport(existing, report, lesson, now = Date.now()) {
   if (!Number.isFinite(reported) || reported <= 0 || reported > MAX_DURATION_SECONDS) {
     return { error: 'A valid video duration is required' };
   }
-  const duration = effectiveDuration(reported, lesson);
+  const duration = Math.max(Number(existing?.duration) || 0, effectiveDuration(reported, lesson));
 
   const rawPosition = Number(report?.position);
   const position = Number.isFinite(rawPosition) ? Math.min(Math.max(0, rawPosition), duration) : 0;

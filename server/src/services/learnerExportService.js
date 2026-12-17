@@ -43,10 +43,9 @@ const SPREADSHEET_COLUMNS = [
 ];
 
 const SIGNUP_SPREADSHEET_COLUMNS = [
-  'User ID',
   'First Name',
-  'Last Name',
   'Full Name',
+  'Last Name',
   'Email Address',
   'Phone Number',
   'Signup Date & Time',
@@ -55,13 +54,15 @@ const SIGNUP_SPREADSHEET_COLUMNS = [
   'Profile Completed',
   'Program Enrolled',
   'Coupon Applied',
-  'Coupon Code',
+  'Coupon Applied',
   'Access Package',
   'Enrollment Method',
   'LMS Access Status',
+  'Coupon Code',
   'Enrollment Category',
   'Enrollment Source',
   'Coupon Redemption Status',
+  'User ID',
 ];
 
 /**
@@ -127,7 +128,9 @@ function prepareSignupSpreadsheetRow(user, extra = {}) {
 function resolveAssignedPinCategory(activation = null) {
   if (!activation) return '';
 
-  const explicitCategory = String(activation.pinCategory || '').trim().toUpperCase();
+  const explicitCategory = String(activation.pinCategory || activation.sheetsVerifiedCategory || '')
+    .trim()
+    .toUpperCase();
   if (explicitCategory === 'A' || explicitCategory === 'B' || explicitCategory === 'C') {
     return `Category ${explicitCategory}`;
   }
@@ -227,10 +230,17 @@ function prepareLearnerSpreadsheetRow(user, activation = null, extra = {}) {
     'Program Joining Date': user.programJoiningDate ? new Date(user.programJoiningDate).toISOString().split('T')[0] : '',
     'Profile Completed': user.profileCompleted ? 'Yes' : 'No',
     'Onboarding Submitted At': user.onboardingSubmittedAt ? new Date(user.onboardingSubmittedAt).toISOString() : '',
-    'Assigned Package': activation?.packageName || 'None Assigned',
+    'Assigned Package':
+      extra.effectiveAccess?.effectiveAccessPackage ||
+      activation?.packageName ||
+      'None Assigned',
     'Assigned PIN Category': assignedPinCategory,
     'Activation Status': activationStatus,
-    'Payment Status': activation?.paymentStatus === 'verified' ? 'Verified' : 'Pending Admin Verification',
+    'Payment Status':
+      activation?.paymentStatus === 'verified' ||
+      extra.effectiveAccess?.effectiveAccessStatus === 'Active'
+        ? 'Verified'
+        : 'Pending Admin Verification',
     'Registered At': user.createdAt ? new Date(user.createdAt).toISOString() : '',
     'Last Synced At': lastSyncedAtStr,
 

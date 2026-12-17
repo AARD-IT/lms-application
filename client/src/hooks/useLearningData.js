@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getCourseLessons, getCourses, toErrorMessage } from '../api/client';
 import { computeCourseProgress } from '../utils/course.js';
 
@@ -19,12 +19,19 @@ export default function useLearningData() {
   const [status, setStatus] = useState('loading');
   const [error, setError] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
+  const loadedOnceRef = useRef(false);
 
   const reload = useCallback(() => setReloadTick((t) => t + 1), []);
 
   useEffect(() => {
+    const onProgressUpdated = () => setReloadTick((t) => t + 1);
+    window.addEventListener('lms:progress-updated', onProgressUpdated);
+    return () => window.removeEventListener('lms:progress-updated', onProgressUpdated);
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
-    setStatus('loading');
+    if (!loadedOnceRef.current) setStatus('loading');
 
     getCourses()
       .then(async (courseList) => {
@@ -44,6 +51,7 @@ export default function useLearningData() {
         setLessonsByCourse(
           Object.fromEntries(accessible.map((course, i) => [course._id, lessonLists[i]]))
         );
+        loadedOnceRef.current = true;
         setStatus('ready');
       })
       .catch((err) => {
