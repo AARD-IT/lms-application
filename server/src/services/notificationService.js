@@ -51,10 +51,12 @@ async function notifyUser(userId, { type, title, message, courseId, link, meta }
  * `emailCopy: false` skips the generic "email a copy" for callers that send
  * their own dedicated email (task announcements), so nobody gets it twice.
  */
-async function notifyUsers(userIds, { type, title, message, courseId, link }, { setting, emailCopy = true } = {}) {
+async function notifyUsers(userIds, { type, title, message, courseId, link, meta }, { setting, emailCopy = true } = {}) {
   if (!userIds.length || !(await allowed(setting))) return [];
+  const basePayload = { type, title, message, courseId, link };
+  if (meta && typeof meta === 'object') basePayload.meta = meta;
   const docs = await Notification.insertMany(
-    userIds.map((userId) => ({ userId, type, title, message, courseId, link }))
+    userIds.map((userId) => ({ userId, ...basePayload }))
   );
   docs.forEach((doc) => emitToUser(doc.userId, doc.toJSON()));
   if (emailCopy) emailCopies(userIds, { title, message });
