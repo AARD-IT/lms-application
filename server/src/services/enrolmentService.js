@@ -764,7 +764,12 @@ async function markPaymentFailed(enrollment, { reason = '', by } = {}) {
  *
  * Unredeemed coupon attempts and deleted users (`status: 'deleted'`) are never counted.
  */
-async function classifyLearnersEnrolment({ learners = null, monthStart = null, includePerLearner = true } = {}) {
+async function classifyLearnersEnrolment({
+  learners = null,
+  monthStart = null,
+  includePerLearner = true,
+  includeDashboardSeries = false,
+} = {}) {
   const now = new Date();
   const resolvedMonthStart =
     monthStart ||
@@ -780,7 +785,7 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
     Array.isArray(learners)
       ? Promise.resolve(learners)
       : User.find(learnerFilter)
-          .select('_id name status fullAccess fullAccessGrantedAt createdAt programEnrolled programEnrolledClass')
+          .select('_id name email status fullAccess fullAccessGrantedAt createdAt programEnrolled programEnrolledClass')
           .lean(),
     Course.find().select('_id title published').lean(),
     CourseAccess.find().select('studentId courseId active suspended source expiresAt createdAt').lean(),
@@ -812,6 +817,7 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
   const pairTimestamps = new Map();
   const enrolledByCourseMap = new Map();
   const learnerEarliestAt = new Map();
+  const learnerActivatedAt = new Map();
   const learnerMetaMap = new Map();
 
   const ensureMeta = (sid) => {
@@ -824,6 +830,7 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
         sources: [],
         sourceSet: new Set(),
         enrolledAt: null,
+        activatedAt: null,
         courseCount: 0,
       });
     }
@@ -834,7 +841,21 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
     if (!sid || !validLearnerMap.has(sid)) return;
     const meta = ensureMeta(sid);
     meta.isProgramEnrolled = true;
-    if (grantsLiveAccess) meta.hasLiveAccess = true;
+    const ts = timestamp ? new Date(timestamp) : null;
+    const validTs = ts && !Number.isNaN(ts.getTime()) ? ts : null;
+
+    if (grantsLiveAccess) {
+      meta.hasLiveAccess = true;
+      if (validTs) {
+        if (!meta.activatedAt || validTs < meta.activatedAt) {
+          meta.activatedAt = validTs;
+        }
+        const prevActTs = learnerActivatedAt.get(sid);
+        if (!prevActTs || validTs < prevActTs) {
+          learnerActivatedAt.set(sid, validTs);
+        }
+      }
+    }
 
     const cleanName = String(programName || '').trim();
     if (cleanName && !meta.programNameSet.has(cleanName)) {
@@ -848,14 +869,13 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
       meta.sources.push(cleanSource);
     }
 
-    const ts = timestamp ? new Date(timestamp) : null;
-    if (ts && !Number.isNaN(ts.getTime())) {
-      if (!meta.enrolledAt || ts < meta.enrolledAt) {
-        meta.enrolledAt = ts;
+    if (validTs) {
+      if (!meta.enrolledAt || validTs < meta.enrolledAt) {
+        meta.enrolledAt = validTs;
       }
       const prevLearnerTs = learnerEarliestAt.get(sid);
-      if (!prevLearnerTs || ts < prevLearnerTs) {
-        learnerEarliestAt.set(sid, ts);
+      if (!prevLearnerTs || validTs < prevLearnerTs) {
+        learnerEarliestAt.set(sid, validTs);
       }
     } else if (!learnerEarliestAt.has(sid)) {
       learnerEarliestAt.set(sid, null);
@@ -1132,6 +1152,7 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
         programName: meta?.programNames?.[0] || '',
         programNames: meta?.programNames || [],
         enrolledAt: meta?.enrolledAt || null,
+        activatedAt: meta?.activatedAt || learnerActivatedAt.get(sid) || null,
         sources: meta?.sources || [],
       });
     }
@@ -1142,6 +1163,53 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
     if (ts && ts >= resolvedMonthStart) {
       monthCourseEnrolments += 1;
     }
+  }
+
+  let dashboardSeries = null;
+  if (includeDashboardSeries) {
+    const learnerSeries = resolvedLearners.map((u) => {
+      const sid = String(u._id);
+      const isSuspended = u.status === 'suspended';
+      const meta = learnerMetaMap.get(sid);
+      const isProgramEnrolled = Boolean(meta?.isProgramEnrolled);
+      const hasLiveAccess = Boolean(meta?.hasLiveAccess);
+      const perLearner = byLearnerId?.get(sid);
+      return {
+        id: sid,
+        name: u.name || 'Learner',
+        email: u.email || '',
+        createdAt: u.createdAt || null,
+        isProgramEnrolled,
+        isActivatedLearner: isProgramEnrolled && !isSuspended && hasLiveAccess,
+        isPendingActivation: isProgramEnrolled && !isSuspended && !hasLiveAccess,
+        isSuspended,
+        enrolledAt: meta?.enrolledAt || learnerEarliestAt.get(sid) || u.createdAt || null,
+        activatedAt:
+          isProgramEnrolled && !isSuspended && hasLiveAccess
+            ? meta?.activatedAt || learnerActivatedAt.get(sid) || meta?.enrolledAt || u.createdAt || null
+            : null,
+        programName: perLearner?.programName || meta?.programNames?.[0] || '',
+        programNames: perLearner?.programNames || meta?.programNames || [],
+        programEnrolmentLabel: perLearner?.programEnrolmentLabel || (isProgramEnrolled ? 'Program Enrolled' : 'Not Enrolled'),
+        lmsAccessStatus:
+          perLearner?.lmsAccessStatus ||
+          (isSuspended
+            ? 'Suspended'
+            : isProgramEnrolled
+            ? hasLiveAccess
+              ? 'Active'
+              : 'Pending Activation'
+            : 'Not Enrolled'),
+      };
+    });
+
+    const courseEnrolmentPairs = [];
+    for (const [pairKey, ts] of pairTimestamps.entries()) {
+      const [studentId, courseId] = pairKey.split(':');
+      courseEnrolmentPairs.push({ studentId, courseId, enrolledAt: ts || null });
+    }
+
+    dashboardSeries = { learnerSeries, courseEnrolmentPairs };
   }
 
   return {
@@ -1161,6 +1229,7 @@ async function classifyLearnersEnrolment({ learners = null, monthStart = null, i
       Array.from(enrolledByCourseMap.entries()).map(([cid, set]) => [cid, set.size])
     ),
     byLearnerId,
+    dashboardSeries,
   };
 }
 
