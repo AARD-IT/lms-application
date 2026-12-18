@@ -33,6 +33,93 @@ function isEntitlementLive(entitlement, now = new Date()) {
   return true;
 }
 
+const ACTIVATION_METHOD_LABELS = Object.freeze({
+  Coupon: 'Coupon Redeemed',
+  PIN: 'PIN Activated',
+  Manual: 'Admin Authorized',
+  Payment: 'Payment Verified',
+  Free: 'Free Enrolment',
+});
+
+/**
+ * Single canonical resolver for a learner's Activation Method, PIN Status, and
+ * LMS Access Status across Admin Learners, Overview, Entitlements, and Google Sheets.
+ */
+function resolveActivationPresentation({
+  isSuspended = false,
+  isAdmin = false,
+  isProgramEnrolled = false,
+  hasLiveAccess = false,
+  activeSources = [],
+  hasPinActivated = false,
+  hasPinPending = false,
+  hasExpiredOrRevoked = false,
+} = {}) {
+  const sourceList = Array.isArray(activeSources) ? activeSources : [];
+  const activeMethodOrder = ['Coupon', 'PIN', 'Manual', 'Payment', 'Free'];
+  const activeMethodLabels = activeMethodOrder
+    .filter((src) => sourceList.includes(src))
+    .map((src) => ACTIVATION_METHOD_LABELS[src]);
+
+  if (hasLiveAccess && activeMethodLabels.length === 0) {
+    activeMethodLabels.push(isAdmin ? 'Admin Authorized' : 'Active');
+  }
+
+  let activationMethod = 'none';
+  let activationMethodLabel = '';
+
+  if (hasLiveAccess) {
+    if (sourceList.includes('Coupon')) activationMethod = 'coupon';
+    else if (sourceList.includes('PIN')) activationMethod = 'pin';
+    else if (sourceList.includes('Manual') || isAdmin) activationMethod = 'manual';
+    else if (sourceList.includes('Payment')) activationMethod = 'payment';
+    else activationMethod = 'active';
+    activationMethodLabel = activeMethodLabels.join(' + ');
+  } else if (hasPinPending) {
+    activationMethod = 'pin_pending';
+    activationMethodLabel = 'PIN Pending';
+  } else if (hasExpiredOrRevoked) {
+    activationMethod = 'expired';
+    activationMethodLabel = 'Expired';
+  }
+
+  const lmsAccessStatus = isSuspended
+    ? 'Suspended'
+    : hasLiveAccess
+    ? 'Active'
+    : isProgramEnrolled || hasPinPending
+    ? 'Pending Activation'
+    : hasExpiredOrRevoked
+    ? 'Expired'
+    : 'Not Enrolled';
+
+  const lmsAccessLabel = isSuspended
+    ? 'LMS Access: Suspended'
+    : hasLiveAccess
+    ? 'LMS Access: Active'
+    : isProgramEnrolled || hasPinPending
+    ? 'LMS Access: Awaiting Activation'
+    : hasExpiredOrRevoked
+    ? 'LMS Access: Expired'
+    : 'Not Enrolled';
+
+  const pinActivationStatus = hasPinActivated
+    ? 'Activated'
+    : hasLiveAccess
+    ? 'Not Required'
+    : hasPinPending
+    ? 'Awaiting Activation'
+    : '';
+
+  return {
+    activationMethod,
+    activationMethodLabel,
+    lmsAccessStatus,
+    lmsAccessLabel,
+    pinActivationStatus,
+  };
+}
+
 /**
  * Infers or resolves the three-tier coupon package metadata (`basic_lms`,
  * `partial_lms`, or `full_lms`) from a Coupon document without mutating DB state.
@@ -295,6 +382,7 @@ async function resolveEffectiveStudentAccess(studentOrId) {
     if (!courseSourceMap.has(cId)) courseSourceMap.set(cId, grant.source || 'manual');
     if (grant.source === 'manual' || grant.source === 'bulk') activeSourceTags.add('Manual');
     else if (grant.source === 'razorpay' || grant.source === 'payment') activeSourceTags.add('Payment');
+    else if (grant.source === 'free') activeSourceTags.add('Free');
   }
 
   // 4. Individual completed enrollments
@@ -337,6 +425,7 @@ async function resolveEffectiveStudentAccess(studentOrId) {
   activePackageCandidates.sort((a, b) => b.rank - a.rank);
   const effectiveAccessPackage =
     activePackageCandidates[0]?.label ||
+    (allowedCourseIdSet.size > 0 && activation?.packageName ? activation.packageName : '') ||
     (allowedCourseIdSet.size > 0 ? 'Course Access' : '');
 
   let effectiveAccessStatus = 'Not Enrolled';
@@ -352,7 +441,25 @@ async function resolveEffectiveStudentAccess(studentOrId) {
     effectiveAccessStatus = 'Pending';
   }
 
-  const orderedSources = ['Coupon', 'PIN', 'Manual', 'Payment'].filter((s) => activeSourceTags.has(s));
+  const orderedSources = ['Coupon', 'PIN', 'Manual', 'Payment', 'Free'].filter((s) => activeSourceTags.has(s));
+  const hasLiveAccessNow = user.status !== 'suspended' && (allowedCourseIdSet.size > 0 || Boolean(user.fullAccess) || isAdmin);
+  const isProgramEnrolledNow = Boolean(
+    hasLiveAccessNow ||
+      pinIsPending ||
+      hasPendingEntitlement ||
+      pendingPackageEnrollments.length > 0 ||
+      user.programEnrolled === 'Enrolled'
+  );
+  const presentation = resolveActivationPresentation({
+    isSuspended: user.status === 'suspended',
+    isAdmin,
+    isProgramEnrolled: isProgramEnrolledNow,
+    hasLiveAccess: hasLiveAccessNow,
+    activeSources: orderedSources,
+    hasPinActivated: pinIsActive,
+    hasPinPending: pinIsPending,
+    hasExpiredOrRevoked: hasExpiredEntitlement || hasExpiredGrant || pinIsExpiredOrRevoked,
+  });
 
   return {
     user,
@@ -377,6 +484,11 @@ async function resolveEffectiveStudentAccess(studentOrId) {
     effectiveAccessPackage,
     effectiveEnrollmentMethod: orderedSources.join(', '),
     effectiveAccessStatus,
+    activationMethod: presentation.activationMethod,
+    activationMethodLabel: presentation.activationMethodLabel,
+    lmsAccessStatus: presentation.lmsAccessStatus,
+    lmsAccessLabel: presentation.lmsAccessLabel,
+    pinActivationStatus: presentation.pinActivationStatus,
     hasFullCourseAccess: Boolean(isAdmin || user.fullAccess),
   };
 }
@@ -518,6 +630,7 @@ async function deactivateEntitlement(entitlementId, { status = 'revoked', reason
 module.exports = {
   isLiveGrant,
   isEntitlementLive,
+  resolveActivationPresentation,
   resolveCouponPackageTier,
   resolvePinCourseIds,
   resolveEffectiveStudentAccess,

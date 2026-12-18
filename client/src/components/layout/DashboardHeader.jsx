@@ -319,6 +319,11 @@ export default function DashboardHeader({ title, subtitle, onMenuClick = () => {
                               View Event &rarr;
                             </span>
                           )}
+                          {isPackageUpgrade && (
+                            <span className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-semibold text-[#7C3AED] hover:text-violet-800">
+                              {meta.actionLabel || 'Explore Upgrade Options'} &rarr;
+                            </span>
+                          )}
                         </button>
                       );
                     })

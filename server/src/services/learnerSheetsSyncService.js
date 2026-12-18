@@ -2188,15 +2188,19 @@ async function buildSignupTrackingExtra(user, { programResult = null, existingRo
 
   const sourceParts = [];
   if (matchedClass) sourceParts.push(`External ${matchedClass}`);
-  if (effective.effectiveEnrollmentMethod) sourceParts.push(effective.effectiveEnrollmentMethod);
+  if (effective.activationMethodLabel && effective.lmsAccessStatus === 'Active') {
+    sourceParts.push(effective.activationMethodLabel);
+  } else if (effective.effectiveEnrollmentMethod) {
+    sourceParts.push(effective.effectiveEnrollmentMethod);
+  }
 
   return {
     programEnrolled,
     couponApplied,
     couponCode,
     accessPackage: effective.effectiveAccessPackage || '',
-    enrollmentMethod: effective.effectiveEnrollmentMethod || '',
-    lmsAccessStatus: effective.effectiveAccessStatus || '',
+    enrollmentMethod: effective.activationMethodLabel || effective.effectiveEnrollmentMethod || '',
+    lmsAccessStatus: effective.lmsAccessStatus || effective.effectiveAccessStatus || '',
     enrollmentCategory,
     enrollmentSource: sourceParts.join(' + '),
     couponRedemptionStatus,

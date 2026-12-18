@@ -335,9 +335,11 @@ router.get('/notifications', requireAuth, notificationController.listNotificatio
 router.patch('/notifications/:id/read', requireAuth, notificationController.markRead);
 router.patch('/notifications/read-all', requireAuth, notificationController.markAllRead);
 
-// --- upcoming events (publicly browsable) ---
+// --- upcoming events (publicly browsable; join links gated server-side) ---
 router.get('/events', optionalAuth, eventController.listEvents);
 router.get('/events/announcement', optionalAuth, eventController.getLatestAnnouncement);
+router.get('/events/:id/join', requireAuth, eventController.joinEvent);
+router.post('/events/:id/join', requireAuth, eventController.joinEvent);
 router.get('/events/:id', optionalAuth, eventController.getEvent);
 
 // --- admin: events ---

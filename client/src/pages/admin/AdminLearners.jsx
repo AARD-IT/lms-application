@@ -1013,7 +1013,12 @@ export default function AdminLearners() {
                             ) : null}
                             {learner.activation?.sheetsVerificationStatus === 'verified' ? (
                               <p className="mt-0.5 text-[10.5px] font-medium text-emerald-700">
-                                Sheets Verified · {learner.activation?.pinNotificationSentAt ? 'PIN Sent' : 'Authorized'}
+                                Sheets Verified ·{' '}
+                                {learner.programEnrolment?.hasLiveAccess
+                                  ? learner.programEnrolment?.activationMethodLabel || 'Active'
+                                  : learner.activation?.pinNotificationSentAt
+                                    ? 'PIN Sent'
+                                    : 'Authorized'}
                               </p>
                             ) : learner.activation?.sheetsVerificationStatus === 'failed' ? (
                               <p className="mt-0.5 text-[10.5px] font-medium text-red-600" title={learner.activation?.sheetsVerificationError}>
@@ -1028,8 +1033,12 @@ export default function AdminLearners() {
                           {(() => {
                             const pe = learner.programEnrolment;
                             const isEnrolled = pe ? pe.isProgramEnrolled : Boolean(learner.fullAccess || (learner.courseCount || 0) > 0);
+                            const hasLive = pe ? Boolean(pe.hasLiveAccess) : Boolean(learner.fullAccess || (learner.courseCount || 0) > 0);
                             const accessStatus = pe?.lmsAccessStatus || (isSuspended ? 'Suspended' : isEnrolled ? 'Active' : 'Not Enrolled');
                             const enrolLabel = pe?.programEnrolmentLabel || (isEnrolled ? (pe?.categoryLabel ? `${pe.categoryLabel} – Enrolled` : 'Program Enrolled') : 'Not Enrolled');
+                            const activationMethodLabel =
+                              pe?.activationMethodLabel ||
+                              (hasLive ? 'Active' : accessStatus === 'Pending Activation' ? 'PIN Pending' : '');
                             const accessLabel =
                               pe?.lmsAccessLabel ||
                               (isSuspended
@@ -1037,8 +1046,8 @@ export default function AdminLearners() {
                                 : accessStatus === 'Active'
                                   ? 'LMS Access: Active'
                                   : accessStatus === 'Pending Activation'
-                                    ? 'PIN: Awaiting Activation'
-                                    : '');
+                                    ? 'LMS Access: Awaiting Activation'
+                                    : 'Not Enrolled');
                             const progLabel = pe?.programName || learner.activation?.packageName || (learner.fullAccess ? 'Full LMS Access' : '');
                             const accessTone =
                               accessStatus === 'Active'
@@ -1048,13 +1057,22 @@ export default function AdminLearners() {
                                   : accessStatus === 'Suspended'
                                     ? 'red'
                                     : 'slate';
+                            const methodTone =
+                              hasLive
+                                ? 'blue'
+                                : accessStatus === 'Pending Activation'
+                                  ? 'amber'
+                                  : 'slate';
                             return (
                               <div className="space-y-1">
                                 <div className="flex flex-wrap items-center gap-1">
                                   <Pill tone={isEnrolled ? 'blue' : 'slate'}>{enrolLabel}</Pill>
+                                  {isEnrolled && activationMethodLabel ? (
+                                    <Pill tone={methodTone}>Activation: {activationMethodLabel}</Pill>
+                                  ) : null}
                                   {isEnrolled || isSuspended ? (
                                     <Pill tone={accessTone}>
-                                      {isSuspended ? 'Suspended' : accessLabel}
+                                      {isSuspended ? 'LMS Access: Suspended' : accessLabel}
                                     </Pill>
                                   ) : null}
                                 </div>
@@ -1104,7 +1122,7 @@ export default function AdminLearners() {
                                 </p>
                               ) : learner.programEnrolment?.lmsAccessStatus === 'Pending Activation' && (learner.progressPercent || 0) === 0 ? (
                                 <p className="mt-1 text-[10px] font-medium text-amber-700">
-                                  Awaiting PIN Activation
+                                  {learner.programEnrolment?.activationMethodLabel || 'Awaiting Activation'}
                                 </p>
                               ) : null}
                             </div>
@@ -1330,6 +1348,11 @@ export default function AdminLearners() {
                         {learner.programEnrolment?.programName && (
                           <p className="text-[11px] font-medium text-ink-700 truncate">
                             {learner.programEnrolment.programName}
+                          </p>
+                        )}
+                        {learner.programEnrolment?.activationMethodLabel && (
+                          <p className="mt-0.5 text-[11px] text-ink-600 truncate">
+                            Activation: {learner.programEnrolment.activationMethodLabel}
                           </p>
                         )}
                         <p className="mt-0.5 text-[11px] text-ink-500">

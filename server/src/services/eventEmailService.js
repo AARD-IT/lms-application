@@ -107,11 +107,47 @@ function buildEventEmail({ to, name, platformName, event, audienceLabel, link })
   };
 }
 
-/**
- * Sends event announcement emails to a deduplicated list of eligible learners.
- * Never throws; returns a structured delivery summary.
- */
-async function sendEventAnnouncementEmails(event, learners = [], { audienceLabel = '' } = {}) {
+function buildEventUpgradeEmail({ to, name, currentPackageName, platformName, upgradeLink }) {
+  const greeting = name ? `Hello ${name},` : 'Hello Learner,';
+  const pkgPhrase = currentPackageName ? ` (${currentPackageName})` : '';
+
+  const text = [
+    greeting,
+    '',
+    `A live learning session is currently being organized on ${platformName} for selected learning packages.`,
+    '',
+    `Your current package${pkgPhrase} does not include access to this particular live event.`,
+    '',
+    'Upgrade your learning package to unlock access to more live sessions, workshops, and advanced learning opportunities.',
+    '',
+    'Explore Upgrade Options:',
+    upgradeLink,
+  ].join('\n');
+
+  const html =
+    `<div style="font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;line-height:1.6;max-width:560px;margin:0 auto">` +
+    `<h2 style="margin:0 0 14px;font-size:18px;color:#101827">Live Event Happening on Analytics Avenue!</h2>` +
+    `<p style="margin:0 0 12px">${escapeHtml(greeting)}</p>` +
+    `<p style="margin:0 0 12px">A live learning session is currently being organized on <strong>${escapeHtml(platformName)}</strong> for selected learning packages.</p>` +
+    `<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px 18px;margin:0 0 16px">` +
+    `<p style="margin:0;color:#334155;font-size:14px">Your current package${pkgPhrase ? ` (<strong>${escapeHtml(currentPackageName)}</strong>)` : ''} does not include access to this particular live event.</p>` +
+    `</div>` +
+    `<p style="margin:0 0 18px;color:#334155;font-size:14px">Upgrade your learning package to unlock access to more live sessions, workshops, and advanced learning opportunities.</p>` +
+    `<p style="margin:0 0 22px">` +
+    `<a href="${escapeHtml(upgradeLink)}" style="display:inline-block;background:#7c3aed;color:#ffffff;text-decoration:none;font-weight:600;font-size:13px;padding:10px 18px;border-radius:8px">Explore Upgrade Options</a>` +
+    `</p>` +
+    `<p style="margin:0;color:#64748b;font-size:12px">Explore the available packages and upgrade your learning experience on ${escapeHtml(platformName)}.</p>` +
+    `</div>`;
+
+  return {
+    to,
+    subject: `[${platformName}] Live Event Happening on Analytics Avenue! – Upgrade Options`,
+    text,
+    html,
+  };
+}
+
+async function dispatchDeduplicatedEventEmails(learners = [], buildMessage) {
   try {
     const enabled = await settingsService.isNotificationEnabled('learner', 'newEvent');
     if (!enabled) {
@@ -120,7 +156,6 @@ async function sendEventAnnouncementEmails(event, learners = [], { audienceLabel
 
     const settings = await settingsService.get();
     const platformName = settings.general?.platformName || 'Analytics Avenue LMS';
-    const link = appUrl(`/events?id=${event._id}`);
 
     const seenEmails = new Set();
     const messages = [];
@@ -128,16 +163,7 @@ async function sendEventAnnouncementEmails(event, learners = [], { audienceLabel
       const email = String(learner?.email || '').trim().toLowerCase();
       if (!email || !EMAIL_PATTERN.test(email) || seenEmails.has(email)) continue;
       seenEmails.add(email);
-      messages.push(
-        buildEventEmail({
-          to: email,
-          name: learner.name,
-          platformName,
-          event,
-          audienceLabel,
-          link,
-        })
-      );
+      messages.push(buildMessage({ learner, email, platformName }));
     }
 
     if (!messages.length) {
@@ -165,7 +191,43 @@ async function sendEventAnnouncementEmails(event, learners = [], { audienceLabel
   }
 }
 
+/**
+ * Sends event announcement emails to a deduplicated list of eligible learners.
+ * Never throws; returns a structured delivery summary.
+ */
+async function sendEventAnnouncementEmails(event, learners = [], { audienceLabel = '' } = {}) {
+  const link = appUrl(`/events?id=${event._id}`);
+  return dispatchDeduplicatedEventEmails(learners, ({ learner, email, platformName }) =>
+    buildEventEmail({
+      to: email,
+      name: learner.name,
+      platformName,
+      event,
+      audienceLabel,
+      link,
+    })
+  );
+}
+
+/**
+ * Sends separate informational upgrade emails to non-eligible batch learners.
+ * Never includes private meeting links or event join actions.
+ */
+async function sendEventUpgradeEmails(promoLearners = []) {
+  const upgradeLink = appUrl('/courses?tab=packages');
+  return dispatchDeduplicatedEventEmails(promoLearners, ({ learner, email, platformName }) =>
+    buildEventUpgradeEmail({
+      to: email,
+      name: learner.name,
+      currentPackageName: learner.currentPackageName || '',
+      platformName,
+      upgradeLink,
+    })
+  );
+}
+
 module.exports = {
   sendEventAnnouncementEmails,
+  sendEventUpgradeEmails,
   formatEventDateRange,
 };

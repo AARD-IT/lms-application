@@ -1080,21 +1080,6 @@ async function classifyLearnersEnrolment({
     }
 
     if (byLearnerId) {
-      const lmsAccessStatus = isSuspended
-        ? 'Suspended'
-        : isProgramEnrolled
-        ? hasLiveAccess
-          ? 'Active'
-          : 'Pending Activation'
-        : 'Not Enrolled';
-      const enrolmentCategory = isProgramEnrolled
-        ? isSuspended
-          ? 'suspended_enrolled'
-          : hasLiveAccess
-          ? 'activated'
-          : 'pending_activation'
-        : 'not_enrolled';
-
       const act = activationByStudent.get(sid);
       const actCatInfo = act
         ? resolveCategoryByInput(
@@ -1117,21 +1102,32 @@ async function classifyLearnersEnrolment({
         : categoryLabel
         ? `${categoryLabel} – Enrolled`
         : 'Program Enrolled';
-      const pinActivationStatus = act
-        ? act.isActivated || act.status === ACTIVATION_STATUS.ACTIVATED
-          ? 'Activated'
-          : act.paymentStatus === PAYMENT_STATUS.VERIFIED ||
-            [ACTIVATION_STATUS.COURSE_AUTHORIZED, ACTIVATION_STATUS.PIN_GENERATED].includes(act.status)
-          ? 'Awaiting Activation'
-          : ''
-        : '';
-      const lmsAccessLabel = isSuspended
-        ? 'LMS Access: Suspended'
-        : !isProgramEnrolled
-        ? 'Not Enrolled'
-        : hasLiveAccess
-        ? 'LMS Access: Active'
-        : 'PIN: Awaiting Activation';
+
+      const hasPinActivated = Boolean(act && (act.isActivated || act.status === ACTIVATION_STATUS.ACTIVATED));
+      const hasPinPending = Boolean(
+        act &&
+          !hasPinActivated &&
+          (act.paymentStatus === PAYMENT_STATUS.VERIFIED ||
+            [ACTIVATION_STATUS.COURSE_AUTHORIZED, ACTIVATION_STATUS.PIN_GENERATED].includes(act.status))
+      );
+
+      const presentation = entitlementService.resolveActivationPresentation({
+        isSuspended,
+        isProgramEnrolled,
+        hasLiveAccess,
+        activeSources: meta?.sources || [],
+        hasPinActivated,
+        hasPinPending,
+      });
+
+      const enrolmentCategory = isProgramEnrolled
+        ? isSuspended
+          ? 'suspended_enrolled'
+          : hasLiveAccess
+          ? 'activated'
+          : 'pending_activation'
+        : 'not_enrolled';
+
       const categoryAccessLabel = programEnrolmentLabel;
 
       byLearnerId.set(sid, {
@@ -1142,13 +1138,15 @@ async function classifyLearnersEnrolment({
         isNotEnrolled: !isProgramEnrolled,
         isSuspended,
         enrolmentCategory,
-        lmsAccessStatus,
+        lmsAccessStatus: presentation.lmsAccessStatus,
         pinCategory,
         categoryLabel,
         categoryAccessLabel,
         programEnrolmentLabel,
-        pinActivationStatus,
-        lmsAccessLabel,
+        activationMethod: presentation.activationMethod,
+        activationMethodLabel: presentation.activationMethodLabel,
+        pinActivationStatus: presentation.pinActivationStatus,
+        lmsAccessLabel: presentation.lmsAccessLabel,
         programName: meta?.programNames?.[0] || '',
         programNames: meta?.programNames || [],
         enrolledAt: meta?.enrolledAt || null,

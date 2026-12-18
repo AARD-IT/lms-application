@@ -43,12 +43,19 @@ const eventSchema = new mongoose.Schema(
     thumbnailUrl: { type: String, default: '' },
     // Optional tie to a course, so it can be targeted at that course's students.
     courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course' },
-    // Optional tie to an existing learner batch/package tier (e.g. core-skills, advanced-skills, full-lms).
+    // Optional tie to one or more existing learner batches/packages (e.g. ['core-skills', 'full-lms']).
     packageId: { type: mongoose.Schema.Types.ObjectId, ref: 'Package', default: null, index: true },
     targetBatch: { type: String, default: '', trim: true, index: true },
     targetBatchName: { type: String, default: '', trim: true },
+    packageIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Package' }],
+    targetBatches: { type: [String], default: [], index: true },
+    targetBatchNames: { type: [String], default: [] },
+    // Optional non-eligible batches selected by admin to receive a separate informational upgrade notice.
+    promoPackageIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Package' }],
+    promoBatches: { type: [String], default: [], index: true },
+    promoBatchNames: { type: [String], default: [] },
 
-    // Recorded summary of the most recent in-app + email announcement delivery.
+    // Recorded summary of the most recent in-app + email announcement delivery (Group A + Group B tracked separately).
     notificationDelivery: {
       lastSentAt: { type: Date, default: null },
       audienceLabel: { type: String, default: '' },
@@ -58,6 +65,13 @@ const eventSchema = new mongoose.Schema(
       emailFailed: { type: Number, default: 0 },
       emailError: { type: String, default: '' },
       notifiedUserIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+      promoAudienceLabel: { type: String, default: '' },
+      promoTargetedCount: { type: Number, default: 0 },
+      promoInAppSent: { type: Number, default: 0 },
+      promoEmailSent: { type: Number, default: 0 },
+      promoEmailFailed: { type: Number, default: 0 },
+      promoEmailError: { type: String, default: '' },
+      promoNotifiedUserIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     },
 
     // Draft events stay out of the student-facing list.
