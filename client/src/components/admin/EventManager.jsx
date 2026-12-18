@@ -12,6 +12,7 @@ import {
   createEvent,
   deleteEvent,
   getAllEvents,
+  getEventAudiences,
   toErrorMessage,
   updateEvent,
 } from '../../api/client';
@@ -45,9 +46,13 @@ const EMPTY = {
   joinUrl: '',
   host: '',
   courseId: '',
+  targetBatch: '',
   thumbnailUrl: '',
   published: true,
 };
+
+const idOf = (ref) =>
+  ref && typeof ref === 'object' ? String(ref._id || ref.id || '') : String(ref || '');
 
 /**
  * <input type="datetime-local"> needs "YYYY-MM-DDTHH:mm" in LOCAL time.
@@ -64,6 +69,7 @@ function toLocalInput(value) {
 
 export default function EventManager({ courses = [], onChanged }) {
   const [events, setEvents] = useState([]);
+  const [batches, setBatches] = useState([]);
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState(EMPTY);
   const [editingId, setEditingId] = useState(null);
@@ -71,6 +77,7 @@ export default function EventManager({ courses = [], onChanged }) {
   // On by default: a new event is exactly what learners want to hear about.
   const [notifyStudents, setNotifyStudents] = useState(true);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [open, setOpen] = useState(false);
 
   const load = () =>
@@ -81,6 +88,11 @@ export default function EventManager({ courses = [], onChanged }) {
 
   useEffect(() => {
     load();
+    getEventAudiences()
+      .then((res) => {
+        if (Array.isArray(res?.batches)) setBatches(res.batches);
+      })
+      .catch(() => {});
   }, []);
 
   const set = (key) => (event) => {
@@ -101,6 +113,9 @@ export default function EventManager({ courses = [], onChanged }) {
   const startEdit = (event) => {
     setEditingId(event._id);
     setOpen(true);
+    setError('');
+    setNotice('');
+    setNotifyStudents(event.published === false);
     setForm({
       title: event.title || '',
       type: event.type || 'webinar',
@@ -112,7 +127,8 @@ export default function EventManager({ courses = [], onChanged }) {
       location: event.location || '',
       joinUrl: event.joinUrl || '',
       host: event.host || '',
-      courseId: event.courseId || '',
+      courseId: idOf(event.courseId),
+      targetBatch: event.targetBatch || event.packageId?.identifier || '',
       thumbnailUrl: event.thumbnailUrl || '',
       published: event.published !== false,
     });
@@ -122,8 +138,12 @@ export default function EventManager({ courses = [], onChanged }) {
     submitEvent.preventDefault();
     setSaving(true);
     setError('');
+    setNotice('');
 
     try {
+      const selectedBatchObj = batches.find(
+        (b) => b.identifier === form.targetBatch || String(b._id) === form.targetBatch
+      );
       const payload = {
         ...form,
         // datetime-local gives a local-time string; new Date() reads it as
@@ -131,15 +151,33 @@ export default function EventManager({ courses = [], onChanged }) {
         startsAt: form.startsAt ? new Date(form.startsAt).toISOString() : '',
         endsAt: form.endsAt ? new Date(form.endsAt).toISOString() : '',
         courseId: form.courseId || null,
+        targetBatch: form.targetBatch || '',
+        packageId: selectedBatchObj?._id || null,
         notifyStudents,
       };
 
+      const saved = editingId
+        ? await updateEvent(editingId, payload)
+        : await createEvent(payload);
+
       if (editingId) {
-        const updated = await updateEvent(editingId, payload);
-        setEvents((prev) => prev.map((e) => (e._id === editingId ? updated : e)));
+        setEvents((prev) => prev.map((e) => (e._id === editingId ? saved : e)));
       } else {
-        const created = await createEvent(payload);
-        setEvents((prev) => [created, ...prev]);
+        setEvents((prev) => [saved, ...prev]);
+      }
+
+      if (saved?.notificationResult) {
+        const nr = saved.notificationResult;
+        if (nr.skippedDuplicate) {
+          setNotice(`Event saved. Notifications were already sent to ${nr.audienceLabel || 'this audience'}.`);
+        } else {
+          setNotice(
+            `Event saved (${nr.audienceLabel || 'All eligible learners'}): notified ${nr.inAppSent ?? nr.targetedCount ?? 0} learner(s) in-app` +
+              (nr.emailSent ? ` and sent ${nr.emailSent} email(s).` : '.')
+          );
+        }
+      } else {
+        setNotice(editingId ? 'Event updated successfully.' : 'Event created successfully.');
       }
 
       reset();
@@ -202,6 +240,20 @@ export default function EventManager({ courses = [], onChanged }) {
         <div className="flex items-center gap-2 border-b border-red-100 bg-red-50 px-6 py-3 text-[13px] text-red-700">
           <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
           {error}
+        </div>
+      )}
+
+      {notice && (
+        <div className="flex items-center justify-between gap-2 border-b border-emerald-100 bg-emerald-50 px-6 py-3 text-[13px] text-emerald-800">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice('')}
+            className="rounded p-1 text-emerald-700 hover:bg-emerald-100"
+            aria-label="Dismiss notice"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -271,7 +323,7 @@ export default function EventManager({ courses = [], onChanged }) {
                 Course (optional)
               </label>
               <select id="event-course" className="field-input" value={form.courseId} onChange={set('courseId')}>
-                <option value="">All students</option>
+                <option value="">All courses</option>
                 {courses.map((course) => (
                   <option key={course._id} value={course._id}>
                     {course.title}
@@ -279,7 +331,39 @@ export default function EventManager({ courses = [], onChanged }) {
                 ))}
               </select>
             </div>
+
+            <div>
+              <label className="field-label" htmlFor="event-batch">
+                Target Audience / Batch (optional)
+              </label>
+              <select id="event-batch" className="field-input" value={form.targetBatch} onChange={set('targetBatch')}>
+                <option value="">All batches / packages</option>
+                {batches.map((batch) => (
+                  <option key={batch._id || batch.identifier} value={batch.identifier}>
+                    {batch.name}
+                    {typeof batch.eligibleLearnerCount === 'number' ? ` (${batch.eligibleLearnerCount} learners)` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
+
+          {(form.targetBatch || form.courseId) && (
+            <p className="text-[12px] text-ink-500">
+              {(() => {
+                const selectedBatch = batches.find((b) => b.identifier === form.targetBatch);
+                const selectedCourse = courses.find((c) => c._id === form.courseId);
+                if (selectedBatch && selectedCourse) {
+                  return `Targets eligible learners in "${selectedBatch.name}" who are enrolled in "${selectedCourse.title}" (intersection).`;
+                }
+                if (selectedBatch) {
+                  const courseNames = (selectedBatch.courses || []).map((c) => c.title).join(', ');
+                  return `Targets eligible learners in "${selectedBatch.name}"${courseNames ? ` (${courseNames})` : ''}.`;
+                }
+                return `Targets eligible learners enrolled in "${selectedCourse?.title || 'selected course'}".`;
+              })()}
+            </p>
+          )}
 
           <div>
             <label className="field-label" htmlFor="event-summary">
@@ -368,12 +452,27 @@ export default function EventManager({ courses = [], onChanged }) {
                     {isOngoing && <Badge tone="success">LIVE NOW</Badge>}
                     {isUpcoming && <Badge tone="primary">Upcoming</Badge>}
                     {isPast && <Badge tone="neutral">Past</Badge>}
+                    {(event.targetBatchName || event.packageId?.name) && (
+                      <Badge tone="primary">{event.targetBatchName || event.packageId?.name}</Badge>
+                    )}
+                    {event.courseId?.title && <Badge tone="neutral">{event.courseId.title}</Badge>}
                   </div>
                   <p className="mt-0.5 text-xs text-ink-500">
                     {TYPES.find((t) => t.value === event.type)?.label || 'Event'} ·{' '}
                     {starts.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}
                     {hasValidEnd ? ` – ${ends.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : ''}
                     {event.location ? ` · ${event.location}` : ''}
+                    {!event.targetBatchName && !event.packageId?.name && !event.courseId?.title
+                      ? ' · All eligible learners'
+                      : ''}
+                    {event.notificationDelivery?.targetedCount > 0
+                      ? ` · Notified ${event.notificationDelivery.inAppSent ?? event.notificationDelivery.targetedCount} learner(s)` +
+                        (event.notificationDelivery.emailSent > 0
+                          ? ` (${event.notificationDelivery.emailSent} email${
+                              event.notificationDelivery.emailSent === 1 ? '' : 's'
+                            })`
+                          : '')
+                      : ''}
                   </p>
                 </div>
 

@@ -43,6 +43,22 @@ const eventSchema = new mongoose.Schema(
     thumbnailUrl: { type: String, default: '' },
     // Optional tie to a course, so it can be targeted at that course's students.
     courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course' },
+    // Optional tie to an existing learner batch/package tier (e.g. core-skills, advanced-skills, full-lms).
+    packageId: { type: mongoose.Schema.Types.ObjectId, ref: 'Package', default: null, index: true },
+    targetBatch: { type: String, default: '', trim: true, index: true },
+    targetBatchName: { type: String, default: '', trim: true },
+
+    // Recorded summary of the most recent in-app + email announcement delivery.
+    notificationDelivery: {
+      lastSentAt: { type: Date, default: null },
+      audienceLabel: { type: String, default: '' },
+      targetedCount: { type: Number, default: 0 },
+      inAppSent: { type: Number, default: 0 },
+      emailSent: { type: Number, default: 0 },
+      emailFailed: { type: Number, default: 0 },
+      emailError: { type: String, default: '' },
+      notifiedUserIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    },
 
     // Draft events stay out of the student-facing list.
     published: { type: Boolean, default: true, index: true },

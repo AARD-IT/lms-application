@@ -543,6 +543,7 @@ export const getLatestEventAnnouncement = () =>
 export const getEvent = (id) => api.get(`/events/${id}`).then((r) => r.data);
 
 // --- admin: events ----------------------------------------------------------
+export const getEventAudiences = () => api.get('/admin/events/audiences').then((r) => r.data);
 export const getAllEvents = () => api.get('/admin/events').then((r) => r.data);
 export const createEvent = (payload) => api.post('/admin/events', payload).then((r) => r.data);
 export const updateEvent = (id, payload) => api.put(`/admin/events/${id}`, payload).then((r) => r.data);

@@ -341,6 +341,7 @@ router.get('/events/announcement', optionalAuth, eventController.getLatestAnnoun
 router.get('/events/:id', optionalAuth, eventController.getEvent);
 
 // --- admin: events ---
+router.get('/admin/events/audiences', ...staff, eventController.getAudienceOptions);
 router.get('/admin/events', ...staff, eventController.listAllEvents);
 router.post('/admin/events', ...superAdmin, eventController.createEvent);
 router.put('/admin/events/:id', ...superAdmin, eventController.updateEvent);
