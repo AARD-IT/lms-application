@@ -196,7 +196,7 @@ async function dispatchDeduplicatedEventEmails(learners = [], buildMessage) {
  * Never throws; returns a structured delivery summary.
  */
 async function sendEventAnnouncementEmails(event, learners = [], { audienceLabel = '' } = {}) {
-  const link = appUrl(`/events?id=${event._id}`);
+  const link = `${appUrl()}/events?id=${event._id}`;
   return dispatchDeduplicatedEventEmails(learners, ({ learner, email, platformName }) =>
     buildEventEmail({
       to: email,
@@ -214,7 +214,7 @@ async function sendEventAnnouncementEmails(event, learners = [], { audienceLabel
  * Never includes private meeting links or event join actions.
  */
 async function sendEventUpgradeEmails(promoLearners = []) {
-  const upgradeLink = appUrl('/courses?tab=packages');
+  const upgradeLink = `${appUrl()}/courses?tab=packages`;
   return dispatchDeduplicatedEventEmails(promoLearners, ({ learner, email, platformName }) =>
     buildEventUpgradeEmail({
       to: email,
