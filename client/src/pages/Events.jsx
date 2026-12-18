@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  Lock,
   MapPin,
   Presentation,
   Radio,
@@ -17,7 +18,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { getEvent, getEvents, toErrorMessage } from '../api/client';
+import { getEvent, getEvents, joinEvent, toErrorMessage } from '../api/client';
 import { usePageMeta } from '../components/layout/DashboardLayout.jsx';
 import { useNotifications } from '../context/NotificationContext.jsx';
 import Badge from '../components/common/Badge.jsx';
@@ -106,7 +107,7 @@ function countdown(startsAt, nowMs = Date.now()) {
   return null;
 }
 
-function EventDetailsModal({ event, nowMs, onClose }) {
+function EventDetailsModal({ event, nowMs, onClose, onJoin, joiningId, joinError }) {
   if (!event) return null;
 
   const starts = new Date(event.startsAt);
@@ -114,6 +115,7 @@ function EventDetailsModal({ event, nowMs, onClose }) {
   const eventStatus = computeEventStatus(event, nowMs);
   const isOngoing = eventStatus === 'ongoing';
   const isPast = eventStatus === 'past';
+  const hasEventAccess = event.hasAccess !== false;
 
   const { label: typeLabel, icon: TypeIcon, tone } = TYPES[event.type] || TYPES.other;
   const modeKey = (event.mode || 'online').toLowerCase();
@@ -215,20 +217,46 @@ function EventDetailsModal({ event, nowMs, onClose }) {
           </div>
         )}
 
+        {!hasEventAccess && !isPast && (
+          <div className="mt-5 rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-900">
+            <div className="flex items-start gap-2.5">
+              <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">Package Upgrade Required for Live Access</p>
+                <p className="mt-1 leading-relaxed text-amber-800">
+                  Your current package does not include access to this particular live event. Upgrade your
+                  learning package to unlock access to more live sessions, workshops, and advanced learning
+                  opportunities.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {joinError && (
+          <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
+            {joinError}
+          </div>
+        )}
+
         <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border-t border-ink-100 pt-5">
           <Button variant="secondary" onClick={onClose}>
             Close
           </Button>
 
-          {isPast ? (
+          {!hasEventAccess ? (
+            <Button to="/courses?tab=packages" variant="primary">
+              Explore Upgrade Options
+            </Button>
+          ) : isPast ? (
             <Button variant="secondary" disabled aria-disabled="true">
               Session Ended
             </Button>
           ) : isOngoing && event.joinUrl ? (
             <Button
-              href={event.joinUrl}
-              target="_blank"
-              rel="noopener noreferrer"
+              type="button"
+              onClick={() => onJoin(event)}
+              loading={joiningId === (event._id || event.id)}
               variant="primary"
               className="bg-primary-600 text-white font-semibold shadow-md"
             >
@@ -254,13 +282,14 @@ function EventDetailsModal({ event, nowMs, onClose }) {
   );
 }
 
-function EventCard({ event, nowMs, onOpenModal, isUnread }) {
+function EventCard({ event, nowMs, onOpenModal, onJoin, joiningId, isUnread }) {
   const { label, icon: Icon, tone } = TYPES[event.type] || TYPES.other;
   const starts = new Date(event.startsAt);
   const ends = event.endsAt ? new Date(event.endsAt) : null;
   const eventStatus = computeEventStatus(event, nowMs);
   const isOngoing = eventStatus === 'ongoing';
   const isPast = eventStatus === 'past';
+  const hasEventAccess = event.hasAccess !== false;
   const soon = eventStatus === 'upcoming' ? countdown(event.startsAt, nowMs) : null;
 
   const modeKey = (event.mode || 'online').toLowerCase();
@@ -347,12 +376,22 @@ function EventCard({ event, nowMs, onOpenModal, isUnread }) {
           View Details
         </Button>
 
-        {isPast ? (
+        {!hasEventAccess && !isPast ? (
+          <Button to="/courses?tab=packages" size="sm" variant="primary">
+            Explore Upgrade Options
+          </Button>
+        ) : isPast ? (
           <Button size="sm" variant="secondary" disabled aria-disabled="true">
             Session Ended
           </Button>
         ) : isOngoing && event.joinUrl ? (
-          <Button href={event.joinUrl} target="_blank" rel="noopener noreferrer" size="sm" variant="primary">
+          <Button
+            type="button"
+            onClick={() => onJoin(event)}
+            loading={joiningId === (event._id || event.id)}
+            size="sm"
+            variant="primary"
+          >
             Join
             <ExternalLink className="h-3.5 w-3.5 ml-1" aria-hidden="true" />
           </Button>
@@ -380,6 +419,8 @@ export default function Events() {
   const [status, setStatus] = useState('loading');
   const [error, setError] = useState('');
   const [selectedEvent, setSelectedEvent] = useState(null);
+  const [joiningId, setJoiningId] = useState('');
+  const [joinError, setJoinError] = useState('');
 
   const { notifications, markRead } = useNotifications();
 
@@ -433,6 +474,7 @@ export default function Events() {
   }, [scope, typeFilter, searchQuery, eventIdParam]);
 
   const handleOpenModal = (evt) => {
+    setJoinError('');
     setSelectedEvent(evt);
     // Mark matching unread event notification as read
     const matchingNotifs = notifications.filter(
@@ -443,8 +485,26 @@ export default function Events() {
     }
   };
 
+  const handleJoin = async (evt) => {
+    const evtId = evt?._id || evt?.id;
+    if (!evtId || evt?.hasAccess === false) return;
+    setJoinError('');
+    setJoiningId(evtId);
+    try {
+      const res = await joinEvent(evtId);
+      if (res?.joinUrl) {
+        window.open(res.joinUrl, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      setJoinError(toErrorMessage(err, 'Unable to open joining link for this event.'));
+    } finally {
+      setJoiningId('');
+    }
+  };
+
   const handleCloseModal = () => {
     setSelectedEvent(null);
+    setJoinError('');
     if (searchParams.get('id')) {
       const next = new URLSearchParams(searchParams);
       next.delete('id');
@@ -559,6 +619,8 @@ export default function Events() {
                       event={event}
                       nowMs={nowMs}
                       onOpenModal={handleOpenModal}
+                      onJoin={handleJoin}
+                      joiningId={joiningId}
                       isUnread={isUnread}
                     />
                   );
@@ -571,7 +633,14 @@ export default function Events() {
 
       <AnimatePresence>
         {selectedEvent && (
-          <EventDetailsModal event={selectedEvent} nowMs={nowMs} onClose={handleCloseModal} />
+          <EventDetailsModal
+            event={selectedEvent}
+            nowMs={nowMs}
+            onClose={handleCloseModal}
+            onJoin={handleJoin}
+            joiningId={joiningId}
+            joinError={joinError}
+          />
         )}
       </AnimatePresence>
     </div>

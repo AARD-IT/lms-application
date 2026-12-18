@@ -4,9 +4,13 @@ const { notifyUsers } = require('../services/notificationService');
 const activity = require('../services/activityService');
 const {
   resolveEventRecipients,
+  evaluateUserEventsAccess,
   listEventAudiences,
 } = require('../services/eventAudienceService');
-const { sendEventAnnouncementEmails } = require('../services/eventEmailService');
+const {
+  sendEventAnnouncementEmails,
+  sendEventUpgradeEmails,
+} = require('../services/eventEmailService');
 
 const APP_TIMEZONE = process.env.APP_TIMEZONE || 'Asia/Kolkata';
 const ALLOWED_EVENT_TYPES = ['webinar', 'workshop', 'program', 'placement', 'other'];
@@ -77,20 +81,37 @@ function buildFields(body = {}) {
   // Empty string means "not tied to a course"; undefined means "leave alone".
   if (body.courseId !== undefined) fields.courseId = body.courseId || null;
 
-  // Empty string means "all batches"; undefined means "preserve existing batch selection".
+  // Empty values mean "all batches"; undefined means "preserve existing batch selection".
   if (body.packageId !== undefined) fields.packageId = body.packageId || null;
   if (body.targetBatch !== undefined) fields.targetBatch = String(body.targetBatch || '').trim();
+  if (body.packageIds !== undefined) {
+    fields.packageIds = Array.isArray(body.packageIds) ? body.packageIds.filter(Boolean) : [];
+  }
+  if (body.targetBatches !== undefined) {
+    fields.targetBatches = Array.isArray(body.targetBatches)
+      ? body.targetBatches.map((v) => String(v || '').trim()).filter(Boolean)
+      : [];
+  }
+  if (body.promoPackageIds !== undefined) {
+    fields.promoPackageIds = Array.isArray(body.promoPackageIds) ? body.promoPackageIds.filter(Boolean) : [];
+  }
+  if (body.promoBatches !== undefined) {
+    fields.promoBatches = Array.isArray(body.promoBatches)
+      ? body.promoBatches.map((v) => String(v || '').trim()).filter(Boolean)
+      : [];
+  }
 
   return fields;
 }
 
 /**
  * The joining link is withheld until the event is near, so a link posted
- * weeks ahead cannot circulate before it is meant to.
+ * weeks ahead cannot circulate before it is meant to, and is NEVER returned
+ * to unauthorized or unauthenticated callers on restricted events.
  */
 const JOIN_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-function forStudent(event, now = new Date()) {
+function forStudent(event, now = new Date(), accessState = null) {
   const json = event.toJSON ? event.toJSON() : { ...event };
   const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
   const startsAt = new Date(json.startsAt).getTime();
@@ -103,7 +124,22 @@ function forStudent(event, now = new Date()) {
   json.isOngoing = lifecycleStatus === 'ongoing';
   json.isPast = lifecycleStatus === 'past';
 
-  if (lifecycleStatus === 'past') {
+  const hasEventAccess = accessState ? Boolean(accessState.hasAccess) : true;
+  json.isRestricted = Boolean(accessState?.isRestricted);
+  json.hasAccess = hasEventAccess;
+  json.requiresUpgrade = Boolean(accessState?.requiresUpgrade && !hasEventAccess);
+  json.isPromoTarget = Boolean(accessState?.isPromoTarget && !hasEventAccess);
+  if (accessState?.currentPackageName) {
+    json.currentPackageName = accessState.currentPackageName;
+  }
+
+  if (!hasEventAccess) {
+    // Hard privacy guarantee: never expose private join link to unauthorized or unauthenticated learners.
+    delete json.joinUrl;
+    delete json.joinUrlAvailableAt;
+    json.joinAvailable = false;
+    json.joinExpired = false;
+  } else if (lifecycleStatus === 'past') {
     delete json.joinUrl;
     delete json.joinUrlAvailableAt;
     json.joinAvailable = false;
@@ -132,14 +168,21 @@ function forStudent(event, now = new Date()) {
 }
 
 /**
- * Sends both in-app notifications (emailCopy: false to avoid duplicate emails)
- * and dedicated event announcement emails to deduplicated eligible learners,
- * recording delivery results on the Event document.
+ * Sends two completely separate notifications & emails:
+ * - Group A (eligible event audience): actual event notification + announcement email.
+ * - Group B (admin-selected non-eligible promo batches): informational upgrade notice + upgrade email,
+ *   never exposing the private meeting link and never sent to any Group A eligible learner.
  */
 async function sendEventNotification(
   event,
   audience,
-  { isUpdate = false, existingNotifiedIds = [], forceResend = false, detailsChanged = true } = {}
+  {
+    isUpdate = false,
+    existingNotifiedIds = [],
+    existingPromoNotifiedIds = [],
+    forceResend = false,
+    detailsChanged = true,
+  } = {}
 ) {
   try {
     const rawLearners = Array.isArray(audience?.learners) ? audience.learners : [];
@@ -158,18 +201,45 @@ async function sendEventNotification(
         ? dedupedLearners.filter((u) => !alreadyNotifiedSet.has(String(u._id)))
         : dedupedLearners;
 
-    if (!targetLearners.length) {
+    // Group B deduplication + strict Group A priority exclusion
+    const allEligibleIdSet = new Set(dedupedLearners.map((u) => String(u._id)));
+    const allEligibleEmailSet = new Set(
+      dedupedLearners.map((u) => String(u?.email || '').trim().toLowerCase()).filter(Boolean)
+    );
+    const alreadyPromoNotifiedSet = new Set((existingPromoNotifiedIds || []).map(String));
+    const rawPromoLearners = Array.isArray(audience?.promoLearners) ? audience.promoLearners : [];
+    const seenPromo = new Set();
+    const targetPromoLearners = [];
+    for (const u of rawPromoLearners) {
+      const sid = String(u?._id || '');
+      if (!sid || seenPromo.has(sid) || allEligibleIdSet.has(sid)) continue;
+      seenPromo.add(sid);
+      if (isUpdate && !forceResend && alreadyPromoNotifiedSet.has(sid)) continue;
+      targetPromoLearners.push(u);
+    }
+
+    if (!targetLearners.length && !targetPromoLearners.length) {
       return {
         skippedDuplicate: true,
         audienceLabel: audience?.audienceLabel || 'All eligible learners',
+        promoAudienceLabel: audience?.promoAudienceLabel || '',
         targetedCount: 0,
         inAppSent: 0,
         emailSent: 0,
         emailFailed: 0,
+        promoTargetedCount: 0,
+        promoInAppSent: 0,
+        promoEmailSent: 0,
+        promoEmailFailed: 0,
       };
     }
 
     const recipients = targetLearners.map((u) => u._id);
+    const promoRecipients = targetPromoLearners.map((u) => u._id);
+    const promoEmailRecipients = targetPromoLearners.filter((u) => {
+      const em = String(u?.email || '').trim().toLowerCase();
+      return em && !allEligibleEmailSet.has(em);
+    });
 
     const starts = new Date(event.startsAt);
     const dateStr = starts.toLocaleDateString('en-IN', {
@@ -198,25 +268,71 @@ async function sendEventNotification(
     const locInfo = event.location ? ` · ${event.location}` : '';
     const batchTag = event.targetBatchName ? ` (${event.targetBatchName})` : '';
 
-    const [inAppDocs, emailSummary] = await Promise.all([
-      notifyUsers(
-        recipients,
-        {
-          type: 'event',
-          title: `${isUpdate && detailsChanged ? 'Updated Event' : 'New Event'}: ${event.title}${batchTag}`,
-          message: `${modeLabel} ${dateStr} at ${timeSpan}${locInfo}. ${event.summary || 'Click to view event details.'}`,
-          courseId: event.courseId?._id || event.courseId || undefined,
-          link: `/events?id=${event._id}`,
-        },
-        { setting: 'learner.newEvent', emailCopy: false }
-      ),
-      sendEventAnnouncementEmails(event, targetLearners, {
-        audienceLabel: audience?.audienceLabel || '',
-      }),
+    const promoMessage = [
+      'Hello Learner,',
+      '',
+      'A live learning session is currently being organized on Analytics Avenue for selected learning packages.',
+      '',
+      'Your current package does not include access to this particular live event.',
+      '',
+      'Upgrade your learning package to unlock access to more live sessions, workshops, and advanced learning opportunities.',
+      '',
+      'Explore the available packages and upgrade your learning experience!',
+    ].join('\n');
+
+    const [inAppDocs, emailSummary, promoInAppDocs, promoEmailSummary] = await Promise.all([
+      recipients.length
+        ? notifyUsers(
+            recipients,
+            {
+              type: 'event',
+              title: `${isUpdate && detailsChanged ? 'Updated Event' : 'New Event'}: ${event.title}${batchTag}`,
+              message: `${modeLabel} ${dateStr} at ${timeSpan}${locInfo}. ${event.summary || 'Click to view event details.'}`,
+              courseId: event.courseId?._id || event.courseId || undefined,
+              link: `/events?id=${event._id}`,
+              meta: {
+                eventId: event._id,
+                actionLabel: 'Join Event',
+                actionTo: `/events?id=${event._id}`,
+              },
+            },
+            { setting: 'learner.newEvent', emailCopy: false }
+          )
+        : Promise.resolve([]),
+      recipients.length
+        ? sendEventAnnouncementEmails(event, targetLearners, {
+            audienceLabel: audience?.audienceLabel || '',
+          })
+        : Promise.resolve({ sent: 0, failed: 0, error: '' }),
+      promoRecipients.length
+        ? notifyUsers(
+            promoRecipients,
+            {
+              type: 'package_upgrade',
+              title: 'Live Event Happening on Analytics Avenue!',
+              message: promoMessage,
+              link: '/courses?tab=packages',
+              meta: {
+                isEventPromo: true,
+                eventId: event._id,
+                actionLabel: 'Explore Upgrade Options',
+                actionTo: '/courses?tab=packages',
+                courseOrPackageName: audience?.promoAudienceLabel || '',
+              },
+            },
+            { setting: 'learner.newEvent', emailCopy: false }
+          )
+        : Promise.resolve([]),
+      promoEmailRecipients.length
+        ? sendEventUpgradeEmails(promoEmailRecipients)
+        : Promise.resolve({ sent: 0, failed: 0, error: '' }),
     ]);
 
     const mergedNotified = Array.from(
       new Set([...alreadyNotifiedSet, ...recipients.map((id) => String(id))])
+    );
+    const mergedPromoNotified = Array.from(
+      new Set([...alreadyPromoNotifiedSet, ...promoRecipients.map((id) => String(id))].filter((id) => !allEligibleIdSet.has(id)))
     );
 
     const deliveryRecord = {
@@ -228,6 +344,13 @@ async function sendEventNotification(
       emailFailed: Number(emailSummary?.failed || 0),
       emailError: emailSummary?.error || '',
       notifiedUserIds: mergedNotified,
+      promoAudienceLabel: audience?.promoAudienceLabel || '',
+      promoTargetedCount: promoRecipients.length,
+      promoInAppSent: Array.isArray(promoInAppDocs) ? promoInAppDocs.length : 0,
+      promoEmailSent: Number(promoEmailSummary?.sent || 0),
+      promoEmailFailed: Number(promoEmailSummary?.failed || 0),
+      promoEmailError: promoEmailSummary?.error || '',
+      promoNotifiedUserIds: mergedPromoNotified,
     };
 
     await Event.updateOne({ _id: event._id }, { $set: { notificationDelivery: deliveryRecord } });
@@ -241,7 +364,13 @@ async function sendEventNotification(
       emailSent: deliveryRecord.emailSent,
       emailFailed: deliveryRecord.emailFailed,
       emailError: deliveryRecord.emailError,
-      notConfigured: Boolean(emailSummary?.notConfigured),
+      notConfigured: Boolean(emailSummary?.notConfigured || promoEmailSummary?.notConfigured),
+      promoAudienceLabel: deliveryRecord.promoAudienceLabel,
+      promoTargetedCount: deliveryRecord.promoTargetedCount,
+      promoInAppSent: deliveryRecord.promoInAppSent,
+      promoEmailSent: deliveryRecord.promoEmailSent,
+      promoEmailFailed: deliveryRecord.promoEmailFailed,
+      promoEmailError: deliveryRecord.promoEmailError,
     };
   } catch (err) {
     console.error('[EventNotification] Error notifying learners:', err.message);
@@ -251,6 +380,10 @@ async function sendEventNotification(
       inAppSent: 0,
       emailSent: 0,
       emailFailed: 0,
+      promoTargetedCount: 0,
+      promoInAppSent: 0,
+      promoEmailSent: 0,
+      promoEmailFailed: 0,
       error: err.message,
     };
   }
@@ -300,10 +433,13 @@ async function listEvents(req, res, next) {
     const events = await Event.find(filter)
       .populate('courseId', 'title slug')
       .populate('packageId', 'name identifier tier')
+      .populate('packageIds', 'name identifier tier')
+      .populate('promoPackageIds', 'name identifier tier')
       .sort(sort)
       .limit(100);
 
-    res.json(events.map((event) => forStudent(event, now)));
+    const accessMap = await evaluateUserEventsAccess(req.user, events);
+    res.json(events.map((event) => forStudent(event, now, accessMap.get(String(event._id)))));
   } catch (err) {
     next(err);
   }
@@ -311,13 +447,14 @@ async function listEvents(req, res, next) {
 
 /**
  * GET /api/events/announcement
- * Returns the newest published upcoming or ongoing event for the dashboard announcement card.
+ * Returns the newest published upcoming or ongoing event visible to this learner
+ * (either eligible for event access or targeted for informational upgrade prompt),
+ * stripping meeting links for non-eligible learners.
  */
-async function getLatestAnnouncement(_req, res, next) {
+async function getLatestAnnouncement(req, res, next) {
   try {
     const now = new Date();
-    // Only surface strictly upcoming or currently live ongoing events (never past events)
-    const event = await Event.findOne({
+    const candidates = await Event.find({
       published: true,
       $or: [
         { startsAt: { $gt: now } },
@@ -326,10 +463,21 @@ async function getLatestAnnouncement(_req, res, next) {
     })
       .populate('courseId', 'title slug')
       .populate('packageId', 'name identifier tier')
-      .sort({ createdAt: -1, startsAt: 1 });
+      .populate('packageIds', 'name identifier tier')
+      .populate('promoPackageIds', 'name identifier tier')
+      .sort({ createdAt: -1, startsAt: 1 })
+      .limit(15);
 
-    if (!event) return res.json({ event: null });
-    res.json({ event: forStudent(event, now) });
+    if (!candidates.length) return res.json({ event: null });
+
+    const accessMap = await evaluateUserEventsAccess(req.user, candidates);
+    const picked = candidates.find((ev) => {
+      const acc = accessMap.get(String(ev._id));
+      return acc?.hasAccess || acc?.isPromoTarget;
+    });
+
+    if (!picked) return res.json({ event: null });
+    res.json({ event: forStudent(picked, now, accessMap.get(String(picked._id))) });
   } catch (err) {
     next(err);
   }
@@ -340,9 +488,62 @@ async function getEvent(req, res, next) {
   try {
     const event = await Event.findById(req.params.id)
       .populate('courseId', 'title slug')
-      .populate('packageId', 'name identifier tier');
+      .populate('packageId', 'name identifier tier')
+      .populate('packageIds', 'name identifier tier')
+      .populate('promoPackageIds', 'name identifier tier');
     if (!event || !event.published) return res.status(404).json({ error: 'Event not found' });
-    res.json(forStudent(event, new Date()));
+    const accessMap = await evaluateUserEventsAccess(req.user, [event]);
+    res.json(forStudent(event, new Date(), accessMap.get(String(event._id))));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST / GET /api/events/:id/join (authenticated)
+ * Validates actual backend package/course entitlement before returning the private join link.
+ */
+async function joinEvent(req, res, next) {
+  try {
+    const event = await Event.findById(req.params.id)
+      .populate('courseId', 'title slug')
+      .populate('packageId', 'name identifier tier')
+      .populate('packageIds', 'name identifier tier')
+      .populate('promoPackageIds', 'name identifier tier');
+    if (!event || !event.published) return res.status(404).json({ error: 'Event not found' });
+
+    const accessMap = await evaluateUserEventsAccess(req.user, [event]);
+    const accessState = accessMap.get(String(event._id));
+    if (!accessState?.hasAccess) {
+      return res.status(403).json({
+        error: 'Your current package does not include access to this live event.',
+        code: 'EVENT_ACCESS_DENIED',
+        requiresUpgrade: true,
+        upgradeUrl: '/courses?tab=packages',
+      });
+    }
+
+    const now = new Date();
+    const lifecycleStatus = computeEventLifecycle(event, now);
+    if (lifecycleStatus === 'past') {
+      return res.status(400).json({ error: 'This session has already ended.', code: 'EVENT_ENDED' });
+    }
+    const withinWindow = new Date(event.startsAt).getTime() - now.getTime() <= JOIN_WINDOW_MS;
+    if (lifecycleStatus !== 'ongoing' && !withinWindow) {
+      return res.status(400).json({
+        error: 'The joining link is not open yet.',
+        code: 'EVENT_NOT_LIVE',
+      });
+    }
+    if (!event.joinUrl) {
+      return res.status(404).json({ error: 'Joining link is not configured for this event.' });
+    }
+
+    res.json({
+      joinUrl: event.joinUrl,
+      title: event.title,
+      lifecycleStatus,
+    });
   } catch (err) {
     next(err);
   }
@@ -367,6 +568,8 @@ async function listAllEvents(_req, res, next) {
     const events = await Event.find()
       .populate('courseId', 'title slug')
       .populate('packageId', 'name identifier tier')
+      .populate('packageIds', 'name identifier tier')
+      .populate('promoPackageIds', 'name identifier tier')
       .sort({ startsAt: -1 })
       .limit(200);
     res.json(
@@ -395,27 +598,42 @@ async function createEvent(req, res, next) {
     const willNotify = willPublish && req.body?.notifyStudents !== false;
 
     const audience = await resolveEventRecipients({
+      packageIds: fields.packageIds,
+      targetBatches: fields.targetBatches,
       packageId: fields.packageId,
       targetBatch: fields.targetBatch,
       courseId: fields.courseId,
+      promoPackageIds: fields.promoPackageIds,
+      promoBatches: fields.promoBatches,
     });
 
-    if (willNotify && audience.recipientIds.length === 0) {
+    if (willNotify && audience.recipientIds.length === 0 && audience.promoRecipientIds.length === 0) {
       return res.status(400).json({
         error: `No eligible enrolled learners found for "${audience.audienceLabel}". Adjust the Batch/Course target or uncheck "Notify learners" before publishing.`,
         code: 'NO_ELIGIBLE_LEARNERS',
       });
     }
 
-    fields.packageId = audience.batchInfo ? audience.batchInfo.packageId : null;
-    fields.targetBatch = audience.batchInfo ? audience.batchInfo.identifier : '';
-    fields.targetBatchName = audience.batchInfo ? audience.batchInfo.name : '';
+    const batchInfos = audience.batchInfos || [];
+    fields.packageIds = batchInfos.map((b) => b.packageId);
+    fields.targetBatches = batchInfos.map((b) => b.identifier);
+    fields.targetBatchNames = batchInfos.map((b) => b.name);
+    fields.packageId = batchInfos.length === 1 ? batchInfos[0].packageId : null;
+    fields.targetBatch = batchInfos.length === 1 ? batchInfos[0].identifier : '';
+    fields.targetBatchName = batchInfos.map((b) => b.name).join(', ');
     fields.courseId = audience.courseInfo ? audience.courseInfo._id : null;
+
+    const promoBatchInfos = audience.promoBatchInfos || [];
+    fields.promoPackageIds = promoBatchInfos.map((b) => b.packageId);
+    fields.promoBatches = promoBatchInfos.map((b) => b.identifier);
+    fields.promoBatchNames = promoBatchInfos.map((b) => b.name);
 
     const created = await Event.create({ ...fields, createdBy: req.user._id });
     const event = await Event.findById(created._id)
       .populate('courseId', 'title slug')
-      .populate('packageId', 'name identifier tier');
+      .populate('packageId', 'name identifier tier')
+      .populate('packageIds', 'name identifier tier')
+      .populate('promoPackageIds', 'name identifier tier');
 
     let notificationResult = null;
     if (willNotify) {
@@ -428,8 +646,8 @@ async function createEvent(req, res, next) {
       category: 'course',
       action: 'event.created',
       summary: `Created event "${event.title}"${event.published ? '' : ' (draft)'}${
-        audience.batchInfo || audience.courseInfo ? ` [${audience.audienceLabel}]` : ''
-      }`,
+        batchInfos.length || audience.courseInfo ? ` [${audience.audienceLabel}]` : ''
+      }${promoBatchInfos.length ? ` (Upgrade notice: ${audience.promoAudienceLabel})` : ''}`,
       entityType: 'event',
       entityId: event._id,
     });
@@ -457,15 +675,35 @@ async function updateEvent(req, res, next) {
       return res.status(400).json({ error: 'End date/time must be after start date/time' });
     }
 
-    const batchExplicitlyProvided = fields.packageId !== undefined || fields.targetBatch !== undefined;
-    const effectivePackageId = batchExplicitlyProvided ? fields.packageId : existing.packageId;
-    const effectiveTargetBatch = batchExplicitlyProvided ? fields.targetBatch : existing.targetBatch;
+    const batchExplicitlyProvided =
+      fields.packageIds !== undefined ||
+      fields.targetBatches !== undefined ||
+      fields.packageId !== undefined ||
+      fields.targetBatch !== undefined;
+
+    const promoBatchExplicitlyProvided =
+      fields.promoPackageIds !== undefined || fields.promoBatches !== undefined;
+
+    const effectivePackageIds = batchExplicitlyProvided ? fields.packageIds || [] : existing.packageIds || [];
+    const effectiveTargetBatches = batchExplicitlyProvided ? fields.targetBatches || [] : existing.targetBatches || [];
+    const effectivePackageId = batchExplicitlyProvided ? fields.packageId || null : existing.packageId;
+    const effectiveTargetBatch = batchExplicitlyProvided ? fields.targetBatch || '' : existing.targetBatch;
+    const effectivePromoPackageIds = promoBatchExplicitlyProvided
+      ? fields.promoPackageIds || []
+      : existing.promoPackageIds || [];
+    const effectivePromoBatches = promoBatchExplicitlyProvided
+      ? fields.promoBatches || []
+      : existing.promoBatches || [];
     const effectiveCourseId = fields.courseId !== undefined ? fields.courseId : existing.courseId;
 
     const audience = await resolveEventRecipients({
+      packageIds: effectivePackageIds,
+      targetBatches: effectiveTargetBatches,
       packageId: effectivePackageId,
       targetBatch: effectiveTargetBatch,
       courseId: effectiveCourseId,
+      promoPackageIds: effectivePromoPackageIds,
+      promoBatches: effectivePromoBatches,
     });
 
     const nextPublished = fields.published !== undefined ? Boolean(fields.published) : wasPublished;
@@ -473,21 +711,56 @@ async function updateEvent(req, res, next) {
       nextPublished &&
       (req.body?.notifyStudents === true || (!wasPublished && req.body?.notifyStudents !== false));
 
-    if (willNotify && audience.recipientIds.length === 0) {
+    if (willNotify && audience.recipientIds.length === 0 && audience.promoRecipientIds.length === 0) {
       return res.status(400).json({
         error: `No eligible enrolled learners found for "${audience.audienceLabel}". Adjust the Batch/Course target or uncheck "Notify learners" before publishing.`,
         code: 'NO_ELIGIBLE_LEARNERS',
       });
     }
 
-    if (batchExplicitlyProvided || effectivePackageId || effectiveTargetBatch) {
-      fields.packageId = audience.batchInfo ? audience.batchInfo.packageId : null;
-      fields.targetBatch = audience.batchInfo ? audience.batchInfo.identifier : '';
-      fields.targetBatchName = audience.batchInfo ? audience.batchInfo.name : '';
+    const batchInfos = audience.batchInfos || [];
+    if (batchExplicitlyProvided || batchInfos.length > 0) {
+      fields.packageIds = batchInfos.map((b) => b.packageId);
+      fields.targetBatches = batchInfos.map((b) => b.identifier);
+      fields.targetBatchNames = batchInfos.map((b) => b.name);
+      fields.packageId = batchInfos.length === 1 ? batchInfos[0].packageId : null;
+      fields.targetBatch = batchInfos.length === 1 ? batchInfos[0].identifier : '';
+      fields.targetBatchName = batchInfos.map((b) => b.name).join(', ');
     }
+
+    const promoBatchInfos = audience.promoBatchInfos || [];
+    if (promoBatchExplicitlyProvided || promoBatchInfos.length > 0) {
+      fields.promoPackageIds = promoBatchInfos.map((b) => b.packageId);
+      fields.promoBatches = promoBatchInfos.map((b) => b.identifier);
+      fields.promoBatchNames = promoBatchInfos.map((b) => b.name);
+    }
+
     if (fields.courseId !== undefined) {
       fields.courseId = audience.courseInfo ? audience.courseInfo._id : null;
     }
+
+    const prevBatchesKey = (
+      Array.isArray(existing.targetBatches) && existing.targetBatches.length > 0
+        ? existing.targetBatches
+        : existing.targetBatch
+          ? [existing.targetBatch]
+          : []
+    )
+      .slice()
+      .sort()
+      .join(',');
+    const nextBatchesKey = (
+      fields.targetBatches !== undefined
+        ? fields.targetBatches
+        : Array.isArray(existing.targetBatches) && existing.targetBatches.length > 0
+          ? existing.targetBatches
+          : existing.targetBatch
+            ? [existing.targetBatch]
+            : []
+    )
+      .slice()
+      .sort()
+      .join(',');
 
     const detailsChanged =
       (fields.title !== undefined && fields.title !== existing.title) ||
@@ -498,7 +771,7 @@ async function updateEvent(req, res, next) {
       (fields.location !== undefined && fields.location !== existing.location) ||
       (fields.joinUrl !== undefined && fields.joinUrl !== existing.joinUrl) ||
       (fields.mode !== undefined && fields.mode !== existing.mode) ||
-      (fields.targetBatch !== undefined && fields.targetBatch !== (existing.targetBatch || '')) ||
+      prevBatchesKey !== nextBatchesKey ||
       (fields.courseId !== undefined && String(fields.courseId || '') !== String(existing.courseId || ''));
 
     const event = await Event.findByIdAndUpdate(req.params.id, fields, {
@@ -506,13 +779,16 @@ async function updateEvent(req, res, next) {
       runValidators: true,
     })
       .populate('courseId', 'title slug')
-      .populate('packageId', 'name identifier tier');
+      .populate('packageId', 'name identifier tier')
+      .populate('packageIds', 'name identifier tier')
+      .populate('promoPackageIds', 'name identifier tier');
 
     let notificationResult = null;
     if (willNotify) {
       notificationResult = await sendEventNotification(event, audience, {
         isUpdate: wasPublished,
         existingNotifiedIds: existing.notificationDelivery?.notifiedUserIds || [],
+        existingPromoNotifiedIds: existing.notificationDelivery?.promoNotifiedUserIds || [],
         forceResend: Boolean(req.body?.forceResend),
         detailsChanged,
       });
@@ -522,7 +798,7 @@ async function updateEvent(req, res, next) {
       category: 'course',
       action: 'event.updated',
       summary: `Updated event "${event.title}"${event.published ? '' : ' (draft)'}${
-        audience.batchInfo || audience.courseInfo ? ` [${audience.audienceLabel}]` : ''
+        batchInfos.length || audience.courseInfo ? ` [${audience.audienceLabel}]` : ''
       }`,
       entityType: 'event',
       entityId: event._id,
@@ -553,6 +829,7 @@ module.exports = {
   forStudent,
   listEvents,
   getEvent,
+  joinEvent,
   getLatestAnnouncement,
   getAudienceOptions,
   listAllEvents,

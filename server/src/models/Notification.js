@@ -74,6 +74,10 @@ const notificationSchema = new mongoose.Schema(
       packageTier: { type: String, default: '' },
       upgradeTargetPackage: { type: String, default: '' },
       paymentSource: { type: String, default: '' },
+      isEventPromo: { type: Boolean, default: false },
+      eventId: { type: mongoose.Schema.Types.ObjectId, ref: 'Event', default: null },
+      actionLabel: { type: String, default: '' },
+      actionTo: { type: String, default: '' },
     },
 
     read: { type: Boolean, default: false },

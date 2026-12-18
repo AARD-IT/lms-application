@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
+  ChevronDown,
   Loader2,
   Pencil,
   Plus,
@@ -46,7 +48,8 @@ const EMPTY = {
   joinUrl: '',
   host: '',
   courseId: '',
-  targetBatch: '',
+  targetBatches: [],
+  promoBatches: [],
   thumbnailUrl: '',
   published: true,
 };
@@ -67,12 +70,246 @@ function toLocalInput(value) {
   return local.toISOString().slice(0, 16);
 }
 
+function BatchMultiSelectField({
+  id,
+  label,
+  hint,
+  batches,
+  batchesLoading,
+  batchesError,
+  onRetry,
+  selectedKeys,
+  fallbackMap = {},
+  defaultLabel,
+  disabledKeys = [],
+  disabledReason = 'Selected for access',
+  onChange,
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef(null);
+
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+    const handleOutside = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKey = (e) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [menuOpen]);
+
+  const disabledSet = new Set(disabledKeys);
+  const selectableBatches = batches.filter((b) => b.identifier && !disabledSet.has(b.identifier));
+
+  const toggle = (identifier) => {
+    if (disabledSet.has(identifier)) return;
+    const exists = selectedKeys.includes(identifier);
+    onChange(exists ? selectedKeys.filter((k) => k !== identifier) : [...selectedKeys, identifier]);
+  };
+
+  const selectAll = () => {
+    onChange(selectableBatches.map((b) => b.identifier));
+  };
+
+  const clearAll = () => {
+    onChange([]);
+  };
+
+  const labelForKey = (key) => {
+    const found = batches.find((b) => b.identifier === key || String(b._id) === key);
+    return found?.name || fallbackMap[key]?.name || key;
+  };
+
+  return (
+    <div className="relative" ref={menuRef}>
+      <div className="flex items-center justify-between gap-2">
+        <label className="field-label" htmlFor={id}>
+          {label}
+        </label>
+        {batchesLoading && (
+          <span className="inline-flex items-center gap-1 text-[11px] text-ink-500">
+            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+            Loading...
+          </span>
+        )}
+      </div>
+
+      <button
+        id={id}
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded={menuOpen}
+        onClick={() => setMenuOpen((prev) => !prev)}
+        disabled={batchesLoading && batches.length === 0 && selectedKeys.length === 0}
+        className="field-input flex w-full items-center justify-between gap-2 text-left"
+      >
+        <span className="truncate text-ink-800">
+          {batchesLoading && batches.length === 0 && selectedKeys.length === 0
+            ? 'Loading batches / packages...'
+            : selectedKeys.length === 0
+              ? defaultLabel
+              : selectedKeys.length === 1
+                ? labelForKey(selectedKeys[0])
+                : `${selectedKeys.length} batches selected`}
+        </span>
+        <ChevronDown
+          className={`h-4 w-4 shrink-0 text-ink-400 transition-transform ${menuOpen ? 'rotate-180' : ''}`}
+          aria-hidden="true"
+        />
+      </button>
+
+      {hint && <p className="mt-1 text-[11.5px] text-ink-500">{hint}</p>}
+
+      {selectedKeys.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          {selectedKeys.map((key) => {
+            const chipLabel = labelForKey(key);
+            return (
+              <span
+                key={key}
+                className="inline-flex items-center gap-1 rounded-full border border-primary-200 bg-primary-50 px-2.5 py-0.5 text-[11.5px] font-medium text-primary-700"
+              >
+                <span className="max-w-[14rem] truncate">{chipLabel}</span>
+                <button
+                  type="button"
+                  onClick={() => toggle(key)}
+                  className="rounded-full p-0.5 text-primary-600 hover:bg-primary-100 hover:text-primary-800"
+                  aria-label={`Remove ${chipLabel}`}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            );
+          })}
+          <button
+            type="button"
+            onClick={clearAll}
+            className="ml-1 text-[11px] font-semibold text-ink-500 underline hover:text-ink-800"
+          >
+            Clear all
+          </button>
+        </div>
+      )}
+
+      {menuOpen && (
+        <div
+          role="listbox"
+          aria-multiselectable="true"
+          className="absolute left-0 right-0 z-30 mt-1.5 overflow-hidden rounded-xl border border-ink-200 bg-white shadow-lg"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-ink-100 bg-ink-50/70 px-3 py-2 text-[11.5px]">
+            <button
+              type="button"
+              onClick={selectAll}
+              disabled={selectableBatches.length === 0}
+              className="font-semibold text-primary-600 hover:text-primary-700 disabled:opacity-40"
+            >
+              Select All
+            </button>
+            <button
+              type="button"
+              onClick={clearAll}
+              className="font-semibold text-ink-600 hover:text-ink-900"
+            >
+              Clear All
+            </button>
+          </div>
+
+          <div className="max-h-64 divide-y divide-ink-100 overflow-y-auto">
+            <button
+              type="button"
+              onClick={() => {
+                clearAll();
+                setMenuOpen(false);
+              }}
+              className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition hover:bg-ink-50 ${
+                selectedKeys.length === 0 ? 'bg-primary-50/60 font-semibold text-primary-800' : 'text-ink-700'
+              }`}
+            >
+              <span>{defaultLabel}</span>
+              {selectedKeys.length === 0 && <Check className="h-3.5 w-3.5 text-primary-600" />}
+            </button>
+
+            {batches.map((batch) => {
+              const checked = selectedKeys.includes(batch.identifier);
+              const isDisabled = disabledSet.has(batch.identifier);
+              const courseList = (batch.courses || []).map((c) => c.title).join(', ');
+              return (
+                <label
+                  key={batch._id || batch.identifier}
+                  className={`flex items-start gap-2.5 px-3 py-2.5 text-xs transition ${
+                    isDisabled
+                      ? 'cursor-not-allowed bg-ink-50/60 opacity-60'
+                      : `cursor-pointer hover:bg-ink-50 ${checked ? 'bg-primary-50/40' : ''}`
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={isDisabled}
+                    onChange={() => toggle(batch.identifier)}
+                    className="mt-0.5 h-3.5 w-3.5 rounded border-ink-300 text-primary-600 focus:ring-primary-500/30 disabled:opacity-50"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-ink-900">{batch.name}</span>
+                      {isDisabled ? (
+                        <span className="shrink-0 text-[10.5px] font-medium text-primary-700">
+                          {disabledReason}
+                        </span>
+                      ) : typeof batch.eligibleLearnerCount === 'number' ? (
+                        <span className="shrink-0 text-[11px] text-ink-500">
+                          {batch.eligibleLearnerCount} learner{batch.eligibleLearnerCount === 1 ? '' : 's'}
+                        </span>
+                      ) : null}
+                    </div>
+                    {courseList && (
+                      <p className="mt-0.5 truncate text-[11px] text-ink-500" title={courseList}>
+                        {courseList}
+                      </p>
+                    )}
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {batchesError && (
+        <div className="mt-1.5 flex items-center justify-between gap-2 text-[11.5px] text-red-700">
+          <span>{batchesError}</span>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="shrink-0 font-semibold underline hover:text-red-800"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function EventManager({ courses = [], onChanged }) {
   const [events, setEvents] = useState([]);
   const [batches, setBatches] = useState([]);
+  const [batchesLoading, setBatchesLoading] = useState(true);
+  const [batchesError, setBatchesError] = useState('');
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState(EMPTY);
   const [editingId, setEditingId] = useState(null);
+  const [editingBatchFallback, setEditingBatchFallback] = useState({});
+  const [editingPromoFallback, setEditingPromoFallback] = useState({});
   const [saving, setSaving] = useState(false);
   // On by default: a new event is exactly what learners want to hear about.
   const [notifyStudents, setNotifyStudents] = useState(true);
@@ -86,14 +323,46 @@ export default function EventManager({ courses = [], onChanged }) {
       .catch((err) => setError(toErrorMessage(err)))
       .finally(() => setLoading(false));
 
+  const loadAudiences = useCallback(async () => {
+    setBatchesLoading(true);
+    setBatchesError('');
+    try {
+      const res = await getEventAudiences();
+      const list = Array.isArray(res?.batches) ? res.batches : Array.isArray(res) ? res : [];
+      setBatches(list);
+    } catch (err) {
+      setBatchesError(toErrorMessage(err, 'Failed to load batch/category options.'));
+    } finally {
+      setBatchesLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     load();
-    getEventAudiences()
-      .then((res) => {
-        if (Array.isArray(res?.batches)) setBatches(res.batches);
-      })
-      .catch(() => {});
-  }, []);
+    loadAudiences();
+  }, [loadAudiences]);
+
+  useEffect(() => {
+    if (open && batches.length === 0 && !batchesLoading) {
+      loadAudiences();
+    }
+  }, [open, batches.length, batchesLoading, loadAudiences]);
+
+  const setTargetBatches = (nextBatches) => {
+    setForm((prev) => ({
+      ...prev,
+      targetBatches: nextBatches,
+      // Keep non-eligible promo batches cleanly disjoint from explicitly selected event-access batches
+      promoBatches: (prev.promoBatches || []).filter((id) => !nextBatches.includes(id)),
+    }));
+  };
+
+  const setPromoBatches = (nextPromoBatches) => {
+    setForm((prev) => ({
+      ...prev,
+      promoBatches: nextPromoBatches,
+    }));
+  };
 
   const set = (key) => (event) => {
     const target = event.target;
@@ -106,12 +375,70 @@ export default function EventManager({ courses = [], onChanged }) {
   const reset = () => {
     setForm(EMPTY);
     setEditingId(null);
+    setEditingBatchFallback({});
+    setEditingPromoFallback({});
     setNotifyStudents(true);
     setError('');
   };
 
   const startEdit = (event) => {
+    const savedList = [];
+    const fallbackMap = {};
+
+    if (Array.isArray(event.packageIds) && event.packageIds.length > 0) {
+      event.packageIds.forEach((p, idx) => {
+        const key = (typeof p === 'object' ? p.identifier : event.targetBatches?.[idx]) || idOf(p);
+        const name = (typeof p === 'object' ? p.name : event.targetBatchNames?.[idx]) || key;
+        const pkgId = idOf(p);
+        if (key && !savedList.includes(key)) {
+          savedList.push(key);
+          fallbackMap[key] = { _id: pkgId || null, name };
+        }
+      });
+    } else if (Array.isArray(event.targetBatches) && event.targetBatches.length > 0) {
+      event.targetBatches.forEach((ident, idx) => {
+        const key = String(ident || '').trim();
+        if (key && !savedList.includes(key)) {
+          savedList.push(key);
+          fallbackMap[key] = { _id: null, name: event.targetBatchNames?.[idx] || key };
+        }
+      });
+    } else {
+      const legacyIdent = event.targetBatch || event.packageId?.identifier || idOf(event.packageId) || '';
+      if (legacyIdent) {
+        savedList.push(legacyIdent);
+        fallbackMap[legacyIdent] = {
+          _id: idOf(event.packageId) || null,
+          name: event.targetBatchName || event.packageId?.name || legacyIdent,
+        };
+      }
+    }
+
+    const savedPromoList = [];
+    const promoFallbackMap = {};
+    if (Array.isArray(event.promoPackageIds) && event.promoPackageIds.length > 0) {
+      event.promoPackageIds.forEach((p, idx) => {
+        const key = (typeof p === 'object' ? p.identifier : event.promoBatches?.[idx]) || idOf(p);
+        const name = (typeof p === 'object' ? p.name : event.promoBatchNames?.[idx]) || key;
+        const pkgId = idOf(p);
+        if (key && !savedPromoList.includes(key)) {
+          savedPromoList.push(key);
+          promoFallbackMap[key] = { _id: pkgId || null, name };
+        }
+      });
+    } else if (Array.isArray(event.promoBatches) && event.promoBatches.length > 0) {
+      event.promoBatches.forEach((ident, idx) => {
+        const key = String(ident || '').trim();
+        if (key && !savedPromoList.includes(key)) {
+          savedPromoList.push(key);
+          promoFallbackMap[key] = { _id: null, name: event.promoBatchNames?.[idx] || key };
+        }
+      });
+    }
+
     setEditingId(event._id);
+    setEditingBatchFallback(fallbackMap);
+    setEditingPromoFallback(promoFallbackMap);
     setOpen(true);
     setError('');
     setNotice('');
@@ -128,7 +455,8 @@ export default function EventManager({ courses = [], onChanged }) {
       joinUrl: event.joinUrl || '',
       host: event.host || '',
       courseId: idOf(event.courseId),
-      targetBatch: event.targetBatch || event.packageId?.identifier || '',
+      targetBatches: savedList,
+      promoBatches: savedPromoList,
       thumbnailUrl: event.thumbnailUrl || '',
       published: event.published !== false,
     });
@@ -141,9 +469,22 @@ export default function EventManager({ courses = [], onChanged }) {
     setNotice('');
 
     try {
-      const selectedBatchObj = batches.find(
-        (b) => b.identifier === form.targetBatch || String(b._id) === form.targetBatch
-      );
+      const selectedKeys = Array.isArray(form.targetBatches) ? form.targetBatches.filter(Boolean) : [];
+      const resolvedPackageIds = selectedKeys
+        .map((key) => {
+          const found = batches.find((b) => b.identifier === key || String(b._id) === key);
+          return found?._id || editingBatchFallback[key]?._id || null;
+        })
+        .filter(Boolean);
+
+      const selectedPromoKeys = Array.isArray(form.promoBatches) ? form.promoBatches.filter(Boolean) : [];
+      const resolvedPromoPackageIds = selectedPromoKeys
+        .map((key) => {
+          const found = batches.find((b) => b.identifier === key || String(b._id) === key);
+          return found?._id || editingPromoFallback[key]?._id || null;
+        })
+        .filter(Boolean);
+
       const payload = {
         ...form,
         // datetime-local gives a local-time string; new Date() reads it as
@@ -151,8 +492,12 @@ export default function EventManager({ courses = [], onChanged }) {
         startsAt: form.startsAt ? new Date(form.startsAt).toISOString() : '',
         endsAt: form.endsAt ? new Date(form.endsAt).toISOString() : '',
         courseId: form.courseId || null,
-        targetBatch: form.targetBatch || '',
-        packageId: selectedBatchObj?._id || null,
+        targetBatches: selectedKeys,
+        packageIds: resolvedPackageIds,
+        promoBatches: selectedPromoKeys,
+        promoPackageIds: resolvedPromoPackageIds,
+        targetBatch: selectedKeys.length === 1 ? selectedKeys[0] : '',
+        packageId: resolvedPackageIds.length === 1 ? resolvedPackageIds[0] : null,
         notifyStudents,
       };
 
@@ -171,9 +516,16 @@ export default function EventManager({ courses = [], onChanged }) {
         if (nr.skippedDuplicate) {
           setNotice(`Event saved. Notifications were already sent to ${nr.audienceLabel || 'this audience'}.`);
         } else {
+          const promoText =
+            nr.promoTargetedCount > 0
+              ? `; sent upgrade notice to ${nr.promoInAppSent ?? nr.promoTargetedCount} non-eligible learner(s)` +
+                (nr.promoEmailSent ? ` (${nr.promoEmailSent} email(s))` : '')
+              : '';
           setNotice(
-            `Event saved (${nr.audienceLabel || 'All eligible learners'}): notified ${nr.inAppSent ?? nr.targetedCount ?? 0} learner(s) in-app` +
-              (nr.emailSent ? ` and sent ${nr.emailSent} email(s).` : '.')
+            `Event saved (${nr.audienceLabel || 'All eligible learners'}): notified ${nr.inAppSent ?? nr.targetedCount ?? 0} eligible learner(s)` +
+              (nr.emailSent ? ` (${nr.emailSent} email(s))` : '') +
+              promoText +
+              '.'
           );
         }
       } else {
@@ -332,35 +684,60 @@ export default function EventManager({ courses = [], onChanged }) {
               </select>
             </div>
 
-            <div>
-              <label className="field-label" htmlFor="event-batch">
-                Target Audience / Batch (optional)
-              </label>
-              <select id="event-batch" className="field-input" value={form.targetBatch} onChange={set('targetBatch')}>
-                <option value="">All batches / packages</option>
-                {batches.map((batch) => (
-                  <option key={batch._id || batch.identifier} value={batch.identifier}>
-                    {batch.name}
-                    {typeof batch.eligibleLearnerCount === 'number' ? ` (${batch.eligibleLearnerCount} learners)` : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <BatchMultiSelectField
+              id="event-batch-trigger"
+              label="Target Audience / Batch (optional)"
+              hint="Selected batches receive full event announcement & authorized join access."
+              batches={batches}
+              batchesLoading={batchesLoading}
+              batchesError={batchesError}
+              onRetry={loadAudiences}
+              selectedKeys={form.targetBatches}
+              fallbackMap={editingBatchFallback}
+              defaultLabel="All batches / packages"
+              onChange={setTargetBatches}
+            />
+
+            <BatchMultiSelectField
+              id="event-promo-batch-trigger"
+              label="Notify Non-Eligible Batches (optional)"
+              hint="Selected batches receive a separate upgrade notice without the meeting link."
+              batches={batches}
+              batchesLoading={batchesLoading}
+              batchesError={batchesError}
+              onRetry={loadAudiences}
+              selectedKeys={form.promoBatches}
+              fallbackMap={editingPromoFallback}
+              defaultLabel="None (do not notify non-eligible batches)"
+              disabledKeys={form.targetBatches}
+              disabledReason="Receives event access"
+              onChange={setPromoBatches}
+            />
           </div>
 
-          {(form.targetBatch || form.courseId) && (
+          {(form.targetBatches.length > 0 || form.promoBatches.length > 0 || form.courseId) && (
             <p className="text-[12px] text-ink-500">
               {(() => {
-                const selectedBatch = batches.find((b) => b.identifier === form.targetBatch);
+                const selectedBatchLabels = form.targetBatches.map(
+                  (key) => batches.find((b) => b.identifier === key)?.name || editingBatchFallback[key]?.name || key
+                );
+                const selectedPromoLabels = form.promoBatches.map(
+                  (key) => batches.find((b) => b.identifier === key)?.name || editingPromoFallback[key]?.name || key
+                );
                 const selectedCourse = courses.find((c) => c._id === form.courseId);
-                if (selectedBatch && selectedCourse) {
-                  return `Targets eligible learners in "${selectedBatch.name}" who are enrolled in "${selectedCourse.title}" (intersection).`;
+                let accessText = 'Targets all eligible learners';
+                if (selectedBatchLabels.length > 0 && selectedCourse) {
+                  accessText = `Event access: ${selectedBatchLabels.join(' + ')} ∩ "${selectedCourse.title}"`;
+                } else if (selectedBatchLabels.length > 0) {
+                  accessText = `Event access: ${selectedBatchLabels.join(', ')}`;
+                } else if (selectedCourse) {
+                  accessText = `Event access: enrolled in "${selectedCourse.title}"`;
                 }
-                if (selectedBatch) {
-                  const courseNames = (selectedBatch.courses || []).map((c) => c.title).join(', ');
-                  return `Targets eligible learners in "${selectedBatch.name}"${courseNames ? ` (${courseNames})` : ''}.`;
-                }
-                return `Targets eligible learners enrolled in "${selectedCourse?.title || 'selected course'}".`;
+                const promoText =
+                  selectedPromoLabels.length > 0
+                    ? ` · Informational upgrade notice: ${selectedPromoLabels.join(', ')} (eligible learners excluded automatically).`
+                    : '.';
+                return `${accessText}${promoText}`;
               })()}
             </p>
           )}
@@ -452,9 +829,36 @@ export default function EventManager({ courses = [], onChanged }) {
                     {isOngoing && <Badge tone="success">LIVE NOW</Badge>}
                     {isUpcoming && <Badge tone="primary">Upcoming</Badge>}
                     {isPast && <Badge tone="neutral">Past</Badge>}
-                    {(event.targetBatchName || event.packageId?.name) && (
-                      <Badge tone="primary">{event.targetBatchName || event.packageId?.name}</Badge>
-                    )}
+                    {(() => {
+                      const batchLabels =
+                        Array.isArray(event.targetBatchNames) && event.targetBatchNames.length > 0
+                          ? event.targetBatchNames
+                          : Array.isArray(event.packageIds) && event.packageIds.length > 0
+                            ? event.packageIds.map((p) => p?.name).filter(Boolean)
+                            : event.targetBatchName || event.packageId?.name
+                              ? [event.targetBatchName || event.packageId?.name]
+                              : [];
+                      const promoLabels =
+                        Array.isArray(event.promoBatchNames) && event.promoBatchNames.length > 0
+                          ? event.promoBatchNames
+                          : Array.isArray(event.promoPackageIds) && event.promoPackageIds.length > 0
+                            ? event.promoPackageIds.map((p) => p?.name).filter(Boolean)
+                            : [];
+                      return (
+                        <>
+                          {batchLabels.map((lbl) => (
+                            <Badge key={lbl} tone="primary">
+                              {lbl}
+                            </Badge>
+                          ))}
+                          {promoLabels.map((lbl) => (
+                            <Badge key={`promo-${lbl}`} tone="warning">
+                              Upgrade notice: {lbl}
+                            </Badge>
+                          ))}
+                        </>
+                      );
+                    })()}
                     {event.courseId?.title && <Badge tone="neutral">{event.courseId.title}</Badge>}
                   </div>
                   <p className="mt-0.5 text-xs text-ink-500">
@@ -462,7 +866,10 @@ export default function EventManager({ courses = [], onChanged }) {
                     {starts.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}
                     {hasValidEnd ? ` – ${ends.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : ''}
                     {event.location ? ` · ${event.location}` : ''}
-                    {!event.targetBatchName && !event.packageId?.name && !event.courseId?.title
+                    {!(Array.isArray(event.targetBatchNames) && event.targetBatchNames.length > 0) &&
+                    !event.targetBatchName &&
+                    !event.packageId?.name &&
+                    !event.courseId?.title
                       ? ' · All eligible learners'
                       : ''}
                     {event.notificationDelivery?.targetedCount > 0
@@ -470,6 +877,16 @@ export default function EventManager({ courses = [], onChanged }) {
                         (event.notificationDelivery.emailSent > 0
                           ? ` (${event.notificationDelivery.emailSent} email${
                               event.notificationDelivery.emailSent === 1 ? '' : 's'
+                            })`
+                          : '')
+                      : ''}
+                    {event.notificationDelivery?.promoTargetedCount > 0
+                      ? ` · Upgrade notice: ${
+                          event.notificationDelivery.promoInAppSent ?? event.notificationDelivery.promoTargetedCount
+                        } learner(s)` +
+                        (event.notificationDelivery.promoEmailSent > 0
+                          ? ` (${event.notificationDelivery.promoEmailSent} email${
+                              event.notificationDelivery.promoEmailSent === 1 ? '' : 's'
                             })`
                           : '')
                       : ''}

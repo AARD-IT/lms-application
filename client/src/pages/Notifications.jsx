@@ -68,7 +68,9 @@ const FILTERS = [
 ];
 
 /** Which filter tab a notification belongs under. */
-function groupOf(type) {
+function groupOf(notification) {
+  const type = typeof notification === 'string' ? notification : notification?.type;
+  if (type === 'package_upgrade' && notification?.meta?.isEventPromo) return 'events';
   if (type === 'payment_reminder' || type === 'package_upgrade') return 'payment_reminders';
   if (['new_lesson', 'course_update', 'new_course', 'access_granted', 'access_revoked', 'progress_milestone'].includes(type)) {
     return 'course';
@@ -116,14 +118,14 @@ export default function Notifications() {
       certificate: 0,
       other: 0,
     };
-    for (const notification of notifications) tally[groupOf(notification.type)] += 1;
+    for (const notification of notifications) tally[groupOf(notification)] += 1;
     return tally;
   }, [notifications, unreadCount]);
 
   const visible = useMemo(() => {
     if (filter === 'all') return notifications;
     if (filter === 'unread') return notifications.filter((n) => !n.read);
-    return notifications.filter((n) => groupOf(n.type) === filter);
+    return notifications.filter((n) => groupOf(n) === filter);
   }, [notifications, filter]);
 
   /** Newest first, split into day buckets for the headings. */
@@ -257,8 +259,16 @@ export default function Notifications() {
                             </div>
                           )}
                           <p className="mt-1.5 text-[11px] text-ink-400">
-                            {label} · {timeOf(notification.createdAt)}
-                            {navigable ? (notification.type === 'payment_reminder' ? ' · Tap to complete payment' : ' · Tap to open') : ''}
+                            {notification.meta?.isEventPromo ? 'Live Event · Upgrade' : label} · {timeOf(notification.createdAt)}
+                            {navigable
+                              ? notification.type === 'payment_reminder'
+                                ? ' · Tap to complete payment'
+                                : notification.meta?.actionLabel
+                                  ? ` · ${notification.meta.actionLabel} →`
+                                  : notification.type === 'package_upgrade'
+                                    ? ' · Explore Upgrade Options →'
+                                    : ' · Tap to open'
+                              : ''}
                           </p>
                         </div>
                       </button>

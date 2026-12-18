@@ -4,6 +4,7 @@ import {
   Calendar,
   Clock,
   ExternalLink,
+  Lock,
   MapPin,
   Radio,
   Sparkles,
@@ -11,7 +12,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { getLatestEventAnnouncement } from '../../api/client';
+import { getLatestEventAnnouncement, joinEvent } from '../../api/client';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import Button from '../common/Button.jsx';
 import Badge from '../common/Badge.jsx';
@@ -20,6 +21,7 @@ export default function EventAnnouncement() {
   const [event, setEvent] = useState(null);
   const [loading, setLoading] = useState(true);
   const [dismissed, setDismissed] = useState(false);
+  const [joining, setJoining] = useState(false);
   const navigate = useNavigate();
   const { notifications, markRead } = useNotifications();
 
@@ -91,9 +93,14 @@ export default function EventAnnouncement() {
   const modeConfig = modeLabels[mode] || modeLabels.online;
   const ModeIcon = modeConfig.icon;
 
+  const hasEventAccess = event.hasAccess !== false;
+
   // Check if there is an unread event notification for this event
   const matchingNotif = notifications.find(
-    (n) => n.type === 'event' && (!n.read) && (n.link?.includes(event._id) || n.message?.includes(event.title))
+    (n) =>
+      ((n.type === 'event' && (n.link?.includes(event._id) || n.message?.includes(event.title))) ||
+        (n.type === 'package_upgrade' && n.meta?.isEventPromo && String(n.meta?.eventId || '') === String(event._id))) &&
+      !n.read
   );
 
   const handleDismiss = () => {
@@ -105,7 +112,22 @@ export default function EventAnnouncement() {
     if (matchingNotif) {
       markRead(matchingNotif.id);
     }
-    navigate(`/events?id=${event._id}`);
+    navigate(hasEventAccess ? `/events?id=${event._id}` : '/courses?tab=packages');
+  };
+
+  const handleJoinSession = async () => {
+    if (!hasEventAccess || joining) return;
+    setJoining(true);
+    try {
+      const res = await joinEvent(event._id);
+      if (res?.joinUrl) {
+        window.open(res.joinUrl, '_blank', 'noopener,noreferrer');
+      }
+    } catch {
+      navigate(`/events?id=${event._id}`);
+    } finally {
+      setJoining(false);
+    }
   };
 
   return (
@@ -154,11 +176,21 @@ export default function EventAnnouncement() {
 
           <div>
             <h3 className="text-lg font-bold tracking-tight text-white sm:text-xl md:text-2xl">
-              {event.title}
+              {hasEventAccess ? event.title : 'Live Event Happening on Analytics Avenue!'}
             </h3>
-            {event.summary && (
-              <p className="mt-1 text-sm text-slate-300 line-clamp-2 max-w-3xl">
-                {event.summary}
+            {hasEventAccess ? (
+              event.summary && (
+                <p className="mt-1 text-sm text-slate-300 line-clamp-2 max-w-3xl">
+                  {event.summary}
+                </p>
+              )
+            ) : (
+              <p className="mt-1 flex items-center gap-1.5 text-sm text-slate-300 max-w-3xl">
+                <Lock className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                <span>
+                  Your current package does not include access to this particular live event. Upgrade your
+                  learning package to unlock access to live sessions and workshops.
+                </span>
               </p>
             )}
           </div>
@@ -188,25 +220,38 @@ export default function EventAnnouncement() {
         </div>
 
         <div className="flex shrink-0 items-center gap-3 pt-2 lg:pt-0">
-          <Button
-            type="button"
-            variant="primary"
-            onClick={handleViewEvent}
-            className="shadow-md bg-primary-600 hover:bg-primary-500 text-white font-semibold"
-          >
-            View Event Details &rarr;
-          </Button>
+          {hasEventAccess ? (
+            <>
+              <Button
+                type="button"
+                variant="primary"
+                onClick={handleViewEvent}
+                className="shadow-md bg-primary-600 hover:bg-primary-500 text-white font-semibold"
+              >
+                View Event Details &rarr;
+              </Button>
 
-          {isOngoing && event.joinUrl && (
+              {isOngoing && event.joinUrl && (
+                <Button
+                  type="button"
+                  onClick={handleJoinSession}
+                  loading={joining}
+                  variant="secondary"
+                  className="bg-white/10 text-white border-white/20 hover:bg-white/20 font-semibold"
+                >
+                  Join Session
+                  <ExternalLink className="h-3.5 w-3.5 ml-1" />
+                </Button>
+              )}
+            </>
+          ) : (
             <Button
-              href={event.joinUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              variant="secondary"
-              className="bg-white/10 text-white border-white/20 hover:bg-white/20 font-semibold"
+              type="button"
+              variant="primary"
+              onClick={handleViewEvent}
+              className="shadow-md bg-violet-600 hover:bg-violet-500 text-white font-semibold"
             >
-              Join Session
-              <ExternalLink className="h-3.5 w-3.5 ml-1" />
+              Explore Upgrade Options &rarr;
             </Button>
           )}
 
