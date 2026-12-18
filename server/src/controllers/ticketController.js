@@ -36,6 +36,68 @@ function formatUserLabel(user) {
   return user.email ? `${user.name} (${user.email})` : user.name || 'Unassigned';
 }
 
+/**
+ * Resolves a ticket by MongoDB _id, current sequential display code (ticketId),
+ * or immutable internalTicketId fallback.
+ */
+async function findTicketByIdentifier(targetId, { select = null, populate = null, lean = false, session = null } = {}) {
+  const normalized = String(targetId || '').trim();
+  if (!normalized) return null;
+
+  const isObjectId = /^[0-9a-fA-F]{24}$/.test(normalized);
+  const runQuery = async (filter) => {
+    let q = SupportTicket.findOne(filter);
+    if (session) q = q.session(session);
+    if (select) q = q.select(select);
+    if (populate) q = q.populate(populate);
+    if (lean) q = q.lean();
+    return q;
+  };
+
+  if (isObjectId) {
+    return runQuery({ _id: normalized });
+  }
+
+  const byDisplayCode = await runQuery({ ticketId: normalized });
+  if (byDisplayCode) return byDisplayCode;
+
+  return runQuery({ internalTicketId: normalized });
+}
+
+/**
+ * Computes synchronized ticket counts across all statuses.
+ */
+async function computeTicketStats(session = null) {
+  let pipeline = SupportTicket.aggregate([
+    {
+      $group: {
+        _id: '$status',
+        count: { $sum: 1 },
+      },
+    },
+  ]);
+  if (session) pipeline = pipeline.session(session);
+  const counts = await pipeline;
+
+  const stats = {
+    total: 0,
+    open: 0,
+    under_review: 0,
+    awaiting_student_response: 0,
+    resolved: 0,
+    closed: 0,
+  };
+
+  counts.forEach((item) => {
+    if (stats[item._id] !== undefined) {
+      stats[item._id] = item.count;
+    }
+    stats.total += item.count;
+  });
+
+  return stats;
+}
+
 /* ------------------------------------------------------------- STUDENT APIs */
 
 /**
@@ -85,70 +147,83 @@ async function createTicket(req, res, next) {
       ? String(priority).toLowerCase()
       : 'medium';
 
-    let ticketId = await SupportTicket.generateTicketId();
-
-    const buildTicketDoc = (nextTicketId) =>
-      new SupportTicket({
-        ticketId: nextTicketId,
-        studentId: req.user._id,
-        studentName: req.user.name,
-        studentEmail: req.user.email,
-        studentPhone: String(req.user.phone || '').trim(),
-        technology,
-        issueTitle: String(issueTitle || '').trim().slice(0, 180),
-        issueDescription: cleanDesc,
-        proofDriveLink: cleanLink,
-        priority: cleanPriority,
-        status: 'open',
-        clientRequestId: cleanReqId,
-        lastActivityAt: new Date(),
-        messages: [
-          {
-            senderId: req.user._id,
-            senderRole: 'student',
-            senderName: req.user.name,
-            message: cleanDesc,
-            createdAt: new Date(),
-          },
-        ],
-        statusHistory: [
-          {
-            status: 'open',
-            changedBy: req.user._id,
-            changerName: req.user.name,
-            note: 'Ticket opened by student',
-            changedAt: new Date(),
-          },
-        ],
-      });
-
-    let ticket = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        ticket = buildTicketDoc(ticketId);
-        await ticket.save();
-        break;
-      } catch (saveErr) {
-        if (saveErr && saveErr.code === 11000) {
-          if (cleanReqId && saveErr.keyPattern?.clientRequestId) {
-            const existing = await SupportTicket.findOne({ studentId: req.user._id, clientRequestId: cleanReqId });
-            if (existing) {
-              return res.status(200).json({
-                success: true,
-                duplicatePrevented: true,
-                message: `Support ticket ${existing.ticketId} created successfully.`,
-                ticket: sanitizeTicketForStudent(existing),
-              });
-            }
-          }
-          if (saveErr.keyPattern?.ticketId && attempt < 2) {
-            ticketId = await SupportTicket.generateTicketId();
-            continue;
+    const creationOutcome = await SupportTicket.withTicketNumberingLock(() =>
+      SupportTicket.runInTicketTransaction(async (session) => {
+        if (cleanReqId) {
+          const existingQuery = SupportTicket.findOne({ studentId: req.user._id, clientRequestId: cleanReqId });
+          if (session) existingQuery.session(session);
+          const existing = await existingQuery;
+          if (existing) {
+            return { duplicatePrevented: true, ticket: existing };
           }
         }
-        throw saveErr;
-      }
+
+        const identity = await SupportTicket.allocateNextTicketIdentity({ session });
+        const now = new Date();
+        const doc = new SupportTicket({
+          ticketId: identity.ticketId,
+          sequenceNumber: identity.sequenceNumber,
+          internalTicketId: identity.internalTicketId,
+          studentId: req.user._id,
+          studentName: req.user.name,
+          studentEmail: req.user.email,
+          studentPhone: String(req.user.phone || '').trim(),
+          technology,
+          issueTitle: String(issueTitle || '').trim().slice(0, 180),
+          issueDescription: cleanDesc,
+          proofDriveLink: cleanLink,
+          priority: cleanPriority,
+          status: 'open',
+          clientRequestId: cleanReqId,
+          lastActivityAt: now,
+          messages: [
+            {
+              senderId: req.user._id,
+              senderRole: 'student',
+              senderName: req.user.name,
+              message: cleanDesc,
+              createdAt: now,
+            },
+          ],
+          statusHistory: [
+            {
+              status: 'open',
+              changedBy: req.user._id,
+              changerName: req.user.name,
+              note: 'Ticket opened by student',
+              changedAt: now,
+            },
+          ],
+        });
+
+        try {
+          await doc.save({ session: session || undefined });
+          return { duplicatePrevented: false, ticket: doc };
+        } catch (saveErr) {
+          if (saveErr && saveErr.code === 11000 && cleanReqId && saveErr.keyPattern?.clientRequestId) {
+            const existingQuery = SupportTicket.findOne({ studentId: req.user._id, clientRequestId: cleanReqId });
+            if (session) existingQuery.session(session);
+            const existing = await existingQuery;
+            if (existing) {
+              return { duplicatePrevented: true, ticket: existing };
+            }
+          }
+          throw saveErr;
+        }
+      })
+    );
+
+    const ticket = creationOutcome.ticket;
+    if (creationOutcome.duplicatePrevented) {
+      return res.status(200).json({
+        success: true,
+        duplicatePrevented: true,
+        message: `Support ticket ${ticket.ticketId} created successfully.`,
+        ticket: sanitizeTicketForStudent(ticket),
+      });
     }
+
+    const ticketId = ticket.ticketId;
 
     // Send admin support emails & real-time bell notifications ONLY after ticket is persisted
     sendNewTicketAdminNotification(ticket).catch((err) =>
@@ -199,6 +274,7 @@ async function getMyTickets(req, res, next) {
       const pattern = new RegExp(escapeRegex(String(search).trim()), 'i');
       filter.$or = [
         { ticketId: pattern },
+        { internalTicketId: pattern },
         { technology: pattern },
         { issueDescription: pattern },
       ];
@@ -228,12 +304,10 @@ async function getTicketById(req, res, next) {
     if (!targetId) {
       return res.status(400).json({ error: 'Ticket ID is required' });
     }
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
-    const filter = isObjectId ? { _id: targetId } : { ticketId: targetId };
-
-    const ticket = await SupportTicket.findOne(filter)
-      .populate('assignedAdminId', 'name email role adminRole')
-      .lean();
+    const ticket = await findTicketByIdentifier(targetId, {
+      populate: { path: 'assignedAdminId', select: 'name email role adminRole' },
+      lean: true,
+    });
 
     if (!ticket) {
       return res.status(404).json({ error: 'Ticket not found' });
@@ -280,10 +354,7 @@ async function studentReply(req, res, next) {
       return res.status(400).json({ error: 'Please enter a valid reply message.' });
     }
 
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
-    const filter = isObjectId ? { _id: targetId } : { ticketId: targetId };
-
-    const ticket = await SupportTicket.findOne(filter);
+    const ticket = await findTicketByIdentifier(targetId);
     if (!ticket) {
       return res.status(404).json({ error: 'Ticket not found' });
     }
@@ -389,6 +460,7 @@ async function listAdminTickets(req, res, next) {
       const pattern = new RegExp(escapeRegex(String(search).trim()), 'i');
       filter.$or = [
         { ticketId: pattern },
+        { internalTicketId: pattern },
         { studentName: pattern },
         { studentEmail: pattern },
         { technology: pattern },
@@ -397,22 +469,29 @@ async function listAdminTickets(req, res, next) {
       ];
     }
 
-    const skip = (Math.max(1, Number(page)) - 1) * Number(limit);
-    const [tickets, total] = await Promise.all([
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+    const total = await SupportTicket.countDocuments(filter);
+    const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+    const safePage = Math.min(Math.max(1, Number(page) || 1), totalPages);
+    const skip = (safePage - 1) * safeLimit;
+
+    const [tickets, stats] = await Promise.all([
       SupportTicket.find(filter)
         .populate('assignedAdminId', 'name email adminRole')
         .sort({ lastActivityAt: -1, createdAt: -1 })
         .skip(skip)
-        .limit(Number(limit))
+        .limit(safeLimit)
         .lean(),
-      SupportTicket.countDocuments(filter),
+      computeTicketStats(),
     ]);
 
     res.json({
       success: true,
       total,
-      page: Number(page),
-      limit: Number(limit),
+      page: safePage,
+      totalPages,
+      limit: safeLimit,
+      stats,
       tickets,
     });
   } catch (err) {
@@ -448,10 +527,9 @@ async function updateTicket(req, res, next) {
     }
 
     const targetId = req.params.ticketId || req.params.id;
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
-    const filter = isObjectId ? { _id: targetId } : { ticketId: targetId };
-
-    const ticket = await SupportTicket.findOne(filter).populate('assignedAdminId', 'name email');
+    const ticket = await findTicketByIdentifier(targetId, {
+      populate: { path: 'assignedAdminId', select: 'name email' },
+    });
     if (!ticket) {
       return res.status(404).json({ error: 'Ticket not found' });
     }
@@ -665,31 +743,7 @@ async function updateTicket(req, res, next) {
  */
 async function getAdminTicketStats(req, res, next) {
   try {
-    const counts = await SupportTicket.aggregate([
-      {
-        $group: {
-          _id: '$status',
-          count: { $sum: 1 },
-        },
-      },
-    ]);
-
-    const stats = {
-      total: 0,
-      open: 0,
-      under_review: 0,
-      awaiting_student_response: 0,
-      resolved: 0,
-      closed: 0,
-    };
-
-    counts.forEach((item) => {
-      if (stats[item._id] !== undefined) {
-        stats[item._id] = item.count;
-      }
-      stats.total += item.count;
-    });
-
+    const stats = await computeTicketStats();
     res.json({ success: true, stats });
   } catch (err) {
     next(err);
@@ -711,10 +765,7 @@ async function updateTicketStatus(req, res, next) {
       });
     }
 
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
-    const filter = isObjectId ? { _id: targetId } : { ticketId: targetId };
-
-    const ticket = await SupportTicket.findOne(filter);
+    const ticket = await findTicketByIdentifier(targetId);
     if (!ticket) {
       return res.status(404).json({ error: 'Ticket not found' });
     }
@@ -824,10 +875,7 @@ async function adminReply(req, res, next) {
       });
     }
 
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
-    const filter = isObjectId ? { _id: targetId } : { ticketId: targetId };
-
-    const ticket = await SupportTicket.findOne(filter);
+    const ticket = await findTicketByIdentifier(targetId);
     if (!ticket) {
       return res.status(404).json({ error: 'Ticket not found' });
     }
@@ -931,8 +979,7 @@ async function adminReply(req, res, next) {
 async function retryTicketEmails(req, res, next) {
   try {
     const targetId = req.params.ticketId || req.params.id;
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
-    const ticket = await SupportTicket.findOne(isObjectId ? { _id: targetId } : { ticketId: targetId }).lean();
+    const ticket = await findTicketByIdentifier(targetId, { lean: true });
     if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
 
     const retrySummary = await retryFailedTicketNotifications({ ticketObjectId: ticket._id, force: true });
@@ -959,37 +1006,61 @@ async function deleteTicket(req, res, next) {
     const targetId = String(req.params.ticketId || req.params.id || '').trim();
     const isObjectId = /^[0-9a-fA-F]{24}$/.test(targetId);
     const isTicketCode = /^AA-TKT-\d+$/i.test(targetId);
-    if (!isObjectId && !isTicketCode) {
+    const isInternalCode = /^TKT-[0-9A-F]+$/i.test(targetId);
+    if (!isObjectId && !isTicketCode && !isInternalCode) {
       return res.status(400).json({ error: 'Invalid ticket ID format.' });
     }
 
-    const existing = await SupportTicket.findOne(isObjectId ? { _id: targetId } : { ticketId: targetId })
-      .select('_id ticketId studentEmail technology')
-      .lean();
-    if (!existing) {
+    const outcome = await SupportTicket.withTicketNumberingLock(() =>
+      SupportTicket.runInTicketTransaction(async (session) => {
+        const existing = await findTicketByIdentifier(targetId, {
+          select: '_id ticketId internalTicketId studentEmail technology',
+          lean: true,
+          session,
+        });
+        if (!existing) {
+          return { notFound: true };
+        }
+
+        await Promise.all([
+          SupportTicket.deleteOne({ _id: existing._id }, { session: session || undefined }),
+          TicketNotification.deleteMany({ ticketObjectId: existing._id }, { session: session || undefined }),
+        ]);
+
+        const renumberResult = await SupportTicket.renumberSequentialTickets({ session });
+        const stats = await computeTicketStats(session);
+
+        return {
+          notFound: false,
+          existing,
+          renumberResult,
+          stats,
+        };
+      })
+    );
+
+    if (outcome.notFound) {
       return res.status(404).json({ error: 'Ticket not found or has already been deleted.' });
     }
-
-    await Promise.all([
-      SupportTicket.deleteOne({ _id: existing._id }),
-      TicketNotification.deleteMany({ ticketObjectId: existing._id }),
-    ]);
 
     await activity.log(req, {
       category: 'support',
       action: 'ticket.deleted',
       actorType: 'admin',
       activityGroup: 'admin',
-      summary: `Deleted support ticket ${existing.ticketId} (${existing.technology})`,
+      summary: `Deleted support ticket ${outcome.existing.ticketId} (${outcome.existing.technology})`,
       entityType: 'ticket',
-      entityId: existing._id,
+      entityId: outcome.existing._id,
     });
 
     res.json({
       success: true,
-      deletedId: String(existing._id),
-      ticketId: existing.ticketId,
-      message: `Ticket ${existing.ticketId} deleted successfully.`,
+      deletedId: String(outcome.existing._id),
+      ticketId: outcome.existing.ticketId,
+      totalRemaining: outcome.renumberResult.totalRemaining,
+      renumberedCount: outcome.renumberResult.updatedCount,
+      stats: outcome.stats,
+      message: `Ticket ${outcome.existing.ticketId} deleted successfully.`,
     });
   } catch (err) {
     next(err);
@@ -1019,35 +1090,64 @@ async function bulkDeleteTickets(req, res, next) {
       return res.status(400).json({ error: 'One or more ticket IDs are invalid.' });
     }
 
-    const existing = await SupportTicket.find({ _id: { $in: uniqueIds } })
-      .select('_id ticketId')
-      .lean();
-    if (!existing.length) {
+    const outcome = await SupportTicket.withTicketNumberingLock(() =>
+      SupportTicket.runInTicketTransaction(async (session) => {
+        const existingQuery = SupportTicket.find({ _id: { $in: uniqueIds } }).select('_id ticketId');
+        if (session) existingQuery.session(session);
+        const existing = await existingQuery.lean();
+        if (!existing.length) {
+          return { notFound: true };
+        }
+
+        const existingIds = existing.map((t) => t._id);
+        const deleteResult = await SupportTicket.deleteMany(
+          { _id: { $in: existingIds } },
+          { session: session || undefined }
+        );
+        await TicketNotification.deleteMany(
+          { ticketObjectId: { $in: existingIds } },
+          { session: session || undefined }
+        );
+
+        const renumberResult = await SupportTicket.renumberSequentialTickets({ session });
+        const stats = await computeTicketStats(session);
+
+        return {
+          notFound: false,
+          existing,
+          existingIds,
+          deletedCount: deleteResult.deletedCount || existing.length,
+          renumberResult,
+          stats,
+        };
+      })
+    );
+
+    if (outcome.notFound) {
       return res.status(404).json({ error: 'No matching tickets found (they may have already been deleted).' });
     }
 
-    const existingIds = existing.map((t) => t._id);
-    const deleteResult = await SupportTicket.deleteMany({ _id: { $in: existingIds } });
-    await TicketNotification.deleteMany({ ticketObjectId: { $in: existingIds } });
-
-    const ticketCodeList = existing.map((t) => t.ticketId).slice(0, 10).join(', ');
+    const ticketCodeList = outcome.existing.map((t) => t.ticketId).slice(0, 10).join(', ');
     await activity.log(req, {
       category: 'support',
       action: 'ticket.bulk_deleted',
       actorType: 'admin',
       activityGroup: 'admin',
-      summary: `Bulk deleted ${deleteResult.deletedCount} support ticket(s): ${ticketCodeList}${
-        existing.length > 10 ? '...' : ''
+      summary: `Bulk deleted ${outcome.deletedCount} support ticket(s): ${ticketCodeList}${
+        outcome.existing.length > 10 ? '...' : ''
       }`,
       entityType: 'ticket',
     });
 
     res.json({
       success: true,
-      deletedCount: deleteResult.deletedCount || existing.length,
-      deletedIds: existingIds.map(String),
-      deletedTicketIds: existing.map((t) => t.ticketId),
-      message: `Deleted ${deleteResult.deletedCount || existing.length} ticket(s) successfully.`,
+      deletedCount: outcome.deletedCount,
+      deletedIds: outcome.existingIds.map(String),
+      deletedTicketIds: outcome.existing.map((t) => t.ticketId),
+      totalRemaining: outcome.renumberResult.totalRemaining,
+      renumberedCount: outcome.renumberResult.updatedCount,
+      stats: outcome.stats,
+      message: `Deleted ${outcome.deletedCount} ticket(s) successfully.`,
     });
   } catch (err) {
     next(err);

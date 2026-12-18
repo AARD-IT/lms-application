@@ -118,12 +118,16 @@ export default function AdminTickets() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  // Filters
+  // Filters & Pagination
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [techFilter, setTechFilter] = useState('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const [page, setPage] = useState(1);
+  const [totalTickets, setTotalTickets] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const PAGE_SIZE = 50;
 
   // Selected ticket for details modal
   const [selectedTicket, setSelectedTicket] = useState(null);
@@ -171,24 +175,33 @@ export default function AdminTickets() {
   const mountedAtRef = useRef(Date.now());
   const seenTicketNotifIdsRef = useRef(new Set());
 
-  const loadData = async ({ silent = false } = {}) => {
+  const loadData = async ({ silent = false, targetPage = page } = {}) => {
     try {
       if (!silent) setLoading(true);
       setError('');
-      const params = {};
+      const params = {
+        page: targetPage,
+        limit: PAGE_SIZE,
+      };
       if (statusFilter !== 'all') params.status = statusFilter;
       if (techFilter !== 'all') params.technology = techFilter;
       if (search.trim()) params.search = search.trim();
       if (fromDate) params.from = fromDate;
       if (toDate) params.to = toDate;
 
-      const [ticketsRes, statsRes] = await Promise.all([
-        getAdminTickets(params),
-        getAdminTicketStats(),
-      ]);
+      const ticketsRes = await getAdminTickets(params);
 
       setTickets(ticketsRes?.tickets || []);
-      if (statsRes?.stats) setStats(statsRes.stats);
+      setTotalTickets(Number(ticketsRes?.total ?? ticketsRes?.tickets?.length ?? 0));
+      setTotalPages(Math.max(1, Number(ticketsRes?.totalPages || 1)));
+      if (ticketsRes?.page) setPage(Number(ticketsRes.page));
+
+      if (ticketsRes?.stats) {
+        setStats(ticketsRes.stats);
+      } else {
+        const statsRes = await getAdminTicketStats();
+        if (statsRes?.stats) setStats(statsRes.stats);
+      }
     } catch (err) {
       if (!silent) setError(toErrorMessage(err, 'Failed to load tickets.'));
     } finally {
@@ -197,7 +210,8 @@ export default function AdminTickets() {
   };
 
   useEffect(() => {
-    loadData();
+    setPage(1);
+    loadData({ targetPage: 1 });
   }, [statusFilter, techFilter, fromDate, toDate]);
 
   useEffect(() => {
@@ -257,24 +271,30 @@ export default function AdminTickets() {
 
     try {
       setDeleting(true);
+      let latestRes = null;
       if (deleteConfirm.mode === 'single') {
         const target = deleteConfirm.ticket;
-        const res = await deleteAdminTicket(target._id);
+        latestRes = await deleteAdminTicket(target._id);
         setSelectedIds((prev) => prev.filter((id) => id !== target._id));
         if (selectedTicket && selectedTicket._id === target._id) setSelectedTicket(null);
         if (editingTicket && editingTicket._id === target._id) setEditingTicket(null);
-        setPageSuccess(res?.message || `Ticket ${target.ticketId} deleted successfully.`);
+        setPageSuccess(latestRes?.message || `Ticket ${target.ticketId} deleted successfully.`);
       } else {
         const idsToDelete = deleteConfirm.ticketIds;
-        const res = await bulkDeleteAdminTickets(idsToDelete);
-        const deletedSet = new Set(res?.deletedIds || idsToDelete);
+        latestRes = await bulkDeleteAdminTickets(idsToDelete);
+        const deletedSet = new Set(latestRes?.deletedIds || idsToDelete);
         setSelectedIds((prev) => prev.filter((id) => !deletedSet.has(id)));
         if (selectedTicket && deletedSet.has(selectedTicket._id)) setSelectedTicket(null);
         if (editingTicket && deletedSet.has(editingTicket._id)) setEditingTicket(null);
-        setPageSuccess(res?.message || `Deleted ${res?.deletedCount || idsToDelete.length} selected ticket(s) successfully.`);
+        setPageSuccess(
+          latestRes?.message || `Deleted ${latestRes?.deletedCount || idsToDelete.length} selected ticket(s) successfully.`
+        );
+      }
+      if (latestRes?.stats) {
+        setStats(latestRes.stats);
       }
       setDeleteConfirm(null);
-      await loadData({ silent: true });
+      await loadData({ silent: true, targetPage: page });
     } catch (err) {
       const msg = toErrorMessage(err, 'Failed to delete ticket(s).');
       setDeleteError(msg);
@@ -299,7 +319,8 @@ export default function AdminTickets() {
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
-    loadData();
+    setPage(1);
+    loadData({ targetPage: 1 });
   };
 
   const openTicketModal = async (ticket) => {
@@ -531,6 +552,7 @@ export default function AdminTickets() {
     setTechFilter('all');
     setFromDate('');
     setToDate('');
+    setPage(1);
   };
 
   return (
@@ -548,7 +570,7 @@ export default function AdminTickets() {
 
         <button
           type="button"
-          onClick={loadData}
+          onClick={() => loadData({ targetPage: page })}
           disabled={loading}
           className="inline-flex items-center gap-2 self-start rounded-xl border border-ink-200 bg-white px-4 py-2.5 text-xs font-semibold text-ink-700 shadow-sm transition hover:bg-ink-50 sm:self-center"
         >
@@ -724,7 +746,7 @@ export default function AdminTickets() {
             <p className="mt-2 text-sm font-semibold text-red-800">{error}</p>
             <button
               type="button"
-              onClick={loadData}
+              onClick={() => loadData({ targetPage: page })}
               className="mt-4 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700"
             >
               Retry
@@ -879,6 +901,36 @@ export default function AdminTickets() {
                   })}
                 </tbody>
               </table>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-ink-100 bg-ink-50/40 px-4 py-3 text-xs text-ink-600">
+              <span>
+                Showing <strong className="text-ink-900">{(page - 1) * PAGE_SIZE + 1}</strong>&ndash;
+                <strong className="text-ink-900">{Math.min(page * PAGE_SIZE, totalTickets)}</strong> of{' '}
+                <strong className="text-ink-900">{totalTickets}</strong> ticket{totalTickets === 1 ? '' : 's'}
+              </span>
+              {totalPages > 1 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={page <= 1 || loading}
+                    onClick={() => loadData({ targetPage: page - 1 })}
+                    className="rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs font-semibold text-ink-700 transition hover:bg-ink-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Previous
+                  </button>
+                  <span className="font-medium text-ink-700">
+                    Page {page} of {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={page >= totalPages || loading}
+                    onClick={() => loadData({ targetPage: page + 1 })}
+                    className="rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs font-semibold text-ink-700 transition hover:bg-ink-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
             </div>
           </>
         )}

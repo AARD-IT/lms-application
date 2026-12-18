@@ -9,6 +9,7 @@ const User = require('./models/User');
 const Enrollment = require('./models/Enrollment');
 const DeviceActivation = require('./models/DeviceActivation');
 const Resource = require('./models/Resource');
+const SupportTicket = require('./models/SupportTicket');
 const packageService = require('./services/packageService');
 const paymentReminderScheduler = require('./services/paymentReminderScheduler');
 const { startTicketRetryLoop } = require('./services/ticketEmailService');
@@ -133,6 +134,7 @@ async function start() {
     await User.recoverStaleSessions();
     await packageService.ensureDefaultPackages();
     await Resource.ensureResourceUuids();
+    await SupportTicket.reconcileSequentialNumbering();
     paymentReminderScheduler.start();
     startTicketRetryLoop();
     startScheduledSheetsSyncLoop();
