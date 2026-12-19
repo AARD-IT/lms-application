@@ -76,7 +76,7 @@ const DEFAULTS = {
     googleSheetWebAppUrl: '',
     // Sent with every request and checked by the script. Generated once by
     // ensureSheetSecret() and baked into the script the admin copies.
-    googleSheetSecret: '',
+    googleSheetSecret: '125f18ec-54de-467d-bd7d-cb2e1780c495',
     // Only used for the "Open sheet" button.
     googleSheetId: '1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM',
     // Blank = the LMS_ENQUIRIES tab (the script's default), created if missing.
