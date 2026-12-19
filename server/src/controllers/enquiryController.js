@@ -7,9 +7,9 @@ const { getAuthClient } = require('../services/learnerSheetsSyncService');
 const { notifyAdmins } = require('../services/notificationService');
 
 const CONSULTATION_SPREADSHEET_ID =
-  process.env.GOOGLE_CONSULTATION_SPREADSHEET_ID || '1IadH214m7jJCgGQyyJ_LbxwOyKRntTJuFd89ssoC3Gc';
-const CONSULTATION_TAB_GID = Number(process.env.GOOGLE_CONSULTATION_TAB_GID || 1885782840);
-const verifiedScriptTargets = new Map();
+  process.env.GOOGLE_CONSULTATION_SPREADSHEET_ID || '1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM';
+const CONSULTATION_TAB_GID = Number(process.env.GOOGLE_CONSULTATION_TAB_GID || 1728008533);
+const CONSULTATION_TAB_NAME = process.env.GOOGLE_CONSULTATION_TAB_NAME || 'copy of LMS_ENQUIRY';
 
 /**
  * The homepage "Enroll Now" form.
@@ -212,7 +212,7 @@ async function listAll(req, res, next) {
   }
 }
 
-async function appendConsultationViaServiceAccount(enquiry, sheetsClientOverride = null) {
+async function appendConsultationViaServiceAccount(enquiry, sheetsClientOverride = null, preferredTabName = '') {
   const sheetsApi =
     sheetsClientOverride || google.sheets({ version: 'v4', auth: getAuthClient() });
 
@@ -221,8 +221,11 @@ async function appendConsultationViaServiceAccount(enquiry, sheetsClientOverride
     fields: 'sheets.properties',
   });
   const tabs = meta.data?.sheets || [];
+  const wantedName = String(preferredTabName || CONSULTATION_TAB_NAME).trim().toLowerCase();
   const targetTab =
+    tabs.find((t) => String(t.properties?.title || '').trim().toLowerCase() === wantedName) ||
     tabs.find((t) => Number(t.properties?.sheetId) === CONSULTATION_TAB_GID) ||
+    tabs.find((t) => /^copy of lms_enquir/i.test(String(t.properties?.title || '').trim())) ||
     tabs.find((t) => String(t.properties?.title || '').trim().toLowerCase() === 'lms_enquiries') ||
     tabs[0];
 
@@ -295,51 +298,44 @@ async function appendConsultationViaServiceAccount(enquiry, sheetsClientOverride
 }
 
 /**
- * Appends a One-to-One Consultation record to LMS_ENQUIRIES in spreadsheet
- * 1IadH214m7jJCgGQyyJ_LbxwOyKRntTJuFd89ssoC3Gc. Prefers the configured
- * Apps Script web app when verified for that target workbook, and falls back
- * to the backend Google Service Account API.
+ * Appends a One-to-One Consultation record to the configured Google Sheet tab
+ * (`copy of LMS_ENQUIRY` in spreadsheet `1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM`).
+ * Uses the configured Apps Script web app first (`action: "append"`), and falls
+ * back to the backend Google Service Account API if Apps Script is unavailable.
  */
 async function appendConsultationToGoogleSheet(enquiry, sheetsClientOverride = null) {
   if (sheetsClientOverride) {
     return appendConsultationViaServiceAccount(enquiry, sheetsClientOverride);
   }
 
-  let scriptError = null;
-  try {
-    const { integrations } = await settingsService.get();
-    if (integrations?.googleSheetEnabled && integrations?.googleSheetWebAppUrl) {
-      const targetTabName = integrations.googleSheetTab || 'LMS_ENQUIRIES';
-      const cacheKey = `${integrations.googleSheetWebAppUrl}::${targetTabName}`;
-      let matchesTarget = verifiedScriptTargets.get(cacheKey);
-      if (matchesTarget === undefined) {
-        const probe = await sheets.testConnection(
-          { ...integrations, googleSheetTab: targetTabName },
-          SHEET_HEADERS
-        );
-        matchesTarget = Boolean(probe?.url && String(probe.url).includes(CONSULTATION_SPREADSHEET_ID));
-        verifiedScriptTargets.set(cacheKey, matchesTarget);
-      }
+  const { integrations } = await settingsService.get();
+  const targetTabName =
+    String(integrations?.googleSheetTab || CONSULTATION_TAB_NAME).trim() || CONSULTATION_TAB_NAME;
 
-      if (matchesTarget) {
-        await sheets.appendRow(
-          { ...integrations, googleSheetTab: targetTabName },
-          SHEET_HEADERS,
-          sheetRow(enquiry)
-        );
-        return {
-          spreadsheetId: CONSULTATION_SPREADSHEET_ID,
-          tabTitle: targetTabName,
-          via: 'apps_script',
-        };
-      }
+  let scriptError = null;
+  if (integrations?.googleSheetEnabled && integrations?.googleSheetWebAppUrl) {
+    try {
+      await sheets.appendRow(
+        { ...integrations, googleSheetTab: targetTabName },
+        SHEET_HEADERS,
+        sheetRow(enquiry)
+      );
+      return {
+        spreadsheetId: integrations.googleSheetId || CONSULTATION_SPREADSHEET_ID,
+        tabTitle: targetTabName,
+        via: 'apps_script',
+      };
+    } catch (err) {
+      scriptError = err;
+      console.warn(
+        '[consultation] Apps Script append failed, attempting service account fallback:',
+        err?.message || err
+      );
     }
-  } catch (err) {
-    scriptError = err;
   }
 
   try {
-    return await appendConsultationViaServiceAccount(enquiry);
+    return await appendConsultationViaServiceAccount(enquiry, null, targetTabName);
   } catch (saErr) {
     throw scriptError || saErr;
   }
@@ -367,15 +363,27 @@ async function createConsultation(req, res, next) {
       email: fields.email,
       phone: fields.phone,
       source: 'one_to_one_consultation',
-      sheetStatus: 'synced',
       createdAt: { $gte: duplicateCutoff },
-    }).lean();
+    });
 
     if (existingRecent) {
+      if (existingRecent.sheetStatus !== 'synced') {
+        try {
+          const sheetsClient = req.app?.get?.('consultationSheetsClient') || null;
+          await appendConsultationToGoogleSheet(existingRecent, sheetsClient);
+          existingRecent.sheetStatus = 'synced';
+          existingRecent.sheetError = '';
+          existingRecent.sheetSyncedAt = new Date();
+          await existingRecent.save();
+        } catch (sheetErr) {
+          console.error('[consultation] Retry sheet sync failed:', sheetErr?.message || sheetErr);
+        }
+      }
       return res.status(200).json({
         success: true,
         duplicate: true,
         id: existingRecent._id,
+        sheetSynced: existingRecent.sheetStatus === 'synced',
         message: 'Your consultation request has been submitted successfully. Our team will contact you within 24 hours.',
       });
     }
@@ -396,18 +404,18 @@ async function createConsultation(req, res, next) {
       enquiry.sheetSyncedAt = new Date();
       await enquiry.save();
     } catch (sheetErr) {
-      console.error('[consultation] Google Sheets append failed:', sheetErr?.message || sheetErr);
+      // Save failure details for admin retry without ever failing or 502-ing the visitor submission.
+      const safeError = String(sheetErr?.message || 'Google Sheets append failed').slice(0, 500);
+      console.error('[consultation] Google Sheets append failed:', safeError);
       enquiry.sheetStatus = 'failed';
-      enquiry.sheetError = String(sheetErr?.message || 'Google Sheets append failed').slice(0, 500);
+      enquiry.sheetError = safeError;
       await enquiry.save().catch(() => {});
-      return res.status(502).json({
-        error: 'Unable to submit your request right now. Please try again.',
-      });
     }
 
     res.status(201).json({
       success: true,
       id: enquiry._id,
+      sheetSynced: enquiry.sheetStatus === 'synced',
       message: 'Your consultation request has been submitted successfully. Our team will contact you within 24 hours.',
     });
 
@@ -418,10 +426,11 @@ async function createConsultation(req, res, next) {
         message: `${enquiry.name} (${enquiry.email}, ${enquiry.phone}) — ${enquiry.city || 'Location not shared'}.`,
         link: `/admin/enquiries?open=${enquiry._id}`,
       },
-      'newEnquiry'
-    );
+      { setting: 'admin.newEnquiry' }
+    ).catch((notifyErr) => console.error('[consultation] admin notification failed:', notifyErr?.message || notifyErr));
   } catch (err) {
-    next(err);
+    if (res.headersSent) console.error('[consultation] after response:', err?.message || err);
+    else next(err);
   }
 }
 

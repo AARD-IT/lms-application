@@ -74,9 +74,9 @@ const DEFAULTS = {
     googleSheetEnabled: true,
     // The deployed web app's /exec URL. Rows are sent here.
     googleSheetWebAppUrl: '',
-    // Sent with every request and checked by the script. Generated once by
-    // ensureSheetSecret() and baked into the script the admin copies.
-    googleSheetSecret: '125f18ec-54de-467d-bd7d-cb2e1780c495',
+    // Sent with every request and checked by the Apps Script. Stored in MongoDB
+    // via Admin Settings (or overridden cleanly by GOOGLE_SHEET_SECRET env var).
+    googleSheetSecret: '',
     // Only used for the "Open sheet" button.
     googleSheetId: '1Lk7DjAxcAgfDKZ197vEkcyDXXbSgt1-2BOGDUBpggBM',
     // Blank = the LMS_ENQUIRIES tab (the script's default), created if missing.
@@ -315,11 +315,28 @@ function validateLinks(clean) {
   }
 }
 
-async function get() {
-  if (cache) return cache;
-  const doc = await Setting.findOne({ key: KEY }).lean();
-  cache = ensureDefaultPin(merge(DEFAULTS, doc?.data));
+function applyEnvOverrides(settings) {
+  const envSecret = String(process.env.GOOGLE_SHEET_SECRET || '').trim();
+  if (!envSecret || !settings?.integrations) return settings;
+  return {
+    ...settings,
+    integrations: {
+      ...settings.integrations,
+      googleSheetSecret: envSecret,
+    },
+  };
+}
+
+async function loadStored() {
+  if (!cache) {
+    const doc = await Setting.findOne({ key: KEY }).lean();
+    cache = ensureDefaultPin(merge(DEFAULTS, doc?.data));
+  }
   return cache;
+}
+
+async function get() {
+  return applyEnvOverrides(await loadStored());
 }
 
 /**
@@ -328,7 +345,7 @@ async function get() {
  * Returns { settings, changedSections }.
  */
 async function update(patch, userId) {
-  const current = await get();
+  const current = await loadStored();
 
   // Reject any attempt to set or replace PIN values dynamically through Admin Settings
   if (patch.activation) {
@@ -373,7 +390,7 @@ async function update(patch, userId) {
   return { settings: next, changedSections: Object.keys(clean) };
 }
 
-/** The Google Sheet script's shared secret, created and saved the first time it is needed. */
+/** The Google Sheet script's shared secret, read from env/settings or created once if absent. */
 async function ensureSheetSecret(userId) {
   const current = await get();
   if (current.integrations.googleSheetSecret) return current.integrations.googleSheetSecret;

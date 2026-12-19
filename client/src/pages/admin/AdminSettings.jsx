@@ -878,6 +878,17 @@ export default function AdminSettings() {
               hint="From Apps Script → Deploy → Manage deployments → Web app URL."
             />
           </div>
+          <div className="mt-4">
+            <Input
+              label="Integration secret"
+              type="password"
+              value={integrations.googleSheetSecret}
+              onChange={field('integrations', 'googleSheetSecret')}
+              placeholder={integrations.hasGoogleSheetSecret ? '•••••••• saved — leave blank to keep' : 'Paste the secret configured in your Google Apps Script'}
+              autoComplete="new-password"
+              hint="Must match the secret checked by your Google Apps Script doPost handler (never shown in clear after saving)."
+            />
+          </div>
           <div className="mt-4 grid gap-4 sm:grid-cols-[1fr_14rem]">
             <Input
               label="Google Sheet link (optional)"
