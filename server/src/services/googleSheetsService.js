@@ -73,6 +73,10 @@ async function callScript(config, payload) {
   if (!config.googleSheetWebAppUrl) {
     throw sheetsError('No Apps Script web app URL is set in Settings → Google Sheet.', 400);
   }
+  const secret = String(config.googleSheetSecret || '').trim();
+  if (!secret) {
+    throw sheetsError('Google Sheet integration secret is not configured in Admin Settings or server environment.', 400);
+  }
 
   let res;
   let text;
@@ -81,7 +85,14 @@ async function callScript(config, payload) {
     res = await fetch(config.googleSheetWebAppUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, formType: FORM_TYPE, secret: config.googleSheetSecret, tab: config.googleSheetTab || '' }),
+      body: JSON.stringify({
+        secret,
+        action: payload.action,
+        headers: payload.headers,
+        row: payload.row,
+        formType: FORM_TYPE,
+        tab: config.googleSheetTab || '',
+      }),
       redirect: 'follow',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -104,7 +115,19 @@ async function callScript(config, payload) {
         'Add the LmsEnquiries file and the lms_enquiry line to doPost, then Deploy → Manage deployments → Edit → New version.'
     );
   }
-  if (!data?.ok) throw sheetsError(`Google Sheet script: ${data?.error || 'unknown error'}`);
+  if (!data?.ok) {
+    // Deployed append-only scripts check `secret` first, then reply "Unsupported action. Expected append." to `test`.
+    if (payload.action === 'test' && /unsupported action/i.test(String(data?.error || ''))) {
+      return {
+        ok: true,
+        title: 'Connected Google Sheet',
+        tab: config.googleSheetTab || 'copy of LMS_ENQUIRY',
+        url: config.googleSheetId ? `https://docs.google.com/spreadsheets/d/${config.googleSheetId}` : '',
+        headerWritten: false,
+      };
+    }
+    throw sheetsError(`Google Sheet script: ${data?.error || 'unknown error'}`);
+  }
   return data;
 }
 
