@@ -14,7 +14,6 @@ import {
   Pencil,
   RotateCcw,
   Search,
-  ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import {
@@ -57,7 +56,7 @@ import {
  * enrol, retry the enrolment, re-check Razorpay).
  */
 
-const FILTER_KEYS = ['search', 'status', 'courseId', 'studentId', 'from', 'to', 'includeFree', 'paymentSource'];
+const FILTER_KEYS = ['search', 'status', 'courseId', 'studentId', 'from', 'to', 'includeFree'];
 
 export default function AdminPayments() {
   const { isSuperAdmin } = useAuth();
@@ -75,7 +74,7 @@ export default function AdminPayments() {
   const [downloading, setDownloading] = useState(false);
   const [query, setQuery] = useState(params.get('search') || '');
 
-  usePageMeta('Payments', 'Package payments, source-separated revenue reports and transaction history.');
+  usePageMeta('Payments', 'LMS Razorpay checkout collections, package obligations and verified transaction history.');
 
   const filters = Object.fromEntries(FILTER_KEYS.map((k) => [k, params.get(k) || '']));
   const activeFilters = Object.fromEntries(Object.entries(filters).filter(([, v]) => v));
@@ -170,7 +169,7 @@ export default function AdminPayments() {
       <PageHeader
         icon={CreditCard}
         title="Payment management"
-        description="Source-separated revenue analytics, Basic / Partial / Full LMS obligations, external company Razorpay verification, and transaction history."
+        description="Server-verified LMS Razorpay checkout collections, package obligations, balances and transaction history."
         actions={
           <Button onClick={onDownload} loading={downloading} size="sm">
             <Download className="h-4 w-4" aria-hidden="true" />
@@ -183,13 +182,13 @@ export default function AdminPayments() {
       {flash.node}
 
       {rev && (
-        <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+        <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           <StatTile
             featured
             icon={IndianRupee}
             label="Total Verified Collections"
             value={formatMoney(rev.totalVerifiedCollections)}
-            hint={`${rev.totalVerifiedCount} verified payments`}
+            hint={`${rev.totalVerifiedCount} verified LMS checkout payment(s)`}
           />
           <StatTile
             icon={CreditCard}
@@ -198,23 +197,11 @@ export default function AdminPayments() {
             hint={`${rev.lmsRazorpayCount} verified checkout(s)`}
           />
           <StatTile
-            icon={ShieldCheck}
-            label="External Company Razorpay"
-            value={formatMoney(rev.externalRazorpayRevenue)}
-            hint={`${rev.externalRazorpayCount} verified · ${rev.externalPendingVerificationCount} awaiting`}
-          />
-          <StatTile
-            icon={IndianRupee}
-            label="Manual Admin Verified"
-            value={formatMoney(rev.manualVerifiedRevenue)}
-            hint={`${rev.manualVerifiedCount} manual payments`}
-          />
-          <StatTile
             icon={Hourglass}
             tone={rev.pendingPayments?.count ? 'amber' : undefined}
             label="Pending / Outstanding"
             value={formatMoney(rev.outstandingBalances?.amount || rev.pendingPayments?.amount)}
-            hint={`${rev.pendingPayments?.count || 0} pending obligation(s)`}
+            hint={`${rev.pendingPayments?.count || 0} pending LMS obligation(s)`}
           />
           <StatTile
             icon={XCircle}
@@ -278,14 +265,6 @@ export default function AdminPayments() {
               <option value="refunded">Refunded</option>
             </select>
           </FilterField>
-          <FilterField label="Payment source" className="lg:w-48">
-            <select className="admin-field" value={filters.paymentSource} onChange={(e) => setFilter('paymentSource', e.target.value)}>
-              <option value="">All sources</option>
-              <option value="lms_razorpay">LMS Razorpay</option>
-              <option value="external_razorpay">External Company Razorpay</option>
-              <option value="manual_admin">Manual Admin Verified</option>
-            </select>
-          </FilterField>
           <FilterField label="Course" className="lg:w-56">
             <select className="admin-field" value={filters.courseId} onChange={(e) => setFilter('courseId', e.target.value)}>
               <option value="">All courses</option>
@@ -316,7 +295,7 @@ export default function AdminPayments() {
         {loading && !payments.length ? (
           <LoadingRow label="Loading payments…" />
         ) : payments.length === 0 ? (
-          <EmptyRow icon={CreditCard} title="No transactions match" description="Paid checkouts appear here as soon as a learner enrols." />
+          <EmptyRow icon={CreditCard} title="No LMS checkout transactions match" description="LMS Razorpay checkout transactions appear here as soon as a learner starts or completes online checkout." />
         ) : (
           <div className="overflow-x-auto">
             <table className="admin-table min-w-[56rem]">

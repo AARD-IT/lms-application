@@ -49,6 +49,7 @@ const PAYMENT_STATUS_META = {
   pending_verification: { label: 'Awaiting Verification', tone: 'amber' },
   overdue: { label: 'Overdue', tone: 'red' },
   failed: { label: 'Failed', tone: 'red' },
+  refunded: { label: 'Refunded', tone: 'gray' },
   cancelled: { label: 'Cancelled', tone: 'gray' },
   unscheduled: { label: 'Not configured', tone: 'gray' },
 };
@@ -68,7 +69,6 @@ export default function AdminPackagePaymentsPanel({ onRevenueSync }) {
 
   const [packageFilter, setPackageFilter] = useState('all');
   const [paymentFilter, setPaymentFilter] = useState('all');
-  const [sourceFilter, setSourceFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -105,7 +105,6 @@ export default function AdminPackagePaymentsPanel({ onRevenueSync }) {
     return getPackagePaymentManagement({
       packageFilter,
       paymentFilter,
-      sourceFilter,
       search: search.trim() || undefined,
     })
       .then((res) => {
@@ -114,7 +113,7 @@ export default function AdminPackagePaymentsPanel({ onRevenueSync }) {
       })
       .catch((err) => showError(toErrorMessage(err)))
       .finally(() => setLoading(false));
-  }, [packageFilter, paymentFilter, sourceFilter, search, showError, onRevenueSync]);
+  }, [packageFilter, paymentFilter, search, showError, onRevenueSync]);
 
   useEffect(() => {
     const id = setTimeout(() => load(), 180);
@@ -213,8 +212,8 @@ export default function AdminPackagePaymentsPanel({ onRevenueSync }) {
 
       <Panel
         icon={ShieldCheck}
-        title="Package Entitlements, Payment Sources & Upgrade Eligibility"
-        description="Tracks Basic LMS, Partial LMS, and Full LMS learners with independent verified payment totals, balances, and source separation."
+        title="Package Entitlements & LMS Checkout Payments"
+        description="Shows learners with LMS Razorpay checkout records, LMS package obligations, balances calculated across all verified payments, and upgrade eligibility."
         bodyClassName=""
       >
         <div className="space-y-3 border-b border-ink-100 bg-[#F1F5F9]/70 px-5 py-4 sm:px-6">
@@ -230,7 +229,7 @@ export default function AdminPackagePaymentsPanel({ onRevenueSync }) {
             }))}
           />
 
-          <div className="grid gap-3 md:grid-cols-3">
+          <div className="grid gap-3 md:grid-cols-2">
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" />
               <input
@@ -253,19 +252,6 @@ export default function AdminPackagePaymentsPanel({ onRevenueSync }) {
               <option value="overdue">Overdue payments</option>
               <option value="completed">Completed payments</option>
             </select>
-
-            <select
-              className="admin-field"
-              value={sourceFilter}
-              onChange={(e) => setSourceFilter(e.target.value)}
-              aria-label="Filter by payment source"
-            >
-              <option value="all">All payment sources</option>
-              <option value="external_razorpay">External Company Razorpay</option>
-              <option value="lms_razorpay">LMS Razorpay</option>
-              <option value="manual_admin">Manual Admin Verified</option>
-              <option value="free_or_coupon">Free / Coupon</option>
-            </select>
           </div>
         </div>
 
@@ -274,8 +260,8 @@ export default function AdminPackagePaymentsPanel({ onRevenueSync }) {
         ) : learners.length === 0 ? (
           <EmptyRow
             icon={ShieldCheck}
-            title="No learners match these filters"
-            description="Adjust package, payment status, or payment source filters."
+            title="No LMS checkout learners match these filters"
+            description="Adjust package or payment status filters, or wait for a learner to pay via LMS Razorpay checkout."
           />
         ) : (
           <div className="overflow-x-auto">
@@ -339,6 +325,11 @@ export default function AdminPackagePaymentsPanel({ onRevenueSync }) {
                           Oblig: {row.obligationAmount !== null ? formatMoney(row.obligationAmount) : 'Not configured'}
                         </p>
                         <p className="font-semibold text-emerald-700">Paid: {formatMoney(row.verifiedPaidAmount)}</p>
+                        {row.allVerifiedPaidAmount > row.verifiedPaidAmount && (
+                          <p className="text-[11px] text-ink-500">
+                            All verified: {formatMoney(row.allVerifiedPaidAmount)}
+                          </p>
+                        )}
                         <p className={`text-[12px] font-semibold ${row.outstandingAmount > 0 ? 'text-[#4361EE]' : 'text-ink-400'}`}>
                           Bal: {formatMoney(row.outstandingAmount)}
                         </p>

@@ -83,7 +83,7 @@ function parseDateBounds(from, to) {
 
 /** Builds the Mongo filter for the list and the report from the same query string. */
 async function filterFrom(query) {
-  const { search, status, courseId, studentId, from, to, includeFree, paymentSource } = query;
+  const { search, status, courseId, studentId, from, to, includeFree } = query;
   const filter = {};
   const all = [];
 
@@ -93,29 +93,20 @@ async function filterFrom(query) {
   if (status && Enrollment.STATUSES.includes(status)) filter.status = status;
   if (courseId) filter.courseId = courseId;
   if (studentId) filter.studentId = studentId;
-  if (paymentSource) {
-    if (paymentSource === 'lms_razorpay') {
-      all.push({
-        $or: [
-          { paymentSource: 'lms_razorpay' },
-          {
-            paymentSource: { $in: ['', null] },
-            gateway: 'razorpay',
-            $or: [{ reference: { $regex: /^pay_/i } }, { gatewayOrderId: { $gt: '' }, confirmedBy: null }],
-          },
-        ],
-      });
-    } else if (paymentSource === 'manual_admin') {
-      all.push({
-        $or: [
-          { paymentSource: 'manual_admin' },
-          { paymentSource: { $in: ['', null] }, gateway: 'manual', amount: { $gt: 0 } },
-        ],
-      });
-    } else if (paymentSource === 'external_razorpay') {
-      all.push({ paymentSource: 'external_razorpay' });
-    }
-  }
+
+  // Enforce LMS Razorpay checkout filter across Admin Payments list and PDF report
+  all.push({
+    externalPaymentId: null,
+    method: { $ne: 'free' },
+    $or: [
+      { paymentSource: 'lms_razorpay' },
+      {
+        paymentSource: { $in: ['', null] },
+        gateway: 'razorpay',
+        $or: [{ reference: { $regex: /^pay_/i } }, { gatewayOrderId: { $gt: '' }, confirmedBy: null }],
+      },
+    ],
+  });
 
   const range = parseDateBounds(from, to);
   if (Object.keys(range).length) {
@@ -178,12 +169,12 @@ function summarise(rows) {
   return summary;
 }
 
-/** GET /api/admin/payments?search=&status=&courseId=&studentId=&from=&to=&includeFree=&paymentSource= */
+/** GET /api/admin/payments?search=&status=&courseId=&studentId=&from=&to=&includeFree= */
 async function listPayments(req, res, next) {
   try {
     const [rows, revenueBreakdown] = await Promise.all([
       findTransactions(req.query),
-      computeSourceSeparatedRevenue(),
+      computeSourceSeparatedRevenue({ lmsCheckoutOnly: true }),
     ]);
 
     const studentIds = rows.map((r) => r.studentId?._id).filter(Boolean);
@@ -251,7 +242,7 @@ async function downloadReport(req, res, next) {
     if (req.query.search) filters.push(`Search: "${req.query.search}"`);
 
     doc.fill(ink).font('Helvetica').fontSize(9);
-    doc.text(filters.length ? filters.join('   ·   ') : 'All transactions', 36, 86, { width: pageWidth });
+    doc.text(filters.length ? filters.join('   ·   ') : 'LMS Razorpay checkout transactions', 36, 86, { width: pageWidth });
 
     const tiles = [
       ['Transactions', String(summary.count)],
@@ -985,13 +976,13 @@ async function razorpayWebhook(req, res, next) {
   }
 }
 
-/** GET /api/admin/payments/package-management?packageFilter=&paymentFilter=&sourceFilter=&search= */
+/** GET /api/admin/payments/package-management?packageFilter=&paymentFilter=&search= */
 async function getPackageManagement(req, res, next) {
   try {
-    const { packageFilter = 'all', paymentFilter = 'all', sourceFilter = 'all', search = '' } = req.query;
+    const { packageFilter = 'all', paymentFilter = 'all', search = '' } = req.query;
     const [revenue, pkgData] = await Promise.all([
-      computeSourceSeparatedRevenue(),
-      getPackageLearnerPaymentSummaries({ packageFilter, paymentFilter, sourceFilter, search }),
+      computeSourceSeparatedRevenue({ lmsCheckoutOnly: true }),
+      getPackageLearnerPaymentSummaries({ packageFilter, paymentFilter, search, lmsCheckoutOnly: true }),
     ]);
     res.json({ revenue, ...pkgData });
   } catch (err) {
@@ -1003,8 +994,8 @@ async function getPackageManagement(req, res, next) {
 async function getRevenueReport(_req, res, next) {
   try {
     const [revenue, pkgData] = await Promise.all([
-      computeSourceSeparatedRevenue(),
-      getPackageLearnerPaymentSummaries(),
+      computeSourceSeparatedRevenue({ lmsCheckoutOnly: true }),
+      getPackageLearnerPaymentSummaries({ lmsCheckoutOnly: true }),
     ]);
     res.json({ revenue, packageCounts: pkgData.packageCounts });
   } catch (err) {

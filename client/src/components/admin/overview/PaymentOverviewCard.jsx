@@ -20,7 +20,7 @@ export default function PaymentOverviewCard({ payments = {}, comparisons = {} })
           </span>
           <div>
             <h2 className="text-[15px] font-semibold text-[#101827]">Payment Overview</h2>
-            <p className="mt-0.5 text-[12px] text-slate-500">Collections &amp; checkout status</p>
+            <p className="mt-0.5 text-[12px] text-slate-500">LMS Razorpay checkout collections &amp; status</p>
           </div>
         </div>
         <Link to="/admin/payments" className="text-[12.5px] font-semibold text-[#4361EE] hover:text-[#3451D1]">
@@ -93,10 +93,10 @@ export default function PaymentOverviewCard({ payments = {}, comparisons = {} })
         </Link>
       </div>
 
-      {/* Compact Source Split */}
+      {/* Compact Checkout Scope Note */}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#F1F5F9] pt-2.5 text-[11px] text-slate-500 tabular-nums">
-        <span>LMS Rzp: {formatMoney(payments.lmsRazorpayRevenue || 0)}</span>
-        <span>External Rzp: {formatMoney(payments.externalRazorpayRevenue || 0)}</span>
+        <span>LMS Razorpay Verified: {formatMoney(payments.lmsRazorpayRevenue ?? payments.successfulAmount ?? 0)}</span>
+        <span>{payments.lmsRazorpayCount ?? payments.successfulCount ?? 0} verified checkout(s)</span>
       </div>
     </section>
   );
