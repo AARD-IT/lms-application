@@ -9,7 +9,11 @@ const Submission = require('../models/Submission');
 const User = require('../models/User');
 const { classifyLearnersEnrolment } = require('../services/enrolmentService');
 const lessonProgress = require('../services/lessonProgressService');
-const { computeSourceSeparatedRevenue } = require('../services/packagePaymentService');
+const {
+  computeSourceSeparatedRevenue,
+  computeStrictVerifiedCollectionsSummary,
+} = require('../services/packagePaymentService');
+const { getKolkataMonthBounds } = require('../utils/istDates');
 
 /**
  * Read-only admin views: the overview dashboard, the activity log and the
@@ -137,6 +141,7 @@ function buildTrendWindow(totalDays, bucketDays, learnerSeries, courseEnrolmentP
 async function getOverview(req, res, next) {
   try {
     const now = new Date();
+    const istBounds = getKolkataMonthBounds(now);
     const monthStart = new Date(now);
     monthStart.setDate(1);
     monthStart.setHours(0, 0, 0, 0);
@@ -162,6 +167,7 @@ async function getOverview(req, res, next) {
       enrolmentData,
       revenueBreakdown,
       prevMonthRevenueLookup,
+      strictCollections,
       allLessons,
       allProgressRows,
       allPackages,
@@ -186,9 +192,20 @@ async function getOverview(req, res, next) {
       User.find(learnerFilter).sort({ createdAt: -1 }).limit(6),
       // The activity log is Super-Admin-only, so its preview is too.
       req.user.staffRole() === 'super_admin' ? ActivityLog.find().sort({ createdAt: -1 }).limit(8) : [],
-      classifyLearnersEnrolment({ monthStart, includePerLearner: true, includeDashboardSeries: true }),
+      classifyLearnersEnrolment({
+        monthStart,
+        includePerLearner: true,
+        includeDashboardSeries: true,
+        includeStrictKpiMonthly: true,
+        strictThisMonthStart: istBounds.thisMonthStart,
+        strictPrevMonthStart: istBounds.prevMonthStart,
+      }),
       computeSourceSeparatedRevenue({ monthStart }),
       computeSourceSeparatedRevenue({ monthStart: prevMonthStart }),
+      computeStrictVerifiedCollectionsSummary({
+        thisMonthStart: istBounds.thisMonthStart,
+        prevMonthStart: istBounds.prevMonthStart,
+      }),
       Lesson.find().select('_id courseId duration').lean(),
       Progress.find().select('studentId lessonId courseId percent completed watchedSeconds duration').lean(),
       Package.find().select('name identifier tier price').sort({ tier: 1, price: 1 }).lean(),
@@ -429,6 +446,36 @@ async function getOverview(req, res, next) {
         monthBySource: revenueBreakdown.monthBySource,
       },
       comparisons,
+      kpiMonthly: {
+        timezone: 'Asia/Kolkata',
+        thisMonthStart: istBounds.thisMonthStart.toISOString(),
+        prevMonthStart: istBounds.prevMonthStart.toISOString(),
+        registered: enrolmentData.strictKpiMonthly?.registered || {
+          total: enrolmentData.registeredTotal ?? learners,
+          thisMonth: 0,
+          lastMonth: 0,
+          missingDateCount: 0,
+        },
+        enrolled: enrolmentData.strictKpiMonthly?.enrolled || {
+          total: enrolmentData.totalLearners ?? 0,
+          thisMonth: 0,
+          lastMonth: 0,
+          missingDateCount: 0,
+        },
+        activated: enrolmentData.strictKpiMonthly?.activated || {
+          total: enrolmentData.activatedLearners ?? 0,
+          thisMonth: 0,
+          lastMonth: 0,
+          missingDateCount: 0,
+        },
+        pendingActivation: enrolmentData.strictKpiMonthly?.pendingActivation || {
+          total: enrolmentData.pendingActivationLearners ?? 0,
+          fromThisMonth: 0,
+          older: 0,
+          missingDateCount: 0,
+        },
+        collections: strictCollections,
+      },
       trends,
       learnerStatusBreakdown,
       programBreakdown,

@@ -2,7 +2,6 @@ import { Link } from 'react-router-dom';
 import {
   ArrowDownRight,
   ArrowUpRight,
-  BookOpen,
   Clock,
   IndianRupee,
   ShieldCheck,
@@ -11,14 +10,24 @@ import {
 } from 'lucide-react';
 import { formatMoney } from '../ui.jsx';
 
-function ComparisonPill({ pct, fallbackText }) {
-  if (pct === null || pct === undefined || Number.isNaN(pct)) {
-    return fallbackText ? (
-      <span className="inline-flex items-center rounded-full bg-[#F1F5F9] px-2 py-0.5 text-[11px] font-medium text-[#1E293B]">
-        {fallbackText}
+function MonthChangeBadge({ thisMonth, lastMonth }) {
+  const curr = Number(thisMonth || 0);
+  const prev = Number(lastMonth || 0);
+
+  if (prev <= 0) {
+    const isNew = curr > 0;
+    return (
+      <span
+        className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+          isNew ? 'bg-[#06B6D4]/12 text-[#0E7490]' : 'bg-[#F1F5F9] text-[#475569]'
+        }`}
+      >
+        {isNew ? 'New' : 'No change'}
       </span>
-    ) : null;
+    );
   }
+
+  const pct = Math.round(((curr - prev) / prev) * 1000) / 10;
   const positive = pct >= 0;
   return (
     <span
@@ -38,95 +47,89 @@ function ComparisonPill({ pct, fallbackText }) {
 }
 
 /**
- * Six headline KPI cards arranged in one row on xl desktop screens, strictly using
- * Analytics Avenue's palette (#101827, #1E293B, #4361EE, #7C3AED, #06B6D4, #FFFFFF, #F1F5F9).
+ * Five headline KPI cards arranged in one equal-width row on xl desktop screens,
+ * using Asia/Kolkata calendar-month counts and wrapping cleanly on smaller viewports.
  */
-export default function KpiCardRow({ data, isSuperAdmin }) {
+export default function KpiCardRow({ data }) {
   const learners = data?.learners || {};
   const enrolments = data?.enrolments || {};
   const payments = data?.payments || {};
-  const comparisons = data?.comparisons || {};
+  const kpi = data?.kpiMonthly || {};
 
-  const enrolledCount = enrolments.totalLearners ?? learners.enrolled ?? 0;
-  const activatedCount = enrolments.activatedLearners ?? 0;
-  const pendingActivationCount = enrolments.pendingActivationLearners ?? 0;
+  const registeredTotal = learners.total ?? 0;
+  const enrolledTotal = enrolments.totalLearners ?? learners.enrolled ?? 0;
+  const activatedTotal = enrolments.activatedLearners ?? 0;
+  const pendingActivationTotal = enrolments.pendingActivationLearners ?? 0;
+  const verifiedCollectionsTotal = payments.successfulAmount || 0;
 
-  const activatedShare =
-    enrolledCount > 0 ? `${Math.round((activatedCount / enrolledCount) * 100)}% of enrolled` : '0% of enrolled';
-  const pendingShare =
-    enrolledCount > 0 ? `${Math.round((pendingActivationCount / enrolledCount) * 100)}% of enrolled` : '0% of enrolled';
+  const reg = kpi.registered || { thisMonth: 0, lastMonth: 0 };
+  const enr = kpi.enrolled || { thisMonth: 0, lastMonth: 0 };
+  const act = kpi.activated || { thisMonth: 0, lastMonth: 0 };
+  const pend = kpi.pendingActivation || { fromThisMonth: 0, older: 0 };
+  const col = kpi.collections || { thisMonthAmount: 0, lastMonthAmount: 0 };
 
   const cards = [
     {
       id: 'registered',
       title: 'Registered Learners',
-      value: Number(learners.total ?? 0).toLocaleString('en-IN'),
+      value: Number(registeredTotal).toLocaleString('en-IN'),
       icon: Users,
       iconBg: 'bg-[#4361EE]/10 text-[#4361EE]',
       accentBorder: 'hover:border-[#4361EE]/40',
-      pct: comparisons.registeredPct,
-      fallback: `${learners.newThisMonth ?? 0} this mo`,
-      desc: `${enrolledCount} enrolled · ${learners.notEnrolled ?? 0} not enrolled`,
+      showBadge: true,
+      thisMonth: reg.thisMonth ?? 0,
+      lastMonth: reg.lastMonth ?? 0,
+      desc: `This month: ${Number(reg.thisMonth ?? 0).toLocaleString('en-IN')} | Last month: ${Number(reg.lastMonth ?? 0).toLocaleString('en-IN')}`,
       to: '/admin/learners?view=registered',
     },
     {
       id: 'enrolled',
       title: 'Enrolled Learners',
-      value: Number(enrolledCount).toLocaleString('en-IN'),
+      value: Number(enrolledTotal).toLocaleString('en-IN'),
       icon: UserCheck,
       iconBg: 'bg-[#7C3AED]/10 text-[#7C3AED]',
       accentBorder: 'hover:border-[#7C3AED]/40',
-      pct: comparisons.enrolledPct,
-      fallback: `${enrolments.newLearnersThisMonth ?? 0} this mo`,
-      desc: `${enrolments.newLearnersThisMonth ?? 0} new enrolments this month`,
+      showBadge: true,
+      thisMonth: enr.thisMonth ?? 0,
+      lastMonth: enr.lastMonth ?? 0,
+      desc: `This month: ${Number(enr.thisMonth ?? 0).toLocaleString('en-IN')} | Last month: ${Number(enr.lastMonth ?? 0).toLocaleString('en-IN')}`,
       to: '/admin/learners?enrolment=enrolled',
     },
     {
       id: 'activated',
       title: 'Activated Learners',
-      value: Number(activatedCount).toLocaleString('en-IN'),
+      value: Number(activatedTotal).toLocaleString('en-IN'),
       icon: ShieldCheck,
       iconBg: 'bg-[#06B6D4]/12 text-[#0891B2]',
       accentBorder: 'hover:border-[#06B6D4]/40',
-      pct: comparisons.activatedPct,
-      fallback: activatedShare,
-      desc: `${activatedShare} with live LMS access`,
+      showBadge: true,
+      thisMonth: act.thisMonth ?? 0,
+      lastMonth: act.lastMonth ?? 0,
+      desc: `This month: ${Number(act.thisMonth ?? 0).toLocaleString('en-IN')} | Last month: ${Number(act.lastMonth ?? 0).toLocaleString('en-IN')}`,
       to: '/admin/learners?enrolment=activated',
     },
     {
       id: 'pending-activation',
       title: 'Pending Activation',
-      value: Number(pendingActivationCount).toLocaleString('en-IN'),
+      value: Number(pendingActivationTotal).toLocaleString('en-IN'),
       icon: Clock,
       iconBg: 'bg-[#1E293B]/10 text-[#1E293B]',
       accentBorder: 'hover:border-[#1E293B]/35',
-      pct: null,
-      fallback: pendingShare,
-      desc: 'Confirmed enrolment awaiting PIN',
+      showBadge: false,
+      desc: `From this month: ${Number(pend.fromThisMonth ?? 0).toLocaleString('en-IN')} | Older: ${Number(pend.older ?? 0).toLocaleString('en-IN')}`,
       to: '/admin/learners?enrolment=pending_activation',
-    },
-    {
-      id: 'course-enrollments',
-      title: 'Course Enrollments',
-      value: Number(enrolments.totalCourseEnrolments ?? 0).toLocaleString('en-IN'),
-      icon: BookOpen,
-      iconBg: 'bg-[#4361EE]/10 text-[#4361EE]',
-      accentBorder: 'hover:border-[#4361EE]/40',
-      pct: comparisons.courseEnrolmentsPct,
-      fallback: `${enrolments.monthCourseEnrolments ?? 0} this mo`,
-      desc: `${enrolments.monthCourseEnrolments ?? 0} course seats added this month`,
-      to: isSuperAdmin ? '/admin/courses' : '/admin/learners?enrolment=enrolled',
     },
     {
       id: 'collections',
       title: 'Total Verified Collections',
-      value: formatMoney(payments.successfulAmount || 0),
+      value: formatMoney(verifiedCollectionsTotal),
       icon: IndianRupee,
       iconBg: 'bg-[#101827] text-white',
       accentBorder: 'hover:border-[#4361EE]/45',
-      pct: comparisons.collectionsPct,
-      fallback: `${payments.successfulCount ?? 0} verified`,
-      desc: `${formatMoney(payments.monthAmount || 0)} collected this month`,
+      showBadge: true,
+      thisMonth: col.thisMonthAmount ?? 0,
+      lastMonth: col.lastMonthAmount ?? 0,
+      desc: `This month: ${formatMoney(col.thisMonthAmount || 0)} | Last month: ${formatMoney(col.lastMonthAmount || 0)}`,
       to: '/admin/payments',
     },
   ];
@@ -134,7 +137,7 @@ export default function KpiCardRow({ data, isSuperAdmin }) {
   return (
     <section
       aria-label="Key performance metrics"
-      className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6"
+      className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5"
     >
       {cards.map((card) => {
         const Icon = card.icon;
@@ -150,7 +153,9 @@ export default function KpiCardRow({ data, isSuperAdmin }) {
                 <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl ${card.iconBg}`}>
                   <Icon className="h-[18px] w-[18px]" aria-hidden="true" />
                 </span>
-                <ComparisonPill pct={card.pct} fallbackText={card.fallback} />
+                {card.showBadge && (
+                  <MonthChangeBadge thisMonth={card.thisMonth} lastMonth={card.lastMonth} />
+                )}
               </div>
 
               <p className="mt-3 text-[12.5px] font-medium text-[#1E293B]/75">{card.title}</p>
@@ -159,7 +164,7 @@ export default function KpiCardRow({ data, isSuperAdmin }) {
               </p>
             </div>
 
-            <p className="mt-2.5 truncate border-t border-[#F1F5F9] pt-2 text-[11px] font-medium text-slate-500">
+            <p className="mt-2.5 border-t border-[#F1F5F9] pt-2 text-[11px] font-medium leading-snug text-slate-500 whitespace-normal break-words">
               {card.desc}
             </p>
           </Link>

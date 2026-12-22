@@ -1005,6 +1005,95 @@ async function getLearnerDashboardPaymentSummary(studentOrId) {
   };
 }
 
+/**
+ * Dedicated KPI-card helper computing overall verified collections alongside strict
+ * calendar-month totals (without estimating missing confirmation dates via createdAt/updatedAt).
+ * Leaves computeSourceSeparatedRevenue completely untouched for existing reports/charts.
+ */
+async function computeStrictVerifiedCollectionsSummary({ thisMonthStart, prevMonthStart }) {
+  const [enrollments, installments, externalPayments] = await Promise.all([
+    Enrollment.find({
+      $or: [{ amount: { $gt: 0 } }, { paidAmount: { $gt: 0 } }, { status: 'pending' }, { status: 'refunded' }],
+    })
+      .select('studentId status amount paidAmount gateway method paymentSource confirmedAt externalPaymentId')
+      .lean(),
+    PaymentInstallment.find()
+      .select('enrollmentId status amount paidAmount gateway paymentSource confirmedAt')
+      .lean(),
+    ExternalPaymentVerification.find({ status: 'verified' })
+      .select('amountReceived verifiedAt')
+      .lean(),
+  ]);
+
+  const installmentsByEnrollment = new Map();
+  for (const inst of installments) {
+    const eid = String(inst.enrollmentId);
+    if (!installmentsByEnrollment.has(eid)) installmentsByEnrollment.set(eid, []);
+    installmentsByEnrollment.get(eid).push(inst);
+  }
+
+  let totalAmount = 0;
+  let thisMonthAmount = 0;
+  let lastMonthAmount = 0;
+  let missingDateCount = 0;
+
+  const creditStrict = (source, amt, confirmedDate) => {
+    if (amt <= 0 || source === PAYMENT_SOURCES.FREE_COUPON) return;
+    totalAmount += amt;
+    if (!confirmedDate) {
+      missingDateCount += 1;
+      return;
+    }
+    const ts = new Date(confirmedDate);
+    if (Number.isNaN(ts.getTime())) {
+      missingDateCount += 1;
+      return;
+    }
+    if (ts >= thisMonthStart) thisMonthAmount += amt;
+    else if (ts >= prevMonthStart) lastMonthAmount += amt;
+  };
+
+  for (const ext of externalPayments) {
+    const amt = Math.max(0, Number(ext.amountReceived || 0));
+    creditStrict(PAYMENT_SOURCES.EXTERNAL_RAZORPAY, amt, ext.verifiedAt);
+  }
+
+  for (const enr of enrollments) {
+    if (enr.externalPaymentId || enr.status === 'refunded' || enr.status === 'failed' || enr.status === 'cancelled') {
+      continue;
+    }
+    const childInsts = installmentsByEnrollment.get(String(enr._id)) || [];
+    if (childInsts.length > 0) {
+      for (const inst of childInsts) {
+        if (inst.status === 'cancelled') continue;
+        const instPaid = inst.status === 'completed' ? Number(inst.amount || 0) : Number(inst.paidAmount || 0);
+        if (instPaid > 0) {
+          creditStrict(classifyPaymentSource(inst, 'installment'), instPaid, inst.confirmedAt);
+        }
+      }
+      continue;
+    }
+
+    if (enr.status === 'completed') {
+      const paid = Math.max(0, Number(enr.amount || 0));
+      creditStrict(classifyPaymentSource(enr, 'enrollment'), paid, enr.confirmedAt);
+    } else if (enr.status === 'pending') {
+      const paid = Math.max(0, Number(enr.paidAmount || 0));
+      if (paid > 0) {
+        // Pending partial enrollments have no dedicated confirmation date (never estimate using updatedAt)
+        creditStrict(classifyPaymentSource(enr, 'enrollment'), paid, enr.confirmedAt || null);
+      }
+    }
+  }
+
+  return {
+    totalAmount,
+    thisMonthAmount,
+    lastMonthAmount,
+    missingDateCount,
+  };
+}
+
 module.exports = {
   PAYMENT_SOURCES,
   PAYMENT_SOURCE_LABELS,
@@ -1013,6 +1102,7 @@ module.exports = {
   determineLearnerPackageTier,
   tierDisplayLabel,
   computeSourceSeparatedRevenue,
+  computeStrictVerifiedCollectionsSummary,
   getPackageLearnerPaymentSummaries,
   sendPackageUpgradeCampaign,
   executePackageUpgrade,

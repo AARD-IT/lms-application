@@ -769,6 +769,9 @@ async function classifyLearnersEnrolment({
   monthStart = null,
   includePerLearner = true,
   includeDashboardSeries = false,
+  includeStrictKpiMonthly = false,
+  strictThisMonthStart = null,
+  strictPrevMonthStart = null,
 } = {}) {
   const now = new Date();
   const resolvedMonthStart =
@@ -779,6 +782,14 @@ async function classifyLearnersEnrolment({
       d.setHours(0, 0, 0, 0);
       return d;
     })();
+  const kpiThisMonthStart = strictThisMonthStart ? new Date(strictThisMonthStart) : resolvedMonthStart;
+  const kpiPrevMonthStart = strictPrevMonthStart
+    ? new Date(strictPrevMonthStart)
+    : (() => {
+        const d = new Date(kpiThisMonthStart);
+        d.setMonth(d.getMonth() - 1);
+        return d;
+      })();
 
   const learnerFilter = { role: { $ne: 'admin' }, status: { $ne: 'deleted' } };
   const [resolvedLearners, courses, grants, enrollments, activations, entitlements] = await Promise.all([
@@ -818,7 +829,17 @@ async function classifyLearnersEnrolment({
   const enrolledByCourseMap = new Map();
   const learnerEarliestAt = new Map();
   const learnerActivatedAt = new Map();
+  const strictEnrolledAt = new Map();
+  const strictActivatedAt = new Map();
   const learnerMetaMap = new Map();
+
+  const recordStrictDate = (map, sid, rawTs) => {
+    if (!includeStrictKpiMonthly || !sid || !rawTs) return;
+    const d = rawTs instanceof Date ? rawTs : new Date(rawTs);
+    if (Number.isNaN(d.getTime())) return;
+    const prev = map.get(sid);
+    if (!prev || d < prev) map.set(sid, d);
+  };
 
   const ensureMeta = (sid) => {
     if (!learnerMetaMap.has(sid)) {
@@ -924,6 +945,8 @@ async function classifyLearnersEnrolment({
         : 'Payment';
     const ts = ent.grantedAt || ent.createdAt;
     addProgramInfo(sid, { programName: pkgLabel, source: srcLabel, timestamp: ts, grantsLiveAccess: true });
+    recordStrictDate(strictEnrolledAt, sid, ent.grantedAt);
+    recordStrictDate(strictActivatedAt, sid, ent.grantedAt);
 
     for (const cid of ent.courseIds || []) {
       recordCoursePair(sid, cid, ts);
@@ -956,6 +979,10 @@ async function classifyLearnersEnrolment({
       timestamp: ts,
       grantsLiveAccess: pinIsActive,
     });
+    recordStrictDate(strictEnrolledAt, sid, act.paymentVerifiedAt || act.activatedAt);
+    if (pinIsActive) {
+      recordStrictDate(strictActivatedAt, sid, act.activatedAt);
+    }
 
     if (Array.isArray(act.authorizedCourses)) {
       for (const cid of act.authorizedCourses) {
@@ -972,6 +999,8 @@ async function classifyLearnersEnrolment({
     const pkgLabel =
       e.packageName || e.programSnapshot?.programName || cTitle || e.packageIdentifier || 'Course Enrolment';
     addProgramInfo(sid, { programName: pkgLabel, source: 'Payment', timestamp: ts, grantsLiveAccess: true });
+    recordStrictDate(strictEnrolledAt, sid, e.confirmedAt);
+    recordStrictDate(strictActivatedAt, sid, e.confirmedAt);
 
     if (e.courseId) {
       recordCoursePair(sid, e.courseId, ts);
@@ -1022,6 +1051,11 @@ async function classifyLearnersEnrolment({
       timestamp: g.createdAt,
       grantsLiveAccess: true,
     });
+    // CourseAccess has createdAt as its direct grant creation date for non-payment/coupon direct grants
+    if (!['payment', 'razorpay', 'coupon', 'package'].includes(String(g.source || '').toLowerCase())) {
+      recordStrictDate(strictEnrolledAt, sid, g.createdAt);
+      recordStrictDate(strictActivatedAt, sid, g.createdAt);
+    }
     recordCoursePair(sid, g.courseId, g.createdAt);
   }
 
@@ -1034,6 +1068,8 @@ async function classifyLearnersEnrolment({
       timestamp: u.fullAccessGrantedAt || u.createdAt,
       grantsLiveAccess: true,
     });
+    recordStrictDate(strictEnrolledAt, sid, u.fullAccessGrantedAt);
+    recordStrictDate(strictActivatedAt, sid, u.fullAccessGrantedAt);
     for (const cid of publishedCourseIds) {
       recordCoursePair(sid, cid, u.fullAccessGrantedAt || u.createdAt);
     }
@@ -1210,6 +1246,67 @@ async function classifyLearnersEnrolment({
     dashboardSeries = { learnerSeries, courseEnrolmentPairs };
   }
 
+  let strictKpiMonthly = null;
+  if (includeStrictKpiMonthly) {
+    const regCounts = { total: registeredTotal, thisMonth: 0, lastMonth: 0, missingDateCount: 0 };
+    const enrCounts = { total: enrolledTotal, thisMonth: 0, lastMonth: 0, missingDateCount: 0 };
+    const actCounts = { total: activatedLearners, thisMonth: 0, lastMonth: 0, missingDateCount: 0 };
+    const pendCounts = { total: pendingActivationLearners, fromThisMonth: 0, older: 0, missingDateCount: 0 };
+
+    for (const u of resolvedLearners) {
+      const sid = String(u._id);
+      if (!u.createdAt) {
+        regCounts.missingDateCount += 1;
+      } else {
+        const regTs = new Date(u.createdAt);
+        if (regTs >= kpiThisMonthStart) regCounts.thisMonth += 1;
+        else if (regTs >= kpiPrevMonthStart) regCounts.lastMonth += 1;
+      }
+
+      const meta = learnerMetaMap.get(sid);
+      const isProgramEnrolled = Boolean(meta?.isProgramEnrolled);
+      if (!isProgramEnrolled) continue;
+
+      const sEnrAt = strictEnrolledAt.get(sid) || null;
+      if (!sEnrAt) {
+        enrCounts.missingDateCount += 1;
+      } else if (sEnrAt >= kpiThisMonthStart) {
+        enrCounts.thisMonth += 1;
+      } else if (sEnrAt >= kpiPrevMonthStart) {
+        enrCounts.lastMonth += 1;
+      }
+
+      const isSuspended = u.status === 'suspended';
+      if (isSuspended) continue;
+
+      if (meta?.hasLiveAccess) {
+        const sActAt = strictActivatedAt.get(sid) || null;
+        if (!sActAt) {
+          actCounts.missingDateCount += 1;
+        } else if (sActAt >= kpiThisMonthStart) {
+          actCounts.thisMonth += 1;
+        } else if (sActAt >= kpiPrevMonthStart) {
+          actCounts.lastMonth += 1;
+        }
+      } else {
+        if (!sEnrAt) {
+          pendCounts.missingDateCount += 1;
+        } else if (sEnrAt >= kpiThisMonthStart) {
+          pendCounts.fromThisMonth += 1;
+        } else {
+          pendCounts.older += 1;
+        }
+      }
+    }
+
+    strictKpiMonthly = {
+      registered: regCounts,
+      enrolled: enrCounts,
+      activated: actCounts,
+      pendingActivation: pendCounts,
+    };
+  }
+
   return {
     registeredTotal,
     enrolledTotal,
@@ -1223,6 +1320,7 @@ async function classifyLearnersEnrolment({
     monthCourseEnrolments,
     activatedLearners,
     pendingActivationLearners,
+    strictKpiMonthly,
     enrolledByCourse: new Map(
       Array.from(enrolledByCourseMap.entries()).map(([cid, set]) => [cid, set.size])
     ),
