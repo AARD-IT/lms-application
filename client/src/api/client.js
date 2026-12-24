@@ -484,6 +484,10 @@ export const getEnquiryOptions = () => api.get('/enquiries/options').then((r) =>
 
 // --- admin: resources -------------------------------------------------------
 export const getAllResources = () => api.get('/admin/resources').then((r) => r.data);
+export const getCourseResourceTopics = (courseId) =>
+  api.get(`/admin/courses/${courseId}/resources/topics`).then((r) => r.data);
+export const saveCourseResourceTopics = (courseId, payload) =>
+  api.put(`/admin/courses/${courseId}/resources/topics`, payload).then((r) => r.data);
 export const addResource = (payload) => api.post('/admin/resources', payload).then((r) => r.data);
 export const updateResource = (resourceId, payload) =>
   api.put(`/admin/resources/${resourceId}`, payload).then((r) => r.data);

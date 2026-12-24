@@ -302,6 +302,8 @@ router.post('/enquiries', optionalAuth, enquiryController.create);
 router.post('/consultations', optionalAuth, enquiryController.createConsultation);
 
 // --- admin resources ---
+router.get('/admin/courses/:courseId/resources/topics', ...staff, adminController.getCourseResourceTopics);
+router.put('/admin/courses/:courseId/resources/topics', ...superAdmin, adminController.saveCourseResourceTopics);
 router.get('/admin/resources', ...staff, resourceController.listAll);
 router.post('/admin/resources', ...superAdmin, adminController.addResource);
 router.put('/admin/resources/:id', ...superAdmin, adminController.updateResource);

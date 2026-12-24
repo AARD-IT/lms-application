@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Captions,
   Check,
   Loader2,
   Maximize,
@@ -16,6 +17,7 @@ import { mergeWatchedRanges } from '../utils/course.js';
 
 const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const PLAYBACK_SPEED_KEY = 'lms.video.playbackRate';
+const EMPTY_TRACKS = [];
 
 function readSessionPlaybackRate() {
   try {
@@ -104,6 +106,9 @@ export default function VideoPlayer({
   src,
   poster,
   startAt = 0,
+  restartToken = 0,
+  requirePlayBeforeSave = false,
+  tracks = EMPTY_TRACKS,
   watermark,
   onProgress,
   onEnded,
@@ -116,12 +121,17 @@ export default function VideoPlayer({
   const resumeApplied = useRef(false);
   const seekingInitGuard = useRef(false);
   const isSeekingRef = useRef(false);
+  const hasPlayedRef = useRef(false);
+  const userSeekedRef = useRef(false);
+  const startAtRef = useRef(startAt);
+  const requirePlayRef = useRef(requirePlayBeforeSave);
   const sessionRangesRef = useRef([]);
   const activeSegmentRef = useRef(null);
   const lastTickTimeRef = useRef(null);
   const lastTickWallRef = useRef(null);
   const onProgressRef = useRef(onProgress);
   const lessonIdRef = useRef(lessonId);
+  const lastRestartTokenRef = useRef(restartToken);
 
   useEffect(() => {
     onProgressRef.current = onProgress;
@@ -130,6 +140,14 @@ export default function VideoPlayer({
   useEffect(() => {
     lessonIdRef.current = lessonId;
   }, [lessonId]);
+
+  useEffect(() => {
+    startAtRef.current = startAt;
+  }, [startAt]);
+
+  useEffect(() => {
+    requirePlayRef.current = requirePlayBeforeSave;
+  }, [requirePlayBeforeSave]);
 
   const commitActiveSegment = useCallback(() => {
     const seg = activeSegmentRef.current;
@@ -156,21 +174,36 @@ export default function VideoPlayer({
     return sessionRangesRef.current;
   }, []);
 
+  const canPersistPosition = useCallback((video) => {
+    if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return false;
+    if (!resumeApplied.current || seekingInitGuard.current) return false;
+    if (requirePlayRef.current && !hasPlayedRef.current) return false;
+    if (startAtRef.current > 0 && video.currentTime === 0 && !userSeekedRef.current) return false;
+    return true;
+  }, []);
+
   /**
-   * Report what was watched when the learner switches tab, closes the page,
-   * or leaves the lesson (Next, curriculum link, Back), so the latest
-   * seconds since the periodic save are never lost.
+   * Report what was watched and current playback position when the learner switches
+   * tab, closes the page, or leaves the lesson, while refusing to save 0:00 before
+   * resume completes or attributing late flushes to a newer lesson.
    */
   useEffect(() => {
+    const boundLessonId = lessonId;
     const flush = (keepalive = false) => {
       const video = videoRef.current;
-      if (!video || !Number.isFinite(video.duration) || !video.duration) return;
+      if (!canPersistPosition(video)) return;
       commitActiveSegment();
       const spans = collectPlayedRanges(video);
-      if (!spans.length) return;
+      const isUntouchedAtResume =
+        spans.length === 0 &&
+        !hasPlayedRef.current &&
+        !userSeekedRef.current &&
+        Math.abs(video.currentTime - startAtRef.current) < 0.5;
+      if (isUntouchedAtResume) return;
+
       onProgressRef.current?.(video.currentTime, video.duration, true, spans, {
         keepalive,
-        lessonId: lessonIdRef.current,
+        lessonId: boundLessonId,
       });
     };
     const onVisibility = () => {
@@ -184,7 +217,7 @@ export default function VideoPlayer({
       window.removeEventListener('pagehide', onPageHide);
       flush(true);
     };
-  }, [collectPlayedRanges, commitActiveSegment, src]);
+  }, [canPersistPosition, collectPlayedRanges, commitActiveSegment, lessonId, src]);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isWaiting, setIsWaiting] = useState(true);
@@ -197,23 +230,85 @@ export default function VideoPlayer({
   const [showControls, setShowControls] = useState(true);
   const [playbackRate, setPlaybackRate] = useState(readSessionPlaybackRate);
   const [speedOpen, setSpeedOpen] = useState(false);
+  const [hasCaptions, setHasCaptions] = useState(false);
+  const [captionsEnabled, setCaptionsEnabled] = useState(false);
   const [error, setError] = useState(null);
 
-  // A new lesson means a new stream — reset the resume guard and session watched buffer while preserving speed.
+  const syncCaptionTracks = useCallback((video) => {
+    const list = video?.textTracks;
+    const count = list ? list.length : 0;
+    setHasCaptions(count > 0);
+    if (count === 0) {
+      setCaptionsEnabled(false);
+      return;
+    }
+    let anyShowing = false;
+    for (let i = 0; i < count; i += 1) {
+      if (list[i].mode === 'showing') anyShowing = true;
+    }
+    setCaptionsEnabled(anyShowing);
+  }, []);
+
+  // A new lesson means a new stream — reset guards and session buffer while preserving speed.
   useEffect(() => {
     resumeApplied.current = false;
     seekingInitGuard.current = false;
     isSeekingRef.current = false;
+    hasPlayedRef.current = false;
+    userSeekedRef.current = false;
     sessionRangesRef.current = [];
     activeSegmentRef.current = null;
     lastTickTimeRef.current = null;
     lastTickWallRef.current = null;
     setSpeedOpen(false);
+    setHasCaptions(false);
+    setCaptionsEnabled(false);
     setError(null);
     setIsWaiting(true);
     setCurrent(0);
     setDuration(0);
-  }, [src]);
+  }, [src, lessonId]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const list = video?.textTracks;
+    if (!video || !list) return undefined;
+    const update = () => syncCaptionTracks(video);
+    update();
+    list.addEventListener?.('addtrack', update);
+    list.addEventListener?.('removetrack', update);
+    list.addEventListener?.('change', update);
+    return () => {
+      list.removeEventListener?.('addtrack', update);
+      list.removeEventListener?.('removetrack', update);
+      list.removeEventListener?.('change', update);
+    };
+  }, [syncCaptionTracks, src, tracks]);
+
+  // "Start over" triggered from parent page seeks back to 0:00 and plays from start.
+  useEffect(() => {
+    if (restartToken === lastRestartTokenRef.current) return;
+    lastRestartTokenRef.current = restartToken;
+    const video = videoRef.current;
+    if (!video) return;
+
+    resumeApplied.current = true;
+    seekingInitGuard.current = false;
+    isSeekingRef.current = false;
+    userSeekedRef.current = true;
+    hasPlayedRef.current = true;
+    activeSegmentRef.current = null;
+    video.currentTime = 0;
+    setCurrent(0);
+    video.play().catch(() => {});
+
+    if (Number.isFinite(video.duration) && video.duration > 0) {
+      onProgressRef.current?.(0, video.duration, true, collectPlayedRanges(video), {
+        lessonId: lessonIdRef.current,
+        forcePositionZero: true,
+      });
+    }
+  }, [restartToken, collectPlayedRanges]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -258,6 +353,21 @@ export default function VideoPlayer({
     }
   }, []);
 
+  const toggleCaptions = useCallback(() => {
+    const video = videoRef.current;
+    const list = video?.textTracks;
+    if (!list || list.length === 0) return;
+    const nextEnabled = !captionsEnabled;
+    for (let i = 0; i < list.length; i += 1) {
+      if (nextEnabled) {
+        list[i].mode = i === 0 ? 'showing' : 'disabled';
+      } else {
+        list[i].mode = 'disabled';
+      }
+    }
+    setCaptionsEnabled(nextEnabled);
+  }, [captionsEnabled]);
+
   const togglePlay = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -268,6 +378,7 @@ export default function VideoPlayer({
   const seekBy = useCallback((delta) => {
     const video = videoRef.current;
     if (!video || !Number.isFinite(video.duration)) return;
+    userSeekedRef.current = true;
     video.currentTime = Math.min(Math.max(0, video.currentTime + delta), video.duration);
   }, []);
 
@@ -284,19 +395,23 @@ export default function VideoPlayer({
     return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
 
-  // Keyboard shortcuts, ignored while the user types in the search box.
+  // Keyboard shortcuts, ignored while typing in Notes, Reviews, search, or using browser chords.
   useEffect(() => {
     const onKey = (event) => {
-      const tag = event.target?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
 
-      if (event.code === 'Space' || event.key === 'k') {
+      const keyLower = String(event.key || '').toLowerCase();
+      if (event.code === 'Space' || keyLower === 'k') {
         event.preventDefault();
         togglePlay();
       } else if (event.key === 'ArrowRight') seekBy(10);
       else if (event.key === 'ArrowLeft') seekBy(-10);
-      else if (event.key === 'f') toggleFullscreen();
-      else if (event.key === 'm') {
+      else if (keyLower === 'f') toggleFullscreen();
+      else if (keyLower === 'c') toggleCaptions();
+      else if (keyLower === 'm') {
         const video = videoRef.current;
         if (video) {
           video.muted = !video.muted;
@@ -307,7 +422,7 @@ export default function VideoPlayer({
 
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [seekBy, togglePlay, toggleFullscreen]);
+  }, [seekBy, togglePlay, toggleFullscreen, toggleCaptions]);
 
   const revealControls = () => {
     setShowControls(true);
@@ -323,6 +438,7 @@ export default function VideoPlayer({
     const video = event.currentTarget;
     setDuration(video.duration || 0);
     setIsWaiting(false);
+    syncCaptionTracks(video);
 
     // Apply chosen session playback speed once metadata is ready.
     video.defaultPlaybackRate = playbackRate;
@@ -334,6 +450,7 @@ export default function VideoPlayer({
       seekingInitGuard.current = true;
       isSeekingRef.current = true;
       video.currentTime = startAt;
+      setCurrent(startAt);
     }
     resumeApplied.current = true;
   };
@@ -351,6 +468,7 @@ export default function VideoPlayer({
       Number.isFinite(video.duration) &&
       video.duration > 0
     ) {
+      hasPlayedRef.current = true;
       const nowWall = Date.now();
       if (lastTickTimeRef.current === null) {
         lastTickTimeRef.current = nowTime;
@@ -375,9 +493,11 @@ export default function VideoPlayer({
       }
     }
 
-    onProgress?.(nowTime, video.duration, false, collectPlayedRanges(video), {
-      lessonId: lessonIdRef.current,
-    });
+    if (canPersistPosition(video)) {
+      onProgress?.(nowTime, video.duration, false, collectPlayedRanges(video), {
+        lessonId: lessonIdRef.current,
+      });
+    }
 
     if (video.buffered.length) {
       setBuffered(video.buffered.end(video.buffered.length - 1));
@@ -403,7 +523,7 @@ export default function VideoPlayer({
     lastTickTimeRef.current = video.paused ? null : video.currentTime;
     lastTickWallRef.current = video.paused ? null : Date.now();
     const spans = collectPlayedRanges(video);
-    if (video.duration) {
+    if (canPersistPosition(video)) {
       onProgress?.(video.currentTime, video.duration, Boolean(video.paused), spans, {
         lessonId: lessonIdRef.current,
         saveOnSeek: true,
@@ -414,6 +534,7 @@ export default function VideoPlayer({
   const handleSeek = (event) => {
     const video = videoRef.current;
     if (!video) return;
+    userSeekedRef.current = true;
     video.currentTime = Number(event.target.value);
     setCurrent(video.currentTime);
   };
@@ -465,6 +586,7 @@ export default function VideoPlayer({
         onSeeking={handleSeeking}
         onSeeked={handleSeeked}
         onPlay={() => {
+          hasPlayedRef.current = true;
           const video = videoRef.current;
           if (video && video.playbackRate !== playbackRate) {
             video.defaultPlaybackRate = playbackRate;
@@ -482,15 +604,18 @@ export default function VideoPlayer({
           setShowControls(true);
           commitActiveSegment();
           const video = videoRef.current;
-          onProgress?.(video?.currentTime ?? 0, video?.duration ?? 0, true, collectPlayedRanges(video), {
-            lessonId: lessonIdRef.current,
-          });
+          if (canPersistPosition(video)) {
+            onProgress?.(video?.currentTime ?? 0, video?.duration ?? 0, true, collectPlayedRanges(video), {
+              lessonId: lessonIdRef.current,
+            });
+          }
         }}
         onWaiting={() => {
           setIsWaiting(true);
           commitActiveSegment();
         }}
         onPlaying={() => {
+          hasPlayedRef.current = true;
           setIsWaiting(false);
           isSeekingRef.current = false;
           const video = videoRef.current;
@@ -508,6 +633,7 @@ export default function VideoPlayer({
           // reaching the end by skipping ahead does not complete the lesson.
           const video = videoRef.current;
           if (video?.duration) {
+            hasPlayedRef.current = true;
             if (
               lastTickTimeRef.current !== null &&
               !isSeekingRef.current &&
@@ -532,7 +658,18 @@ export default function VideoPlayer({
             if (videoRef.current?.currentSrc && reason) setError(reason);
           });
         }}
-      />
+      >
+        {(tracks || []).map((track, idx) => (
+          <track
+            key={track.src || idx}
+            kind={track.kind || 'subtitles'}
+            src={track.src}
+            srcLang={track.srcLang || 'en'}
+            label={track.label || 'English'}
+            default={Boolean(track.default)}
+          />
+        ))}
+      </video>
 
       {/* Watermark — deliberately visible, tied to the signed-in student. */}
       {watermark && (
@@ -599,18 +736,42 @@ export default function VideoPlayer({
         </div>
 
         <div className="flex items-center gap-3 text-white">
-          <button onClick={togglePlay} className="transition hover:text-primary-300" aria-label="Play/Pause">
+          <button
+            type="button"
+            onClick={togglePlay}
+            className="rounded p-1 transition hover:text-primary-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+            aria-label={isPlaying ? 'Pause' : 'Play'}
+          >
             {isPlaying ? <Pause className="h-5 w-5" /> : <Play className="h-5 w-5" />}
           </button>
-          <button onClick={() => seekBy(-10)} className="transition hover:text-primary-300" aria-label="Back 10s">
+          <button
+            type="button"
+            onClick={() => seekBy(-10)}
+            className="inline-flex items-center gap-1 rounded p-1 transition hover:text-primary-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+            aria-label="Skip back 10 seconds"
+            title="Back 10s"
+          >
             <RotateCcw className="h-[18px] w-[18px]" />
+            <span className="hidden text-[10px] font-semibold tabular-nums sm:inline">10s</span>
           </button>
-          <button onClick={() => seekBy(10)} className="transition hover:text-primary-300" aria-label="Forward 10s">
+          <button
+            type="button"
+            onClick={() => seekBy(10)}
+            className="inline-flex items-center gap-1 rounded p-1 transition hover:text-primary-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+            aria-label="Skip forward 10 seconds"
+            title="Forward 10s"
+          >
             <RotateCw className="h-[18px] w-[18px]" />
+            <span className="hidden text-[10px] font-semibold tabular-nums sm:inline">10s</span>
           </button>
 
           <div className="group/vol flex items-center gap-2">
-            <button onClick={toggleMute} className="transition hover:text-primary-300" aria-label="Mute">
+            <button
+              type="button"
+              onClick={toggleMute}
+              className="rounded p-1 transition hover:text-primary-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+              aria-label={muted || volume === 0 ? 'Unmute' : 'Mute'}
+            >
               {muted || volume === 0 ? <VolumeX className="h-5 w-5" /> : <Volume2 className="h-5 w-5" />}
             </button>
             <input
@@ -621,15 +782,46 @@ export default function VideoPlayer({
               value={muted ? 0 : volume}
               onChange={handleVolume}
               aria-label="Volume"
-              className="player-range w-0 opacity-0 transition-all duration-200 group-hover/vol:w-20 group-hover/vol:opacity-100"
+              className="player-range w-0 opacity-0 transition-all duration-200 group-hover/vol:w-20 group-hover/vol:opacity-100 group-focus-within/vol:w-20 group-focus-within/vol:opacity-100"
             />
           </div>
 
-          <span className="text-xs tabular-nums text-white/85">
+          <span className="text-xs tabular-nums text-white/90">
             {formatDuration(current)} / {formatDuration(duration)}
           </span>
 
-          <div className="ml-auto flex items-center gap-2 sm:gap-3">
+          <div className="ml-auto flex items-center gap-2 sm:gap-2.5">
+            {/* Captions (CC) control */}
+            <div className="group/cc relative flex items-center">
+              <button
+                type="button"
+                disabled={!hasCaptions}
+                aria-disabled={!hasCaptions}
+                aria-pressed={hasCaptions ? captionsEnabled : undefined}
+                onClick={toggleCaptions}
+                title={hasCaptions ? (captionsEnabled ? 'Turn captions off (C)' : 'Turn captions on (C)') : 'No captions available'}
+                aria-label={hasCaptions ? (captionsEnabled ? 'Captions on' : 'Captions off') : 'No captions available'}
+                className={`inline-flex h-7 touch-manipulation items-center gap-1 rounded-md border px-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 ${
+                  !hasCaptions
+                    ? 'cursor-not-allowed border-white/10 bg-white/5 text-white/40'
+                    : captionsEnabled
+                    ? 'border-primary-400 bg-primary-600/30 text-primary-200'
+                    : 'border-white/15 bg-white/10 text-white hover:border-primary-400/60 hover:bg-white/20'
+                }`}
+              >
+                <Captions className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>CC</span>
+              </button>
+              {!hasCaptions && (
+                <span
+                  role="tooltip"
+                  className="pointer-events-none absolute bottom-full right-0 mb-2 whitespace-nowrap rounded-lg border border-white/15 bg-ink-900/95 px-2.5 py-1 text-[11px] font-medium text-ink-200 opacity-0 shadow-lg transition group-hover/cc:opacity-100"
+                >
+                  No captions available
+                </span>
+              )}
+            </div>
+
             <div ref={speedMenuRef} className="relative">
               <button
                 type="button"
@@ -641,7 +833,7 @@ export default function VideoPlayer({
                 aria-haspopup="menu"
                 aria-expanded={speedOpen}
                 aria-label={`Playback speed ${playbackRate}x`}
-                className="inline-flex h-7 min-w-[44px] touch-manipulation items-center justify-center rounded-md border border-white/15 bg-white/10 px-2 text-xs font-semibold tabular-nums text-white transition hover:border-primary-400/60 hover:bg-white/20"
+                className="inline-flex h-7 min-w-[44px] touch-manipulation items-center justify-center rounded-md border border-white/15 bg-white/10 px-2 text-xs font-semibold tabular-nums text-white transition hover:border-primary-400/60 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
               >
                 {playbackRate}x
               </button>
@@ -685,8 +877,8 @@ export default function VideoPlayer({
             <button
               type="button"
               onClick={toggleFullscreen}
-              className="touch-manipulation transition hover:text-primary-300"
-              aria-label="Fullscreen"
+              className="touch-manipulation rounded p-1 transition hover:text-primary-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+              aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
             >
               {fullscreen ? <Minimize className="h-5 w-5" /> : <Maximize className="h-5 w-5" />}
             </button>

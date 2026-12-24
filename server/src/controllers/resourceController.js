@@ -692,6 +692,11 @@ function serializeResource(resource, { isStaff = false, isAuthorized = false } =
     description: resource.description || '',
     type: resource.type,
     category: resource.category || 'General',
+    topicId: resource.topicId || '',
+    topicTitle: resource.topicTitle || '',
+    topicOrder: Number(resource.topicOrder || 0),
+    resourceGroup: resource.resourceGroup === 'notes' ? 'notes' : 'materials',
+    itemOrder: Number(resource.itemOrder || 0),
     isGlobal: Boolean(resource.isGlobal || !courseIdStr),
     isPlacementChecklist: isPlacementChecklistResource(resource),
     isActive: resource.isActive !== false,
@@ -1645,7 +1650,7 @@ async function listResourcesForCourse(req, res, next) {
 
     const isStaff = req.user.role === 'admin';
     const access = await courseAccessFor(req.user, courseId);
-    const activeFilter = isStaff ? {} : { isActive: { $ne: false } };
+    const activeFilter = isStaff ? {} : { isActive: { $ne: false }, visibility: { $ne: 'admin_only' } };
 
     if (!access.allowed && !isStaff) {
       const grantedResourceRows = await ResourceAccess.find({
@@ -1676,14 +1681,18 @@ async function listResourcesForCourse(req, res, next) {
         _id: { $in: grantedIds },
         courseId,
         ...activeFilter,
-      }).sort({ createdAt: 1 });
+      }).sort({ topicOrder: 1, itemOrder: 1, createdAt: 1 });
 
       return res.json(
         grantedResources.map((r) => serializeResource(r, { isStaff: false, isAuthorized: true }))
       );
     }
 
-    const resources = await Resource.find({ courseId, ...activeFilter }).sort({ createdAt: 1 });
+    const resources = await Resource.find({ courseId, ...activeFilter }).sort({
+      topicOrder: 1,
+      itemOrder: 1,
+      createdAt: 1,
+    });
     res.json(resources.map((r) => serializeResource(r, { isStaff, isAuthorized: true })));
   } catch (err) {
     next(err);
@@ -1885,14 +1894,14 @@ async function listMine(req, res, next) {
       .sort({ createdAt: 1 });
 
     const courseIds = courses.map((c) => c._id);
-    const activeResourceFilter = isStaff ? {} : { isActive: { $ne: false } };
+    const activeResourceFilter = isStaff ? {} : { isActive: { $ne: false }, visibility: { $ne: 'admin_only' } };
     const [resources, lessonCounts, directResourceGrants] = await Promise.all([
       Resource.find({
         courseId: { $in: courseIds },
         isGlobal: { $ne: true },
         isPlacementChecklist: { $ne: true },
         ...activeResourceFilter,
-      }).sort({ createdAt: 1 }),
+      }).sort({ topicOrder: 1, itemOrder: 1, createdAt: 1 }),
       Lesson.aggregate([
         { $match: { courseId: { $in: courseIds } } },
         { $group: { _id: '$courseId', count: { $sum: 1 } } },
@@ -1984,7 +1993,9 @@ async function listMine(req, res, next) {
 
 async function listAll(_req, res, next) {
   try {
-    const resources = await Resource.find().populate('courseId', 'title slug').sort({ createdAt: -1 });
+    const resources = await Resource.find()
+      .populate('courseId', 'title slug')
+      .sort({ createdAt: -1 });
     res.json(
       resources.map((r) => {
         const json = r.toJSON();
@@ -1996,6 +2007,10 @@ async function listAll(_req, res, next) {
           uuid: r.uuid,
           driveFolderId: r.driveFolderId || null,
           nodeCount: Array.isArray(r.nodes) ? r.nodes.length : 0,
+          hasDriveFolder: Boolean(
+            (Array.isArray(r.nodes) && r.nodes.some((n) => n && n.isFolder)) ||
+              /\/drive\/(?:u\/\d+\/)?folders\//i.test(String(r.url || ''))
+          ),
           isActive: r.isActive !== false,
           courseId: r.courseId?._id ? String(r.courseId._id) : r.courseId || null,
           courseTitle: r.courseId?.title || (r.isGlobal || !r.courseId ? 'Global Resource (All LMS)' : 'None'),
@@ -2003,6 +2018,11 @@ async function listAll(_req, res, next) {
           isGlobal: Boolean(r.isGlobal || !r.courseId),
           visibility: r.visibility || 'all_learners',
           category: r.category || 'General',
+          topicId: r.topicId || '',
+          topicTitle: r.topicTitle || '',
+          topicOrder: Number(r.topicOrder || 0),
+          resourceGroup: r.resourceGroup === 'notes' ? 'notes' : 'materials',
+          itemOrder: Number(r.itemOrder || 0),
         };
       })
     );
