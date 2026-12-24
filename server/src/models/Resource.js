@@ -30,6 +30,15 @@ const resourceSchema = new mongoose.Schema(
     nodes: { type: [resourceNodeSchema], default: [] },
     // Optional course association: null for Global Resources, or ObjectId for course-specific
     courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', default: null, index: true },
+    topicId: { type: String, default: '', trim: true, index: true },
+    topicTitle: { type: String, default: '', trim: true, index: true },
+    topicOrder: { type: Number, default: 0 },
+    resourceGroup: {
+      type: String,
+      enum: ['notes', 'materials'],
+      default: 'materials',
+    },
+    itemOrder: { type: Number, default: 0 },
     isGlobal: { type: Boolean, default: false, index: true },
     isPlacementChecklist: { type: Boolean, default: false, index: true },
     title: { type: String, required: true, trim: true },
@@ -55,6 +64,7 @@ const resourceSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+resourceSchema.index({ courseId: 1, topicOrder: 1, resourceGroup: 1, itemOrder: 1, createdAt: 1 });
 resourceSchema.index({ courseId: 1, createdAt: 1 });
 resourceSchema.index({ isGlobal: 1, visibility: 1 });
 resourceSchema.index({ 'nodes.uuid': 1 });

@@ -17,17 +17,15 @@ import {
   Video,
 } from 'lucide-react';
 import {
-  addResource,
   deleteResource,
   getAllResources,
   getCourses,
   toErrorMessage,
-  updateResource,
 } from '../../api/client';
-import { safeExternalUrl } from '../../utils/url.js';
 import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
 import Button from '../../components/common/Button.jsx';
 import Modal from '../../components/common/Modal.jsx';
+import CourseResourceTopicsModal from '../../components/admin/CourseResourceTopicsModal.jsx';
 import {
   EmptyRow,
   FilterBar,
@@ -55,23 +53,6 @@ const VISIBILITY_OPTIONS = [
   { value: 'admin_only', label: 'Admin Only', tone: 'red', desc: 'Hidden from learners; admin preview only' },
 ];
 
-const CHECKLIST_DEFAULT_DESC =
-  'Get job-ready with a structured placement preparation checklist covering resume preparation, technical skills, interview practice, portfolio building, communication skills and career readiness.';
-
-const EMPTY_FORM = {
-  scopeMode: 'course', // 'placement', 'course', 'global'
-  isGlobal: false,
-  isPlacementChecklist: false,
-  courseId: '',
-  title: '',
-  url: '',
-  type: 'pdf',
-  category: 'General',
-  visibility: 'all_learners',
-  description: '',
-  isActive: true,
-};
-
 export default function AdminResources() {
   const flash = useFlash();
   usePageMeta('Resource Library', 'Centralized study materials, documents, guides and platform resources.');
@@ -90,9 +71,14 @@ export default function AdminResources() {
   const [filterVisibility, setFilterVisibility] = useState('all');
 
   // Modals
-  const [addModalOpen, setAddModalOpen] = useState(false);
-  const [formData, setFormData] = useState(EMPTY_FORM);
-  const [editingResource, setEditingResource] = useState(null);
+  const [modalConfig, setModalConfig] = useState({
+    open: false,
+    initialScope: 'course',
+    initialCourseId: '',
+    initialTopicId: '',
+    initialHighlightItemId: '',
+    editingSingleResource: null,
+  });
   const [deleteConfirm, setDeleteConfirm] = useState(null);
 
   const loadData = useCallback(async () => {
@@ -160,8 +146,9 @@ export default function AdminResources() {
         const titleMatch = item.title?.toLowerCase().includes(q);
         const descMatch = item.description?.toLowerCase().includes(q);
         const catMatch = item.category?.toLowerCase().includes(q);
+        const topicMatch = item.topicTitle?.toLowerCase().includes(q);
         const courseTitleMatch = item.courseId?.title?.toLowerCase().includes(q);
-        if (!titleMatch && !descMatch && !catMatch && !courseTitleMatch) return false;
+        if (!titleMatch && !descMatch && !catMatch && !topicMatch && !courseTitleMatch) return false;
       }
 
       return true;
@@ -179,87 +166,46 @@ export default function AdminResources() {
 
   // Handlers
   const handleOpenAdd = () => {
-    setFormData(EMPTY_FORM);
-    setEditingResource(null);
-    setAddModalOpen(true);
+    setModalConfig({
+      open: true,
+      initialScope:
+        filterScope === 'placement' || filterScope === 'global' ? filterScope : 'course',
+      initialCourseId: filterCourse !== 'all' ? filterCourse : '',
+      initialTopicId: '',
+      initialHighlightItemId: '',
+      editingSingleResource: null,
+    });
   };
 
   const handleOpenEdit = (res) => {
-    setEditingResource(res);
     const isChecklist = isChecklistResource(res);
     const scopeMode = isChecklist ? 'placement' : res.isGlobal || !res.courseId ? 'global' : 'course';
 
-    setFormData({
-      scopeMode,
-      isPlacementChecklist: isChecklist,
-      isGlobal: Boolean(res.isGlobal || !res.courseId || isChecklist),
-      courseId: res.courseId?._id || res.courseId?.id || res.courseId || '',
-      title: res.title || '',
-      url: res.url || '',
-      type: res.type || 'link',
-      category: res.category || (isChecklist ? 'Placement Preparation Checklist' : 'General'),
-      visibility: res.visibility || 'all_learners',
-      description: res.description || '',
-      isActive: res.isActive !== false,
+    if (scopeMode === 'course') {
+      setModalConfig({
+        open: true,
+        initialScope: 'course',
+        initialCourseId: res.courseId?._id || res.courseId?.id || res.courseId || '',
+        initialTopicId: res.topicId || '',
+        initialHighlightItemId: res.id || res._id || '',
+        editingSingleResource: null,
+      });
+      return;
+    }
+
+    setModalConfig({
+      open: true,
+      initialScope: scopeMode,
+      initialCourseId: '',
+      initialTopicId: '',
+      initialHighlightItemId: '',
+      editingSingleResource: res,
     });
-    setAddModalOpen(true);
   };
 
-  const handleSubmitForm = async (e) => {
-    e.preventDefault();
-    if (!formData.title.trim()) {
-      flash.error('Please enter a resource title.');
-      return;
-    }
-    if (!safeExternalUrl(formData.url)) {
-      flash.error('The resource link must be a valid external URL starting with https://');
-      return;
-    }
-
-    if (formData.scopeMode === 'course' && !formData.courseId) {
-      flash.error('Please select an associated course for course-specific materials.');
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      const isChecklist = formData.scopeMode === 'placement';
-      const isGlobal = formData.scopeMode === 'global' || isChecklist;
-
-      const payload = {
-        title: formData.title.trim(),
-        url: formData.url.trim(),
-        type: formData.type,
-        category: isChecklist ? 'Placement Preparation Checklist' : formData.category?.trim() || 'General',
-        visibility: isChecklist ? 'all_learners' : formData.visibility,
-        description: formData.description?.trim() || '',
-        isGlobal,
-        isPlacementChecklist: isChecklist,
-        courseId: isGlobal ? null : formData.courseId,
-        isActive: formData.isActive !== false,
-      };
-
-      if (editingResource) {
-        const editId = editingResource.id || editingResource._id;
-        const updated = await updateResource(editId, payload);
-        flash.success('Resource updated successfully.');
-        const updatedRes = { ...editingResource, ...updated, id: editId, _id: editId };
-        setResources((prev) =>
-          prev.map((r) => ((r.id || r._id) === editId ? updatedRes : r))
-        );
-      } else {
-        const created = await addResource(payload);
-        flash.success('Resource added successfully.');
-        const newRes = { ...created, id: created?.id || created?._id, _id: created?._id || created?.id };
-        setResources((prev) => [newRes, ...prev]);
-      }
-      setAddModalOpen(false);
-      setEditingResource(null);
-    } catch (err) {
-      flash.error(toErrorMessage(err, 'Failed to save resource'));
-    } finally {
-      setSubmitting(false);
-    }
+  const handleModalSaved = (info) => {
+    flash.success(info?.message || 'Resources saved successfully.');
+    loadData();
   };
 
   const handleDelete = async () => {
@@ -490,6 +436,11 @@ export default function AdminResources() {
                           <div className="min-w-0 max-w-md">
                             <div className="flex flex-wrap items-center gap-2 font-medium text-ink-900">
                               <span className="line-clamp-1">{res.title}</span>
+                              {res.topicTitle && (
+                                <span className="rounded bg-primary-50 px-1.5 py-0.5 text-[10px] font-semibold text-primary-700 ring-1 ring-inset ring-primary-200">
+                                  {res.topicTitle} · {res.resourceGroup === 'notes' ? 'Note' : 'Material'}
+                                </span>
+                              )}
                               {res.isActive === false && (
                                 <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 ring-1 ring-inset ring-rose-200">
                                   Inactive
@@ -584,281 +535,18 @@ export default function AdminResources() {
         )}
       </Panel>
 
-      {/* Add / Edit Resource Modal */}
-      <Modal
-        open={addModalOpen}
-        onClose={() => !submitting && setAddModalOpen(false)}
-        title={editingResource ? 'Edit Resource' : 'Add New Resource'}
-      >
-        <form onSubmit={handleSubmitForm} className="space-y-4">
-          {/* Scope Selector */}
-          <div>
-            <label className="field-label mb-1.5 block">Resource Scope</label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              {/* Placement Checklist */}
-              <button
-                type="button"
-                onClick={() =>
-                  setFormData((p) => ({
-                    ...p,
-                    scopeMode: 'placement',
-                    isPlacementChecklist: true,
-                    isGlobal: true,
-                    courseId: '',
-                    title: p.title || 'Placement Preparation Checklist',
-                    category: 'Placement Preparation Checklist',
-                    visibility: 'all_learners',
-                    description: p.description || CHECKLIST_DEFAULT_DESC,
-                  }))
-                }
-                className={`flex flex-col items-center justify-center rounded-lg border p-3 text-center transition ${
-                  formData.scopeMode === 'placement'
-                    ? 'border-emerald-600 bg-emerald-50/50 text-emerald-900 font-semibold ring-1 ring-emerald-600'
-                    : 'border-ink-200 bg-white text-ink-700 hover:bg-ink-50'
-                }`}
-              >
-                <Briefcase
-                  className={`mb-1.5 h-5 w-5 ${
-                    formData.scopeMode === 'placement' ? 'text-emerald-600' : 'text-ink-500'
-                  }`}
-                />
-                <span className="text-xs">Placement Checklist</span>
-                <span className="text-[10px] text-ink-400 font-normal">All learners</span>
-              </button>
-
-              {/* Course-Specific */}
-              <button
-                type="button"
-                onClick={() =>
-                  setFormData((p) => ({
-                    ...p,
-                    scopeMode: 'course',
-                    isPlacementChecklist: false,
-                    isGlobal: false,
-                    category: p.category === 'Placement Preparation Checklist' ? 'General' : p.category,
-                  }))
-                }
-                className={`flex flex-col items-center justify-center rounded-lg border p-3 text-center transition ${
-                  formData.scopeMode === 'course'
-                    ? 'border-primary-600 bg-primary-50/50 text-primary-900 font-semibold ring-1 ring-primary-600'
-                    : 'border-ink-200 bg-white text-ink-700 hover:bg-ink-50'
-                }`}
-              >
-                <BookOpen
-                  className={`mb-1.5 h-5 w-5 ${
-                    formData.scopeMode === 'course' ? 'text-primary-600' : 'text-ink-500'
-                  }`}
-                />
-                <span className="text-xs">Course-Specific</span>
-                <span className="text-[10px] text-ink-400 font-normal">Tied to course</span>
-              </button>
-
-              {/* Global */}
-              <button
-                type="button"
-                onClick={() =>
-                  setFormData((p) => ({
-                    ...p,
-                    scopeMode: 'global',
-                    isPlacementChecklist: false,
-                    isGlobal: true,
-                    courseId: '',
-                    category: p.category === 'Placement Preparation Checklist' ? 'General' : p.category,
-                  }))
-                }
-                className={`flex flex-col items-center justify-center rounded-lg border p-3 text-center transition ${
-                  formData.scopeMode === 'global'
-                    ? 'border-primary-600 bg-primary-50/50 text-primary-900 font-semibold ring-1 ring-primary-600'
-                    : 'border-ink-200 bg-white text-ink-700 hover:bg-ink-50'
-                }`}
-              >
-                <Globe
-                  className={`mb-1.5 h-5 w-5 ${
-                    formData.scopeMode === 'global' ? 'text-primary-600' : 'text-ink-500'
-                  }`}
-                />
-                <span className="text-xs">Platform Global</span>
-                <span className="text-[10px] text-ink-400 font-normal">General platform</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Course Dropdown (if course-specific) */}
-          {formData.scopeMode === 'course' && (
-            <div>
-              <label htmlFor="res-course-select" className="field-label">
-                Associated Course <span className="text-red-500">*</span>
-              </label>
-              <select
-                id="res-course-select"
-                className="field-input"
-                value={formData.courseId}
-                onChange={(e) => setFormData((p) => ({ ...p, courseId: e.target.value }))}
-                required={formData.scopeMode === 'course'}
-              >
-                <option value="">Select a course...</option>
-                {courses.map((c) => {
-                  const cId = c.id || c._id;
-                  return (
-                    <option key={cId} value={cId}>
-                      {c.title}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-          )}
-
-          {/* Title */}
-          <div>
-            <label htmlFor="res-title-input" className="field-label">
-              Resource Title <span className="text-red-500">*</span>
-            </label>
-            <input
-              id="res-title-input"
-              type="text"
-              className="field-input"
-              placeholder={
-                formData.scopeMode === 'placement'
-                  ? 'Placement Preparation Checklist'
-                  : 'e.g. Complete Python Cheat Sheet & Reference'
-              }
-              value={formData.title}
-              onChange={(e) => setFormData((p) => ({ ...p, title: e.target.value }))}
-              required
-            />
-          </div>
-
-          {/* URL */}
-          <div>
-            <label htmlFor="res-url-input" className="field-label">
-              Resource URL (Google Drive / Cloud Link) <span className="text-red-500">*</span>
-            </label>
-            <input
-              id="res-url-input"
-              type="url"
-              className="field-input"
-              placeholder="https://drive.google.com/file/d/..."
-              value={formData.url}
-              onChange={(e) => setFormData((p) => ({ ...p, url: e.target.value }))}
-              required
-            />
-            <p className="mt-1 text-xs text-ink-400">Must be a secure https:// link.</p>
-          </div>
-
-          {/* Type & Visibility Row */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label htmlFor="res-type-select" className="field-label">
-                Resource Type
-              </label>
-              <select
-                id="res-type-select"
-                className="field-input"
-                value={formData.type}
-                onChange={(e) => setFormData((p) => ({ ...p, type: e.target.value }))}
-              >
-                {RESOURCE_TYPES.map((t) => (
-                  <option key={t.value} value={t.value}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label htmlFor="res-visibility-select" className="field-label">
-                Access Visibility
-              </label>
-              <select
-                id="res-visibility-select"
-                className="field-input"
-                value={formData.visibility}
-                onChange={(e) => setFormData((p) => ({ ...p, visibility: e.target.value }))}
-                disabled={formData.scopeMode === 'placement'}
-              >
-                {VISIBILITY_OPTIONS.map((v) => (
-                  <option key={v.value} value={v.value}>
-                    {v.label}
-                  </option>
-                ))}
-              </select>
-              {formData.scopeMode === 'placement' && (
-                <p className="mt-1 text-[11px] text-ink-400">
-                  Placement Checklist is automatically accessible to all learners.
-                </p>
-              )}
-            </div>
-          </div>
-
-          {/* Category */}
-          {formData.scopeMode !== 'placement' && (
-            <div>
-              <label htmlFor="res-category-input" className="field-label">
-                Category
-              </label>
-              <input
-                id="res-category-input"
-                type="text"
-                list="resource-categories"
-                className="field-input"
-                placeholder="e.g. Cheat Sheets, Notes, Datasets, Interview Prep"
-                value={formData.category}
-                onChange={(e) => setFormData((p) => ({ ...p, category: e.target.value }))}
-              />
-              <datalist id="resource-categories">
-                <option value="General" />
-                <option value="Cheat Sheets" />
-                <option value="Lecture Notes" />
-                <option value="Datasets" />
-                <option value="Templates" />
-                <option value="Interview Prep" />
-                <option value="Project Files" />
-              </datalist>
-            </div>
-          )}
-
-          {/* Description */}
-          <div>
-            <label htmlFor="res-description-input" className="field-label">
-              Description (Optional)
-            </label>
-            <textarea
-              id="res-description-input"
-              rows={2}
-              className="field-input resize-y"
-              placeholder="Brief summary or instructions for learners"
-              value={formData.description}
-              onChange={(e) => setFormData((p) => ({ ...p, description: e.target.value }))}
-            />
-          </div>
-
-          <label className="flex items-center gap-2.5 text-xs font-medium text-ink-700 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              className="h-4 w-4 rounded border-ink-300 text-primary-600 focus:ring-primary-500"
-              checked={formData.isActive !== false}
-              onChange={(e) => setFormData((p) => ({ ...p, isActive: e.target.checked }))}
-            />
-            <span>Active resource (enabled for authorized learners)</span>
-          </label>
-
-          {/* Footer Actions */}
-          <div className="flex justify-end gap-2 pt-3">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setAddModalOpen(false)}
-              disabled={submitting}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" variant="primary" disabled={submitting}>
-              {submitting ? 'Saving...' : editingResource ? 'Save Changes' : 'Add Resource'}
-            </Button>
-          </div>
-        </form>
-      </Modal>
+      {/* Add / Edit Resource Workspace Modal */}
+      <CourseResourceTopicsModal
+        open={modalConfig.open}
+        onClose={() => setModalConfig((s) => ({ ...s, open: false }))}
+        courses={courses}
+        initialScope={modalConfig.initialScope}
+        initialCourseId={modalConfig.initialCourseId}
+        initialTopicId={modalConfig.initialTopicId}
+        initialHighlightItemId={modalConfig.initialHighlightItemId}
+        editingSingleResource={modalConfig.editingSingleResource}
+        onSaved={handleModalSaved}
+      />
 
       {/* Delete Confirmation Modal */}
       <Modal
@@ -870,13 +558,20 @@ export default function AdminResources() {
           <p className="text-sm text-ink-600">
             Are you sure you want to delete{' '}
             <strong className="text-ink-900">{deleteConfirm?.title}</strong>? Learners will no
-            longer be able to access or download this resource.
+            longer be able to access or download this resource, and any direct resource access grants will be removed.
           </p>
+
+          {deleteConfirm?.hasDriveFolder && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs font-medium text-amber-900">
+              Warning: This resource links to a Google Drive folder
+              {deleteConfirm.nodeCount ? ` (${deleteConfirm.nodeCount} cached nested items)` : ''}.
+            </div>
+          )}
 
           <div className="flex justify-end gap-2 pt-2">
             <Button
               type="button"
-              variant="outline"
+              variant="secondary"
               onClick={() => setDeleteConfirm(null)}
               disabled={submitting}
             >

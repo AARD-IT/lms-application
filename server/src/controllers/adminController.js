@@ -21,6 +21,11 @@ const {
 } = require('../services/enrolmentService');
 const { sanitizeHtml } = require('../utils/sanitizeHtml');
 const { checkUrl, normaliseDriveLink } = require('../utils/url');
+const {
+  getCourseTopicsPayload,
+  saveCourseTopics,
+  validateHttpsOrUnchangedLegacyUrl,
+} = require('../services/courseResourceTopicService');
 
 /**
  * Everything the admin dashboard is allowed to write on a course.
@@ -989,7 +994,7 @@ const VISIBILITY_OPTIONS = ['all_learners', 'enrolled_only', 'restricted', 'admi
  * Validates a study-material or global resource body. With `partial`, only the fields present
  * are checked (an edit). Returns { fields } or { error }.
  */
-function buildResourceFields(body = {}, { partial = false } = {}) {
+function buildResourceFields(body = {}, { partial = false, existingResource = null } = {}) {
   const fields = {};
 
   if (!partial || body.title !== undefined) {
@@ -1002,9 +1007,9 @@ function buildResourceFields(body = {}, { partial = false } = {}) {
     fields.description = String(body.description || '').trim().slice(0, 1000);
   }
   if (!partial || body.url !== undefined) {
-    const link = checkUrl(body.url, { allowEmpty: false, label: 'The resource link' });
+    const link = validateHttpsOrUnchangedLegacyUrl(body.url, existingResource, 'The resource link');
     if (link.error) return { error: link.error };
-    fields.url = normaliseDriveLink(link.value);
+    fields.url = link.value;
   }
   if (!partial || body.type !== undefined) {
     const type = body.type || 'pdf';
@@ -1013,6 +1018,21 @@ function buildResourceFields(body = {}, { partial = false } = {}) {
   }
   if (body.category !== undefined) {
     fields.category = String(body.category || 'General').trim().slice(0, 80) || 'General';
+  }
+  if (body.topicId !== undefined) {
+    fields.topicId = String(body.topicId || '').trim().slice(0, 80);
+  }
+  if (body.topicTitle !== undefined) {
+    fields.topicTitle = String(body.topicTitle || '').trim().slice(0, 160);
+  }
+  if (body.topicOrder !== undefined && Number.isFinite(Number(body.topicOrder))) {
+    fields.topicOrder = Number(body.topicOrder);
+  }
+  if (body.resourceGroup !== undefined) {
+    fields.resourceGroup = body.resourceGroup === 'notes' ? 'notes' : 'materials';
+  }
+  if (body.itemOrder !== undefined && Number.isFinite(Number(body.itemOrder))) {
+    fields.itemOrder = Number(body.itemOrder);
   }
   if (body.visibility !== undefined) {
     const vis = String(body.visibility || 'all_learners').trim();
@@ -1125,7 +1145,7 @@ async function updateResource(req, res, next) {
       }
     }
 
-    const { fields, error } = buildResourceFields(req.body, { partial: true });
+    const { fields, error } = buildResourceFields(req.body, { partial: true, existingResource: resource });
     if (error) return res.status(400).json({ error });
 
     if (
@@ -1175,6 +1195,63 @@ async function deleteResource(req, res, next) {
   }
 }
 
+/** GET /api/admin/courses/:courseId/resources/topics */
+async function getCourseResourceTopics(req, res, next) {
+  try {
+    const payload = await getCourseTopicsPayload(req.params.courseId);
+    res.json(payload);
+  } catch (err) {
+    if (err.status && err.status < 500) {
+      return res.status(err.status).json({
+        error: err.message,
+        ...(err.code ? { code: err.code } : {}),
+      });
+    }
+    next(err);
+  }
+}
+
+/** PUT /api/admin/courses/:courseId/resources/topics */
+async function saveCourseResourceTopics(req, res, next) {
+  try {
+    const result = await saveCourseTopics(req.params.courseId, req.body, {
+      userId: req.user._id,
+    });
+
+    if (result.summary.createdCount > 0) {
+      await notifyUsers(await learnerIdsWithAccess(result.course.id), {
+        type: 'course_update',
+        title: 'New study materials added',
+        message: `${result.summary.createdCount} new study ${result.summary.createdCount === 1 ? 'material was' : 'materials were'} added to ${result.course.title}.`,
+        courseId: result.course.id,
+        link: '/resources',
+      });
+    }
+
+    await activity.log(req, {
+      category: 'course',
+      action: 'resource.topics_saved',
+      summary: `Updated topics & resources for "${result.course.title}" (${result.summary.createdCount} added, ${result.summary.updatedCount} updated, ${result.summary.deletedCount} removed)`,
+      entityType: 'course',
+      entityId: result.course.id,
+      meta: result.summary,
+    });
+
+    res.json(result);
+  } catch (err) {
+    if (err.status && err.status < 500) {
+      return res.status(err.status).json({
+        error: err.message,
+        ...(err.code ? { code: err.code } : {}),
+        ...(err.fieldErrors ? { fieldErrors: err.fieldErrors } : {}),
+        ...(err.currentVersion ? { currentVersion: err.currentVersion } : {}),
+        ...(err.missingIds ? { missingIds: err.missingIds } : {}),
+      });
+    }
+    next(err);
+  }
+}
+
 module.exports = {
   createCourse,
   addLesson,
@@ -1194,4 +1271,6 @@ module.exports = {
   addResource,
   updateResource,
   deleteResource,
+  getCourseResourceTopics,
+  saveCourseResourceTopics,
 };

@@ -12,6 +12,7 @@ import {
   Lock,
   NotebookPen,
   Presentation,
+  RotateCcw,
   X,
 } from 'lucide-react';
 import {
@@ -36,10 +37,11 @@ import VideoPlayer from '../components/VideoPlayer.jsx';
 import { ErrorState, LoadingState } from '../components/States.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { formatDuration } from '../utils/format.js';
+import { resolveInitialResumeState } from '../utils/lessonPlayer.js';
 import { computeCourseProgress, computeLessonPercent, mergeWatchedRanges, totalRangeSeconds } from '../utils/course.js';
 
-/** Progress is pushed to the API at most this often while the video plays. */
-const SAVE_INTERVAL_MS = 8000;
+/** Progress position is pushed to the API at most this often while playing. */
+const SAVE_INTERVAL_MS = 5000;
 const SEEK_SAVE_THROTTLE_MS = 1500;
 const RETRY_DELAY_MS = 2500;
 
@@ -101,6 +103,9 @@ export default function CourseLearning() {
   const [course, setCourse] = useState(null);
   const [lessons, setLessons] = useState([]);
   const [resumeAt, setResumeAt] = useState(0);
+  const [resumedFromPos, setResumedFromPos] = useState(null);
+  const [progressLoadFailed, setProgressLoadFailed] = useState(false);
+  const [restartToken, setRestartToken] = useState(0);
   const [status, setStatus] = useState('loading');
   const [error, setError] = useState('');
   const [panelOpen, setPanelOpen] = useState(false);
@@ -134,6 +139,9 @@ export default function CourseLearning() {
   useEffect(() => {
     let cancelled = false;
     setStatus('loading');
+    setProgressLoadFailed(false);
+    setResumedFromPos(null);
+    setRestartToken(0);
     setLiveSnapshot({ percent: 0, watchedSeconds: 0, position: 0 });
 
     const load = async () => {
@@ -146,7 +154,7 @@ export default function CourseLearning() {
       const [courseData, lessonData, progressData] = await Promise.all([
         getCourse(courseId),
         getCourseLessons(courseId),
-        getProgress(lessonId),
+        getProgress(lessonId).catch(() => ({ _loadFailed: true })),
       ]);
       if (cancelled) return;
       if (courseData.isSuspended) {
@@ -158,8 +166,11 @@ export default function CourseLearning() {
         setStatus('error');
         return;
       }
+      const loadFailed = Boolean(progressData?._loadFailed);
+      setProgressLoadFailed(loadFailed);
+
       const withActiveProgress = lessonData.map((l) =>
-        l._id === lessonId && progressData
+        l._id === lessonId && !loadFailed && progressData
           ? {
               ...l,
               progress: {
@@ -179,8 +190,15 @@ export default function CourseLearning() {
       );
       setCourse(courseData);
       setLessons((prev) => mergeLessonListPreservingProgress(prev, withActiveProgress));
-      // Finished lessons restart from the top; unfinished ones resume without counting resume seek.
-      setResumeAt(progressData?.completed ? 0 : progressData?.position || 0);
+
+      const activeLessonMeta = withActiveProgress.find((l) => String(l._id) === String(lessonId));
+      // Finished lessons start from 0:00; if progress loading failed, block saves until learner plays.
+      const initialResume = resolveInitialResumeState(
+        loadFailed ? null : progressData,
+        Number(activeLessonMeta?.duration) || 0
+      );
+      setResumeAt(initialResume.resumeAt);
+      setResumedFromPos(initialResume.resumedFromPos);
       setStatus('ready');
     };
 
@@ -502,6 +520,7 @@ export default function CourseLearning() {
             ...l.progress,
             percent: lessonPercent,
             watchedSeconds: lessonWatchedSeconds,
+            ...(liveSnapshot.position > 0 ? { position: liveSnapshot.position } : {}),
           },
         }
       : l
@@ -510,29 +529,40 @@ export default function CourseLearning() {
 
   const goTo = (target) => navigate(`/learn/${courseId}/${target._id}`);
 
-  const curriculumPanel = (
+  const handleStartOver = () => {
+    setResumedFromPos(null);
+    setResumeAt(0);
+    setRestartToken((t) => t + 1);
+    setLiveSnapshot((prev) => ({ ...prev, position: 0 }));
+  };
+
+  const renderCurriculumPanel = ({ showClose = false } = {}) => (
     <>
       <div className="flex items-center justify-between gap-3 border-b border-ink-800 px-5 py-4">
         <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
-          <ListVideo className="h-4 w-4 text-ink-400" aria-hidden="true" />
+          <ListVideo className="h-4 w-4 text-primary-400" aria-hidden="true" />
           Course content
         </h2>
-        <span className="text-xs tabular-nums text-ink-400">
-          {completedCount}/{lessons.length}
-        </span>
-        <button
-          type="button"
-          onClick={() => setPanelOpen(false)}
-          aria-label="Close course content"
-          className="-mr-2 rounded-lg p-1.5 text-ink-400 transition hover:bg-ink-800 hover:text-white lg:hidden"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-2">
+          <span className="text-xs tabular-nums text-ink-400">
+            {completedCount}/{lessons.length}
+          </span>
+          {showClose && (
+            <button
+              type="button"
+              onClick={() => setPanelOpen(false)}
+              aria-label="Close course content"
+              className="-mr-2 rounded-lg p-1.5 text-ink-400 transition hover:bg-ink-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 lg:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="border-b border-ink-800 px-5 py-4">
         <div className="mb-2 flex items-center justify-between text-xs">
-          <span className="text-ink-400">Course progress</span>
+          <span className="text-ink-400">Overall course progress</span>
           <span className="font-semibold tabular-nums text-white">{coursePercent}%</span>
         </div>
         <ProgressBar
@@ -543,7 +573,6 @@ export default function CourseLearning() {
         />
       </div>
 
-      {/* The list re-uses the shared Curriculum in its dark theme with all lessons immediately open. */}
       <div className="scrollbar-slim flex-1 overflow-y-auto">
         <Curriculum
           lessons={listedLessons}
@@ -562,7 +591,7 @@ export default function CourseLearning() {
         <div className="flex h-14 items-center gap-3 px-4 sm:px-6">
           <Link
             to={`/my-courses/${courseId}`}
-            className="inline-flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium text-ink-300 transition hover:bg-ink-800 hover:text-white"
+            className="inline-flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium text-ink-300 transition hover:bg-ink-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
           >
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />
             <span className="hidden sm:inline">Back to course</span>
@@ -583,7 +612,7 @@ export default function CourseLearning() {
           <button
             type="button"
             onClick={() => setPanelOpen(true)}
-            className="inline-flex items-center gap-2 rounded-lg bg-ink-800 px-3 py-2 text-[13px] font-semibold text-white transition hover:bg-ink-700 lg:hidden"
+            className="inline-flex items-center gap-2 rounded-lg bg-ink-800 px-3 py-2 text-[13px] font-semibold text-white transition hover:bg-ink-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 lg:hidden"
           >
             <ListVideo className="h-4 w-4" aria-hidden="true" />
             Lessons
@@ -595,12 +624,14 @@ export default function CourseLearning() {
         {/* --- Player + lesson detail --------------------------------- */}
         <div className="min-w-0 flex-1">
           <div className="bg-black">
-            <div className="mx-auto max-w-5xl">
+            <div className="mx-auto max-w-6xl">
               <VideoPlayer
                 key={lesson._id}
                 lessonId={lesson._id}
                 src={streamUrl(lesson._id)}
                 startAt={resumeAt}
+                restartToken={restartToken}
+                requirePlayBeforeSave={progressLoadFailed}
                 watermark={{ name: student?.name, label: 'AnalyticsAvenue EduTech' }}
                 onProgress={handleProgress}
                 onEnded={handleEnded}
@@ -609,9 +640,42 @@ export default function CourseLearning() {
             </div>
           </div>
 
+          {resumedFromPos > 0 && !isCompleted && (
+            <div className="border-b border-ink-800 bg-ink-900/95 text-ink-100">
+              <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs sm:px-6">
+                <div className="flex items-center gap-2">
+                  <RotateCcw className="h-3.5 w-3.5 text-primary-400" aria-hidden="true" />
+                  <span>
+                    Resumed from{' '}
+                    <strong className="font-semibold tabular-nums text-white">
+                      {formatDuration(resumedFromPos)}
+                    </strong>
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleStartOver}
+                    className="rounded-md bg-ink-800 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-ink-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+                  >
+                    Start over
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setResumedFromPos(null)}
+                    aria-label="Dismiss resume notice"
+                    className="rounded-md p-1 text-ink-400 transition hover:bg-ink-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="bg-surface-muted">
-            <div className="mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-6 lg:py-8">
-              <section className="card p-6">
+            <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6 lg:py-7">
+              <section className="card p-5 sm:p-6">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -622,10 +686,14 @@ export default function CourseLearning() {
                         {formatDuration(lesson.duration)}
                       </span>
                     </div>
-                    <h1 className="mt-3 text-xl font-bold text-ink-900">{lesson.title}</h1>
-                    <p className="mt-2 max-w-2xl text-sm leading-relaxed text-ink-600">
-                      {lesson.description}
-                    </p>
+                    <h1 className="mt-3 text-xl font-bold tracking-tight text-ink-900 sm:text-2xl">
+                      {lesson.title}
+                    </h1>
+                    {lesson.description && (
+                      <p className="mt-2 max-w-3xl text-sm leading-relaxed text-ink-600">
+                        {lesson.description}
+                      </p>
+                    )}
                   </div>
 
                   {isCompleted && (
@@ -681,6 +749,14 @@ export default function CourseLearning() {
                     <ArrowRight className="h-4 w-4" aria-hidden="true" />
                   </Button>
                 </div>
+              </section>
+
+              {/* Inline lesson list below the player on mobile (in addition to the top-bar Lessons drawer). */}
+              <section
+                aria-label="Course lessons"
+                className="overflow-hidden rounded-2xl border border-ink-800 bg-ink-900 shadow-sm lg:hidden"
+              >
+                {renderCurriculumPanel({ showClose: false })}
               </section>
 
               <section ref={tabsRef} className="scroll-mt-20">
@@ -771,7 +847,7 @@ export default function CourseLearning() {
         {/* --- Curriculum panel: docked on desktop, drawer on mobile --- */}
         <aside className="hidden w-80 shrink-0 border-l border-ink-800 bg-ink-900 lg:flex xl:w-96">
           <div className="sticky top-14 flex h-[calc(100vh-3.5rem)] w-full flex-col">
-            {curriculumPanel}
+            {renderCurriculumPanel({ showClose: false })}
           </div>
         </aside>
 
@@ -790,7 +866,7 @@ export default function CourseLearning() {
               panelOpen ? 'translate-x-0' : 'translate-x-full'
             }`}
           >
-            {curriculumPanel}
+            {renderCurriculumPanel({ showClose: true })}
           </div>
         </div>
       </div>

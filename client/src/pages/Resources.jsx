@@ -11,6 +11,8 @@ import {
   FileCode,
   FileSpreadsheet,
   FileText,
+  Folder,
+  FolderOpen,
   Link as LinkIcon,
   Lock,
   Presentation,
@@ -23,7 +25,7 @@ import { usePageMeta } from '../components/layout/DashboardLayout.jsx';
 import Skeleton from '../components/common/Skeleton.jsx';
 import { ErrorState } from '../components/States.jsx';
 import { getMyResources, toErrorMessage } from '../api/client';
-import { safeExternalUrl } from '../utils/url.js';
+import { groupCourseResourcesByTopic } from '../utils/resourceTopics.js';
 
 const TYPE_CONFIG = {
   pdf: {
@@ -59,10 +61,75 @@ const TYPE_CONFIG = {
 };
 
 /**
+ * Single resource item row rendered inside a topic folder's Notes or Materials group.
+ */
+function ResourceItemRow({ resource }) {
+  const conf = TYPE_CONFIG[resource.type] || TYPE_CONFIG.pdf;
+  const Icon = conf.icon;
+  const itemAuthorized = Boolean(resource.resourcePath) && !resource.restricted;
+  const maskedPath = itemAuthorized ? resource.resourcePath : null;
+
+  return (
+    <div
+      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 rounded-xl border p-4 transition ${
+        itemAuthorized
+          ? 'border-ink-200/80 bg-white hover:border-primary-300 hover:shadow-xs'
+          : 'border-ink-200/60 bg-white/70 opacity-90'
+      }`}
+    >
+      {/* Left: Type Icon, Title, Description, Type badge */}
+      <div className="flex items-start gap-3.5 min-w-0 flex-1">
+        <span className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl font-bold ${conf.iconBg}`}>
+          <Icon className="h-5 w-5" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2 mb-1">
+            <h4 className="text-sm font-semibold text-ink-900 break-words">{resource.title}</h4>
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${conf.badgeClass}`}
+            >
+              {conf.label}
+            </span>
+          </div>
+          {resource.description && (
+            <p className="text-xs text-ink-500 leading-relaxed line-clamp-2">{resource.description}</p>
+          )}
+        </div>
+      </div>
+
+      {/* Right: Open Document Link Button (Authorized) or Locked Status (Unauthorized) */}
+      <div className="flex items-center gap-2 shrink-0 sm:self-center">
+        {itemAuthorized && maskedPath ? (
+          <Link
+            to={maskedPath}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700 active:bg-primary-800"
+          >
+            <span>Open {conf.label}</span>
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Link>
+        ) : itemAuthorized ? (
+          <span className="text-xs text-ink-400 italic">No link available</span>
+        ) : (
+          <span
+            className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-ink-50 px-3 py-1.5 text-xs font-medium text-ink-600"
+            title="Course access required to open this resource"
+          >
+            <Lock className="h-3.5 w-3.5 text-ink-400" />
+            <span>Locked</span>
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
  * Single Course Resources Section (rendered in a responsive vertical stack)
  */
 function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery }) {
   const [open, setOpen] = useState(defaultOpen);
+  // Folders start closed by default; clicking one opens only that topic's files
+  const [openTopicKey, setOpenTopicKey] = useState(null);
   const { course, resources, isAuthorized, restriction } = group;
 
   // Filter resources by type and search query
@@ -75,8 +142,9 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
         const query = searchQuery.toLowerCase();
         const matchesTitle = res.title?.toLowerCase().includes(query);
         const matchesDesc = res.description?.toLowerCase().includes(query);
+        const matchesTopic = res.topicTitle?.toLowerCase().includes(query);
         const matchesCourse = course.title?.toLowerCase().includes(query);
-        if (!matchesTitle && !matchesDesc && !matchesCourse) {
+        if (!matchesTitle && !matchesDesc && !matchesTopic && !matchesCourse) {
           return false;
         }
       }
@@ -84,12 +152,19 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
     });
   }, [resources, typeFilter, searchQuery, course.title]);
 
-  // In search mode, hide course if neither course title nor any resource matches
+  const topicFolders = useMemo(
+    () => groupCourseResourcesByTopic(filteredResources),
+    [filteredResources]
+  );
+
+  // In search/filter mode, hide course if neither course title nor any resource matches
   if (searchQuery) {
     const courseMatches = course.title?.toLowerCase().includes(searchQuery.toLowerCase());
     if (!courseMatches && filteredResources.length === 0) {
       return null;
     }
+  } else if (typeFilter && typeFilter !== 'all' && filteredResources.length === 0) {
+    return null;
   }
 
   const coursePriceText =
@@ -99,7 +174,8 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
         : 'Free'
       : '';
 
-  const lessonCount = Number(course.lessonCount) || 0;
+  // Count only visible study materials in this course (not video lessonCount)
+  const visibleMaterialsCount = filteredResources.length;
 
   return (
     <div className="card overflow-hidden border border-ink-100 shadow-xs transition hover:border-ink-200">
@@ -151,8 +227,13 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
 
             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-ink-500">
               <span>
-                {lessonCount} recent interview {lessonCount === 1 ? 'material' : 'materials'}
+                {visibleMaterialsCount} {visibleMaterialsCount === 1 ? 'study material' : 'study materials'}
               </span>
+              {topicFolders.length > 0 && (
+                <span>
+                  {topicFolders.length} {topicFolders.length === 1 ? 'topic' : 'topics'}
+                </span>
+              )}
               {coursePriceText && <span>{coursePriceText}</span>}
               {!isAuthorized && (
                 <span className="text-amber-700 font-medium">Enrollment required to open files</span>
@@ -204,76 +285,100 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
             </div>
           )}
 
-          {/* Resources Vertical List — each resource occupies a full-width row below the previous */}
-          {filteredResources.length === 0 ? (
+          {/* Topic Folders List */}
+          {topicFolders.length === 0 ? (
             <p className="text-xs text-ink-500 italic py-2">
               No study materials have been uploaded for this course yet.
             </p>
           ) : (
             <div className="flex flex-col space-y-2.5">
-              {filteredResources.map((resource) => {
-                const conf = TYPE_CONFIG[resource.type] || TYPE_CONFIG.pdf;
-                const Icon = conf.icon;
-                const itemAuthorized = Boolean(resource.resourcePath) && !resource.restricted;
-                const maskedPath = itemAuthorized ? resource.resourcePath : null;
-
+              {topicFolders.map((folder) => {
+                const isFolderOpen = openTopicKey === folder.topicKey;
                 return (
                   <div
-                    key={resource.id || resource._id}
-                    className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 rounded-xl border p-4 transition ${
-                      itemAuthorized
-                        ? 'border-ink-200/80 bg-white hover:border-primary-300 hover:shadow-xs'
-                        : 'border-ink-200/60 bg-white/70 opacity-90'
+                    key={folder.topicKey}
+                    className={`overflow-hidden rounded-xl border transition ${
+                      isFolderOpen
+                        ? 'border-primary-300 bg-white shadow-xs'
+                        : 'border-ink-200/80 bg-white hover:border-primary-200'
                     }`}
                   >
-                    {/* Left: Type Icon, Title, Description, Type badge */}
-                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                      <span
-                        className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl font-bold ${conf.iconBg}`}
-                      >
-                        <Icon className="h-5 w-5" />
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2 mb-1">
-                          <h4 className="text-sm font-semibold text-ink-900 break-words">
-                            {resource.title}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenTopicKey((prev) => (prev === folder.topicKey ? null : folder.topicKey))
+                      }
+                      aria-expanded={isFolderOpen}
+                      className="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition hover:bg-ink-50/60"
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        <span
+                          className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl ${
+                            isFolderOpen
+                              ? 'bg-primary-600 text-white shadow-xs'
+                              : 'bg-primary-50 text-primary-600'
+                          }`}
+                        >
+                          {isFolderOpen ? (
+                            <FolderOpen className="h-[18px] w-[18px]" aria-hidden="true" />
+                          ) : (
+                            <Folder className="h-[18px] w-[18px]" aria-hidden="true" />
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <h4 className="truncate text-sm font-semibold text-ink-900">
+                            {folder.topicTitle}
                           </h4>
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${conf.badgeClass}`}
-                          >
-                            {conf.label}
-                          </span>
-                        </div>
-                        {resource.description && (
-                          <p className="text-xs text-ink-500 leading-relaxed line-clamp-2">
-                            {resource.description}
+                          <p className="text-xs text-ink-500 tabular-nums">
+                            {folder.totalCount} {folder.totalCount === 1 ? 'file' : 'files'}
                           </p>
+                        </div>
+                      </div>
+
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-ink-200 bg-white text-ink-500">
+                        {isFolderOpen ? (
+                          <ChevronUp className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <ChevronDown className="h-4 w-4" aria-hidden="true" />
+                        )}
+                      </span>
+                    </button>
+
+                    {isFolderOpen && (
+                      <div className="border-t border-ink-100 bg-ink-50/35 p-4 space-y-4">
+                        {folder.notes.length > 0 && (
+                          <div className="space-y-2">
+                            <h5 className="text-xs font-bold uppercase tracking-wider text-ink-600">
+                              Notes ({folder.notes.length})
+                            </h5>
+                            <div className="space-y-2">
+                              {folder.notes.map((resource) => (
+                                <ResourceItemRow
+                                  key={resource.id || resource._id}
+                                  resource={resource}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {folder.materials.length > 0 && (
+                          <div className="space-y-2">
+                            <h5 className="text-xs font-bold uppercase tracking-wider text-ink-600">
+                              Materials ({folder.materials.length})
+                            </h5>
+                            <div className="space-y-2">
+                              {folder.materials.map((resource) => (
+                                <ResourceItemRow
+                                  key={resource.id || resource._id}
+                                  resource={resource}
+                                />
+                              ))}
+                            </div>
+                          </div>
                         )}
                       </div>
-                    </div>
-
-                    {/* Right: Open Link Button (Authorized) or Locked Status (Unauthorized) */}
-                    <div className="flex items-center gap-2 shrink-0 sm:self-center">
-                      {itemAuthorized && maskedPath ? (
-                        <Link
-                          to={maskedPath}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700 active:bg-primary-800"
-                        >
-                          <span>Open {conf.label}</span>
-                          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                        </Link>
-                      ) : itemAuthorized ? (
-                        <span className="text-xs text-ink-400 italic">No link available</span>
-                      ) : (
-                        <span
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-ink-50 px-3 py-1.5 text-xs font-medium text-ink-600"
-                          title="Course access required to open this resource"
-                        >
-                          <Lock className="h-3.5 w-3.5 text-ink-400" />
-                          <span>Locked</span>
-                        </span>
-                      )}
-                    </div>
+                    )}
                   </div>
                 );
               })}
