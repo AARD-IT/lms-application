@@ -20,6 +20,13 @@ const {
   sendEventAnnouncementEmails,
   sendEventUpgradeEmails,
 } = require('../services/eventEmailService');
+const {
+  ensurePlacementWorkshopEvent,
+  evaluatePlacementTaskProgress,
+  getBookedEventIdSetForUser,
+  getWorkshopSlotStatus,
+  bookWorkshopSlot,
+} = require('../services/placementWorkshopService');
 
 const APP_TIMEZONE = process.env.APP_TIMEZONE || 'Asia/Kolkata';
 const ALLOWED_EVENT_TYPES = ['webinar', 'workshop', 'program', 'placement', 'other'];
@@ -120,7 +127,7 @@ function buildFields(body = {}) {
  */
 const JOIN_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-function forStudent(event, now = new Date(), accessState = null) {
+function forStudent(event, now = new Date(), accessState = null, slotState = null) {
   const json = event.toJSON ? event.toJSON() : { ...event };
   const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
   const startsAt = new Date(json.startsAt).getTime();
@@ -133,6 +140,13 @@ function forStudent(event, now = new Date(), accessState = null) {
   json.isOngoing = lifecycleStatus === 'ongoing';
   json.isPast = lifecycleStatus === 'past';
 
+  const requiresSlot = Boolean(json.requiresSlotBooking || json.isPlacementWorkshop);
+  json.requiresSlotBooking = requiresSlot;
+  json.isPlacementWorkshop = Boolean(json.isPlacementWorkshop);
+  json.showInPlacementTab = Boolean(json.showInPlacementTab);
+  json.slotBooked = Boolean(slotState?.booked);
+  json.slotBookedAt = slotState?.bookedAt || null;
+
   const hasEventAccess = accessState ? Boolean(accessState.hasAccess) : true;
   json.isRestricted = Boolean(accessState?.isRestricted);
   json.hasAccess = hasEventAccess;
@@ -142,8 +156,10 @@ function forStudent(event, now = new Date(), accessState = null) {
     json.currentPackageName = accessState.currentPackageName;
   }
 
-  if (!hasEventAccess) {
-    // Hard privacy guarantee: never expose private join link to unauthorized or unauthenticated learners.
+  const slotGatePassed = !requiresSlot || Boolean(slotState?.booked && slotState?.eligible !== false);
+
+  if (!hasEventAccess || !slotGatePassed) {
+    // Hard privacy guarantee: never expose private join link to unauthorized or unbooked learners.
     delete json.joinUrl;
     delete json.joinUrlAvailableAt;
     json.joinAvailable = false;
@@ -463,11 +479,12 @@ async function sendEventNotification(
 }
 
 /**
- * GET /api/events?scope=upcoming|ongoing|past|all&type=&search=
+ * GET /api/events?scope=upcoming|ongoing|past|placement|all&type=&search=
  * Public: the events list is part of the marketing surface.
  */
 async function listEvents(req, res, next) {
   try {
+    await ensurePlacementWorkshopEvent();
     const scope = String(req.query.scope || 'upcoming').toLowerCase();
     const typeFilter = req.query.type ? String(req.query.type).toLowerCase() : '';
     const search = req.query.search ? String(req.query.search).trim() : '';
@@ -488,8 +505,11 @@ async function listEvents(req, res, next) {
         { endsAt: { $exists: false }, startsAt: { $lte: now } },
       ];
       sort = { startsAt: -1 };
+    } else if (scope === 'placement') {
+      filter.$or = [{ type: 'placement' }, { isPlacementWorkshop: true }, { showInPlacementTab: true }];
+      sort = { startsAt: 1 };
     } else if (scope === 'all') {
-      sort = { startsAt: -1 };
+      sort = { startsAt: 1 };
     }
 
     if (typeFilter && ALLOWED_EVENT_TYPES.includes(typeFilter)) {
@@ -511,8 +531,34 @@ async function listEvents(req, res, next) {
       .sort(sort)
       .limit(100);
 
-    const accessMap = await evaluateUserEventsAccess(req.user, events);
-    res.json(events.map((event) => forStudent(event, now, accessMap.get(String(event._id)))));
+    const slotEventIds = events
+      .filter((e) => e.requiresSlotBooking || e.isPlacementWorkshop)
+      .map((e) => e._id);
+
+    const [accessMap, bookedSet] = await Promise.all([
+      evaluateUserEventsAccess(req.user, events),
+      req.user && req.user.role !== 'admin' && slotEventIds.length > 0
+        ? getBookedEventIdSetForUser(req.user._id, slotEventIds)
+        : Promise.resolve(new Set()),
+    ]);
+
+    let taskProgress = null;
+    if (req.user && req.user.role !== 'admin' && bookedSet.size > 0) {
+      taskProgress = await evaluatePlacementTaskProgress(req.user._id);
+    }
+
+    res.json(
+      events.map((event) => {
+        const eid = String(event._id);
+        const slotState =
+          req.user?.role === 'admin'
+            ? { booked: true, eligible: true }
+            : bookedSet.has(eid)
+              ? { booked: true, eligible: Boolean(taskProgress?.allTasksSubmitted) }
+              : null;
+        return forStudent(event, now, accessMap.get(eid), slotState);
+      })
+    );
   } catch (err) {
     next(err);
   }
@@ -565,8 +611,19 @@ async function getEvent(req, res, next) {
       .populate('packageIds', 'name identifier tier')
       .populate('promoPackageIds', 'name identifier tier');
     if (!event || !event.published) return res.status(404).json({ error: 'Event not found' });
-    const accessMap = await evaluateUserEventsAccess(req.user, [event]);
-    res.json(forStudent(event, new Date(), accessMap.get(String(event._id))));
+
+    const [accessMap, slotState] = await Promise.all([
+      evaluateUserEventsAccess(req.user, [event]),
+      (event.requiresSlotBooking || event.isPlacementWorkshop) && req.user && req.user.role !== 'admin'
+        ? getWorkshopSlotStatus(event._id, req.user._id).then((st) => ({
+            booked: st.booked,
+            bookedAt: st.bookedAt,
+            eligible: Boolean(st.taskProgress?.allTasksSubmitted),
+          }))
+        : Promise.resolve(req.user?.role === 'admin' ? { booked: true, eligible: true } : null),
+    ]);
+
+    res.json(forStudent(event, new Date(), accessMap.get(String(event._id)), slotState));
   } catch (err) {
     next(err);
   }
@@ -574,7 +631,8 @@ async function getEvent(req, res, next) {
 
 /**
  * POST / GET /api/events/:id/join (authenticated)
- * Validates actual backend package/course entitlement before returning the private join link.
+ * Validates actual backend package/course entitlement AND confirmed placement slot + task completion
+ * (for placement workshops) before returning the private join link.
  */
 async function joinEvent(req, res, next) {
   try {
@@ -594,6 +652,28 @@ async function joinEvent(req, res, next) {
         requiresUpgrade: true,
         upgradeUrl: '/courses?tab=packages',
       });
+    }
+
+    if ((event.requiresSlotBooking || event.isPlacementWorkshop) && req.user?.role !== 'admin') {
+      const slotStatus = await getWorkshopSlotStatus(event._id, req.user._id);
+      if (!slotStatus.taskProgress.hasAllocatedTasks) {
+        return res.status(403).json({
+          error: 'No mentor tasks have been allocated yet. Contact your mentor.',
+          code: 'NO_TASKS_ALLOCATED',
+        });
+      }
+      if (!slotStatus.taskProgress.allTasksSubmitted) {
+        return res.status(403).json({
+          error: 'Complete all allocated SQL, Python, and Data Science tasks in LMS Tasks before attending this placement drive.',
+          code: 'TASKS_PENDING',
+        });
+      }
+      if (!slotStatus.booked) {
+        return res.status(403).json({
+          error: 'Please book your placement slot before joining the drive.',
+          code: 'SLOT_BOOKING_REQUIRED',
+        });
+      }
     }
 
     const now = new Date();
@@ -618,6 +698,62 @@ async function joinEvent(req, res, next) {
       lifecycleStatus,
     });
   } catch (err) {
+    next(err);
+  }
+}
+
+/** GET /api/events/:id/placement-slot (authenticated) */
+async function getPlacementSlot(req, res, next) {
+  try {
+    const event = await Event.findById(req.params.id).lean();
+    if (!event || !event.published) return res.status(404).json({ error: 'Event not found' });
+
+    const accessMap = await evaluateUserEventsAccess(req.user, [event]);
+    const accessState = accessMap.get(String(event._id));
+    if (!accessState?.hasAccess) {
+      return res.status(403).json({
+        error: 'Your current package does not include access to this placement drive.',
+        code: 'EVENT_ACCESS_DENIED',
+        requiresUpgrade: true,
+      });
+    }
+
+    const status = await getWorkshopSlotStatus(event._id, req.user._id);
+    res.json(status);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** POST /api/events/:id/placement-slot (authenticated) */
+async function bookPlacementSlot(req, res, next) {
+  try {
+    const event = await Event.findById(req.params.id).lean();
+    if (!event || !event.published) return res.status(404).json({ error: 'Event not found' });
+    if (!event.requiresSlotBooking && !event.isPlacementWorkshop) {
+      return res.status(400).json({ error: 'This event does not require placement slot booking.' });
+    }
+
+    const accessMap = await evaluateUserEventsAccess(req.user, [event]);
+    const accessState = accessMap.get(String(event._id));
+    if (!accessState?.hasAccess) {
+      return res.status(403).json({
+        error: 'Your current package does not include access to this placement drive.',
+        code: 'EVENT_ACCESS_DENIED',
+        requiresUpgrade: true,
+      });
+    }
+
+    const booking = await bookWorkshopSlot(event._id, req.user._id);
+    res.json(booking);
+  } catch (err) {
+    if (err.status === 403 && err.code) {
+      return res.status(403).json({
+        error: err.message,
+        code: err.code,
+        taskProgress: err.taskProgress || null,
+      });
+    }
     next(err);
   }
 }
@@ -1143,6 +1279,8 @@ module.exports = {
   listEvents,
   getEvent,
   joinEvent,
+  getPlacementSlot,
+  bookPlacementSlot,
   getLatestAnnouncement,
   getAudienceOptions,
   previewEventNotifications,

@@ -103,6 +103,12 @@ const eventSchema = new mongoose.Schema(
     // Draft events stay out of the student-facing list.
     published: { type: Boolean, default: true, index: true },
 
+    // Optional stable slug & flags for seeded workshops requiring task-gated slot booking.
+    slug: { type: String, trim: true, lowercase: true, unique: true, sparse: true },
+    isPlacementWorkshop: { type: Boolean, default: false, index: true },
+    showInPlacementTab: { type: Boolean, default: false, index: true },
+    requiresSlotBooking: { type: Boolean, default: false },
+
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   },
   { timestamps: true }
