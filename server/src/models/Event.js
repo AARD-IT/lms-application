@@ -65,6 +65,19 @@ const eventSchema = new mongoose.Schema(
       emailFailed: { type: Number, default: 0 },
       emailError: { type: String, default: '' },
       notifiedUserIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+      announcementLogs: {
+        type: [
+          {
+            studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+            name: { type: String, default: '' },
+            email: { type: String, default: '' },
+            status: { type: String, enum: ['sent', 'failed', 'skipped'], default: 'sent' },
+            sentAt: { type: Date, default: Date.now },
+            error: { type: String, default: '' },
+          },
+        ],
+        default: [],
+      },
       promoAudienceLabel: { type: String, default: '' },
       promoTargetedCount: { type: Number, default: 0 },
       promoInAppSent: { type: Number, default: 0 },
@@ -72,6 +85,19 @@ const eventSchema = new mongoose.Schema(
       promoEmailFailed: { type: Number, default: 0 },
       promoEmailError: { type: String, default: '' },
       promoNotifiedUserIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+      upgradeLogs: {
+        type: [
+          {
+            studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+            name: { type: String, default: '' },
+            email: { type: String, default: '' },
+            status: { type: String, enum: ['sent', 'failed', 'skipped'], default: 'sent' },
+            sentAt: { type: Date, default: Date.now },
+            error: { type: String, default: '' },
+          },
+        ],
+        default: [],
+      },
     },
 
     // Draft events stay out of the student-facing list.

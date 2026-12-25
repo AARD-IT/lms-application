@@ -6,6 +6,8 @@ const DeviceActivation = require('../models/DeviceActivation');
 const UserEntitlement = require('../models/UserEntitlement');
 const CourseAccess = require('../models/CourseAccess');
 const Enrollment = require('../models/Enrollment');
+const ExternalPaymentVerification = require('../models/ExternalPaymentVerification');
+const PaymentInstallment = require('../models/PaymentInstallment');
 const packageService = require('./packageService');
 const entitlementService = require('./entitlementService');
 const { resolveCategoryByInput } = require('../constants');
@@ -103,7 +105,6 @@ async function resolveBatchSelections({ packageIds = [], targetBatches = [], pac
     }
   }
 
-  // Keep consistent DB tier display order
   resolved.sort((a, b) => Number(a.tier || 0) - Number(b.tier || 0));
   return resolved;
 }
@@ -138,23 +139,71 @@ async function resolveCourseSelection(courseId) {
 }
 
 /**
- * Summarises a learner's highest active LMS package entitlement and flags whether
- * they already hold Full LMS / unrestricted course access.
+ * Resolves a package tier / identifier / packageId string to a DB Package identifier.
  */
-function summarizeLearnerPackage(learner, effectiveAccess) {
+function resolvePackageIdentifierFromRef({ packageId, packageIdentifier, packageTier, pinCategory }, pkgMeta) {
+  const allPackages = pkgMeta?.allPackages || [];
+  const packageByIdMap = pkgMeta?.packageByIdMap || new Map();
+
+  if (packageId) {
+    const pkg = packageByIdMap.get(String(packageId));
+    if (pkg?.identifier) return String(pkg.identifier).toLowerCase();
+  }
+
+  if (packageIdentifier) {
+    const lower = String(packageIdentifier).trim().toLowerCase();
+    const byIdent = allPackages.find((p) => String(p.identifier || '').toLowerCase() === lower);
+    if (byIdent?.identifier) return String(byIdent.identifier).toLowerCase();
+    const cat = resolveCategoryByInput(lower);
+    if (cat?.packageIdentifier) return cat.packageIdentifier;
+  }
+
+  if (packageTier) {
+    const t = String(packageTier).toLowerCase();
+    const targetTierNum = t === 'full_lms' ? 3 : t === 'partial_lms' ? 2 : t === 'basic_lms' ? 1 : 0;
+    if (targetTierNum > 0) {
+      const byTier = allPackages.find((p) => Number(p.tier) === targetTierNum);
+      if (byTier?.identifier) return String(byTier.identifier).toLowerCase();
+    }
+  }
+
+  if (pinCategory) {
+    const cat = resolveCategoryByInput(pinCategory);
+    if (cat?.packageIdentifier) return cat.packageIdentifier;
+  }
+
+  return '';
+}
+
+/**
+ * Summarises a learner's highest active LMS package entitlement and flags whether
+ * they hold Full LMS / unrestricted access via verified, live records.
+ */
+function summarizeLearnerPackage(learner, effectiveAccess, pkgMeta = null) {
   const pinAct = effectiveAccess?.pinState?.isActive ? effectiveAccess.pinState.activation : null;
   const pinPkgId = String(pinAct?.packageIdentifier || '').toLowerCase();
   const pinCategory = String(pinAct?.pinCategory || '').toUpperCase();
+  const now = new Date();
   const liveEntitlements = (effectiveAccess?.activeEntitlements || effectiveAccess?.couponEntitlements || []).filter(
-    (e) => e.status === 'active' && (!e.expiresAt || new Date(e.expiresAt) > new Date())
+    (e) => e.status === 'active' && (!e.expiresAt || new Date(e.expiresAt) > now)
+  );
+
+  const fullAccessPkgIdentifiers = new Set(
+    (pkgMeta?.allPackages || []).filter((p) => p.isFullAccess).map((p) => String(p.identifier || '').toLowerCase())
   );
 
   const holdsExactTier3 = Boolean(
     effectiveAccess?.hasFullCourseAccess ||
       learner?.fullAccess ||
+      fullAccessPkgIdentifiers.has(pinPkgId) ||
       pinPkgId === 'full-lms' ||
       pinCategory === 'C' ||
-      liveEntitlements.some((e) => e.packageIdentifier === 'full-lms' || e.packageTier === 'full_lms')
+      liveEntitlements.some(
+        (e) =>
+          e.packageIdentifier === 'full-lms' ||
+          e.packageTier === 'full_lms' ||
+          fullAccessPkgIdentifiers.has(String(e.packageIdentifier || '').toLowerCase())
+      )
   );
   const holdsExactTier2 =
     pinPkgId === 'advanced-skills' ||
@@ -165,10 +214,15 @@ function summarizeLearnerPackage(learner, effectiveAccess) {
     pinCategory === 'B' ||
     liveEntitlements.some((e) => e.packageIdentifier === 'core-skills' || e.packageTier === 'basic_lms');
 
+  const nameForTier = (tierNum, fallback) => {
+    const match = (pkgMeta?.allPackages || []).find((p) => Number(p.tier) === tierNum);
+    return match?.name || fallback;
+  };
+
   let currentPackageName = '';
-  if (holdsExactTier3) currentPackageName = 'Full LMS Package – Tier 3';
-  else if (holdsExactTier2) currentPackageName = 'Advanced Skills Package – Tier 2';
-  else if (holdsExactTier1) currentPackageName = 'Core Skills Package – Tier 1';
+  if (holdsExactTier3) currentPackageName = nameForTier(3, 'Full LMS Package – Tier 3');
+  else if (holdsExactTier2) currentPackageName = nameForTier(2, 'Advanced Skills Package – Tier 2');
+  else if (holdsExactTier1) currentPackageName = nameForTier(1, 'Core Skills Package – Tier 1');
   else if (liveEntitlements[0]?.packageName) currentPackageName = liveEntitlements[0].packageName;
 
   return {
@@ -213,21 +267,18 @@ function learnerMatchesBatch({
   } = summarizeLearnerPackage(learner, effectiveAccess);
 
   const allowedSet = effectiveAccess.allowedCourseIdSet || new Set();
-  const hasTier3Course = Array.from(tier3DistinctCourseIds).some((cid) => allowedSet.has(cid));
-  const hasTier2DistinctCourse = Array.from(tier2DistinctCourseIds).some((cid) => allowedSet.has(cid));
-  const hasTier1Course = Array.from(tier1CourseIds).some((cid) => allowedSet.has(cid));
+  const hasTier3Course = Array.from(tier3DistinctCourseIds || []).some((cid) => allowedSet.has(cid));
+  const hasTier2DistinctCourse = Array.from(tier2DistinctCourseIds || []).some((cid) => allowedSet.has(cid));
+  const hasTier1Course = Array.from(tier1CourseIds || []).some((cid) => allowedSet.has(cid));
 
-  // Full LMS Package – Tier 3 (includes Generative AI & Data Science)
   if (pkgIdentifier === 'full-lms' || pkgTier === 3 || batchInfo.isFullAccess) {
     return holdsExactTier3 || hasTier3Course;
   }
 
-  // Advanced Skills Package – Tier 2 (Python, SQL, Power BI, Statistics, Workshop)
   if (pkgIdentifier === 'advanced-skills' || pkgTier === 2) {
     return holdsExactTier2 || (!holdsExactTier3 && !hasTier3Course && hasTier2DistinctCourse);
   }
 
-  // Core Skills Package – Tier 1 (Python, SQL, Power BI)
   if (pkgIdentifier === 'core-skills' || pkgTier === 1) {
     return (
       holdsExactTier1 ||
@@ -235,7 +286,6 @@ function learnerMatchesBatch({
     );
   }
 
-  // Custom package fallback (if future packages are added in DB)
   const matchesEntitlementPkg =
     (pinAct && (String(pinAct.packageId || '') === pkgIdStr || pinPkgId === pkgIdentifier)) ||
     liveEntitlements.some(
@@ -315,11 +365,11 @@ async function buildPackageTargetingMeta() {
 function assembleEffectiveAccess({
   learner,
   act,
-  studentEnts,
-  studentGrants,
-  studentEnrs,
+  studentEnts = [],
+  studentGrants = [],
+  studentEnrs = [],
   pkgMeta,
-  publishedCourses,
+  publishedCourses = [],
   now = new Date(),
 }) {
   const { allPackages, packageByIdMap, packageCoursesMap, tier1Pkg, tier2Pkg, tier3Pkg } = pkgMeta;
@@ -327,6 +377,11 @@ function assembleEffectiveAccess({
   for (const g of studentGrants) {
     if (g.suspended && g.courseId) suspendedCourseIdSet.add(String(g.courseId));
   }
+
+  const activeEnts = studentEnts.filter(
+    (ent) => ent.status === 'active' && (!ent.expiresAt || new Date(ent.expiresAt) > now)
+  );
+  const completedEnrs = studentEnrs.filter((enr) => enr.status === 'completed');
 
   const allowedCourseIdSet = new Set();
   const pinIsActive = Boolean(
@@ -357,9 +412,7 @@ function assembleEffectiveAccess({
     }
   }
 
-  for (const ent of studentEnts) {
-    if (ent.expiresAt && new Date(ent.expiresAt) <= now) continue;
-    if (ent.status !== 'active') continue;
+  for (const ent of activeEnts) {
     for (const cid of ent.courseIds || []) {
       const cStr = String(cid);
       if (!suspendedCourseIdSet.has(cStr)) allowedCourseIdSet.add(cStr);
@@ -376,7 +429,8 @@ function assembleEffectiveAccess({
     if (g.courseId) allowedCourseIdSet.add(String(g.courseId));
   }
 
-  for (const enr of studentEnrs) {
+  for (const enr of completedEnrs) {
+    if (!enr.courseId) continue;
     const cStr = String(enr.courseId);
     if (!suspendedCourseIdSet.has(cStr)) allowedCourseIdSet.add(cStr);
   }
@@ -392,38 +446,432 @@ function assembleEffectiveAccess({
     allowedCourseIdSet,
     hasFullCourseAccess: Boolean(learner?.fullAccess),
     pinState: { isActive: pinIsActive, activation: act },
-    activeEntitlements: studentEnts,
-    couponEntitlements: studentEnts.filter((e) => e.source === 'coupon'),
+    activeEntitlements: activeEnts,
+    couponEntitlements: activeEnts.filter((e) => e.source === 'coupon'),
   };
 }
 
 /**
- * Loads all active learners, packages, courses, and entitlement sources in bulk queries
- * so audience listing and dual-group resolution complete in <1s.
+ * Evaluates a learner's complete individual enrollment, payment, and access status
+ * across packages, activations, entitlements, installments, and external payments.
+ */
+function buildLearnerAccessHealth({
+  learner,
+  act = null,
+  studentEnts = [],
+  studentGrants = [],
+  studentEnrs = [],
+  studentExternals = [],
+  studentInstallments = [],
+  pkgMeta,
+  publishedCourses = [],
+  now = new Date(),
+}) {
+  const effectiveAccess = assembleEffectiveAccess({
+    learner,
+    act,
+    studentEnts,
+    studentGrants,
+    studentEnrs,
+    pkgMeta,
+    publishedCourses,
+    now,
+  });
+
+  const summary = summarizeLearnerPackage(learner, effectiveAccess, pkgMeta);
+  const completedEnrs = studentEnrs.filter((e) => e.status === 'completed');
+  const liveCourseGrants = studentGrants.filter(
+    (g) =>
+      !g.suspended &&
+      entitlementService.isLiveGrant(g, now) &&
+      (g.source !== 'package' || effectiveAccess.pinState.isActive) &&
+      g.source !== 'coupon'
+  );
+
+  const hasAdminFullAccess = Boolean(learner?.fullAccess);
+  const hasAnyActiveAccess = Boolean(
+    hasAdminFullAccess ||
+      effectiveAccess.pinState.isActive ||
+      effectiveAccess.activeEntitlements.length > 0 ||
+      completedEnrs.length > 0 ||
+      liveCourseGrants.length > 0 ||
+      effectiveAccess.allowedCourseIdSet.size > 0
+  );
+
+  const hasVerifiedCompletedPackage =
+    completedEnrs.length > 0 ||
+    effectiveAccess.activeEntitlements.length > 0 ||
+    hasAdminFullAccess;
+
+  // Check unpaid/incomplete payment or activation blockers
+  const hasPendingPinPayment =
+    Boolean(
+      act &&
+        (act.paymentStatus === 'pending' ||
+          (!act.isActivated && ['payment_pending', 'not_activated', 'expired', 'revoked'].includes(act.status)))
+    ) && !hasVerifiedCompletedPackage;
+
+  const hasPendingInstallment =
+    !hasAdminFullAccess &&
+    studentInstallments.some(
+      (inst) => ['pending', 'partial'].includes(inst.status) && Number(inst.amount || 0) > Number(inst.paidAmount || 0)
+    );
+
+  const hasVerifiedFullEntitlement =
+    hasAdminFullAccess ||
+    effectiveAccess.activeEntitlements.some((e) => e.packageTier === 'full_lms' || e.packageIdentifier === 'full-lms');
+
+  const unresolvedExternalBalance =
+    !hasVerifiedFullEntitlement &&
+    studentExternals.some(
+      (ext) =>
+        ext.status === 'verified' &&
+        Number(ext.outstandingAmount || 0) > 0 &&
+        !completedEnrs.some(
+          (ce) =>
+            Number(ce.amount || 0) > 0 &&
+            new Date(ce.confirmedAt || ce.createdAt || 0) > new Date(ext.verifiedAt || ext.paymentDate || 0)
+        )
+    );
+
+  const onlyPendingExternal =
+    !hasAnyActiveAccess && studentExternals.some((ext) => ext.status === 'pending_verification');
+
+  const hasPaymentBlock = Boolean(
+    hasPendingPinPayment || hasPendingInstallment || unresolvedExternalBalance || onlyPendingExternal
+  );
+  const hasVerifiedPaidAccess = Boolean(hasAnyActiveAccess && !hasPaymentBlock);
+
+  const activeBatchIdentifiers = new Set();
+  const assignedBatchIdentifiers = new Set();
+
+  for (const pkg of pkgMeta.allPackages || []) {
+    const batchInfo = {
+      packageId: pkg._id,
+      identifier: pkg.identifier,
+      name: pkg.name,
+      tier: pkg.tier,
+      isFullAccess: Boolean(pkg.isFullAccess),
+      courses: pkgMeta.packageCoursesMap.get(String(pkg._id)) || [],
+    };
+    if (
+      hasVerifiedPaidAccess &&
+      learnerMatchesBatch({
+        learner,
+        effectiveAccess,
+        batchInfo,
+        packageByIdMap: pkgMeta.packageByIdMap,
+        tier1CourseIds: pkgMeta.tier1CourseIds,
+        tier2DistinctCourseIds: pkgMeta.tier2DistinctCourseIds,
+        tier3DistinctCourseIds: pkgMeta.tier3DistinctCourseIds,
+      })
+    ) {
+      const ident = String(pkg.identifier).toLowerCase();
+      activeBatchIdentifiers.add(ident);
+      assignedBatchIdentifiers.add(ident);
+    }
+  }
+
+  // Record assigned/pending batches so non-eligible or unpaid members of a batch can still be classified accurately.
+  if (act) {
+    const ident = resolvePackageIdentifierFromRef(
+      {
+        packageId: act.packageId,
+        packageIdentifier: act.packageIdentifier,
+        pinCategory: act.pinCategory,
+      },
+      pkgMeta
+    );
+    if (ident) assignedBatchIdentifiers.add(ident);
+  }
+  for (const ent of studentEnts) {
+    const ident = resolvePackageIdentifierFromRef(
+      {
+        packageId: ent.packageId,
+        packageIdentifier: ent.packageIdentifier,
+        packageTier: ent.packageTier,
+      },
+      pkgMeta
+    );
+    if (ident) assignedBatchIdentifiers.add(ident);
+  }
+  for (const enr of studentEnrs) {
+    const ident = resolvePackageIdentifierFromRef(
+      {
+        packageId: enr.packageId,
+        packageIdentifier: enr.packageIdentifier,
+        packageTier: enr.programSnapshot?.couponTier,
+      },
+      pkgMeta
+    );
+    if (ident) assignedBatchIdentifiers.add(ident);
+  }
+  for (const ext of studentExternals) {
+    const ident = resolvePackageIdentifierFromRef({ packageTier: ext.couponTier }, pkgMeta);
+    if (ident) assignedBatchIdentifiers.add(ident);
+  }
+
+  const fullAccessPkgList = (pkgMeta.allPackages || []).filter((p) => p.isFullAccess);
+  const hasFullAccessTier = Boolean(
+    hasVerifiedPaidAccess &&
+      (summary.holdsExactTier3 ||
+        fullAccessPkgList.some((p) => activeBatchIdentifiers.has(String(p.identifier).toLowerCase())))
+  );
+
+  // Derive accurate display package/tier, enrollment, and payment statuses from DB records
+  let packageName = summary.currentPackageName || '';
+  if (!packageName && assignedBatchIdentifiers.size > 0) {
+    const sortedAssigned = (pkgMeta.allPackages || [])
+      .filter((p) => assignedBatchIdentifiers.has(String(p.identifier).toLowerCase()))
+      .sort((a, b) => Number(b.tier || 0) - Number(a.tier || 0));
+    if (sortedAssigned[0]?.name) packageName = sortedAssigned[0].name;
+  }
+  if (!packageName && (completedEnrs.length > 0 || liveCourseGrants.length > 0)) {
+    packageName = 'Individual Course Access';
+  }
+  if (!packageName) {
+    packageName = 'No Package Assigned';
+  }
+
+  const liveEntitlements = effectiveAccess.activeEntitlements || [];
+  let enrollmentStatus = 'Not Enrolled';
+  if (hasVerifiedPaidAccess && hasAdminFullAccess) {
+    enrollmentStatus = 'Enrolled (Full Access)';
+  } else if (hasVerifiedPaidAccess) {
+    enrollmentStatus = 'Enrolled (Active)';
+  } else if (act && act.paymentStatus === 'verified' && !act.isActivated) {
+    enrollmentStatus = 'Awaiting Activation';
+  } else if (
+    hasPendingPinPayment ||
+    onlyPendingExternal ||
+    studentEnrs.some((e) => e.status === 'pending')
+  ) {
+    enrollmentStatus = 'Pending Activation / Payment';
+  } else if (
+    (act && ['expired', 'revoked'].includes(act.status)) ||
+    studentEnts.some((e) => ['expired', 'revoked'].includes(e.status))
+  ) {
+    enrollmentStatus = 'Expired / Revoked';
+  }
+
+  let paymentStatus = 'Not Paid';
+  if (hasPendingInstallment || unresolvedExternalBalance) {
+    paymentStatus = 'Partial / Balance Due';
+  } else if (
+    act?.paymentStatus === 'verified' ||
+    completedEnrs.some((e) => Number(e.amount || 0) > 0) ||
+    liveEntitlements.some((e) => ['payment', 'coupon', 'pin'].includes(e.source)) ||
+    studentExternals.some((x) => x.status === 'verified' && Number(x.outstandingAmount || 0) <= 0)
+  ) {
+    paymentStatus = 'Verified';
+  } else if (hasAdminFullAccess || completedEnrs.length > 0 || liveCourseGrants.length > 0) {
+    paymentStatus = 'Verified / Authorized';
+  } else if (
+    act?.paymentStatus === 'pending' ||
+    onlyPendingExternal ||
+    studentEnrs.some((e) => e.status === 'pending')
+  ) {
+    paymentStatus = 'Pending';
+  } else if (studentEnrs.some((e) => e.status === 'failed' || e.status === 'refunded')) {
+    paymentStatus = 'Failed / Refunded';
+  }
+
+  return {
+    learner,
+    act,
+    studentEnts,
+    effectiveAccess,
+    summary,
+    hasAnyActiveAccess,
+    hasVerifiedPaidAccess,
+    hasFullAccessTier,
+    hasPaymentBlock,
+    hasPendingPinPayment,
+    hasPendingInstallment,
+    unresolvedExternalBalance,
+    onlyPendingExternal,
+    activeBatchIdentifiers,
+    assignedBatchIdentifiers,
+    currentPackageName: summary.currentPackageName || '',
+    packageName,
+    enrollmentStatus,
+    paymentStatus,
+  };
+}
+
+/**
+ * Single canonical classifier deciding whether an individual learner belongs to:
+ * - 'eligible' (Group A: receives event announcement & authorized meeting link)
+ * - 'upgrade'  (Group B: receives access-upgrade email ONLY, never event announcement or meeting link)
+ * - 'none'     (neither notified nor exposed)
+ *
+ * Guarantees strict mutual exclusion: Group A ∩ Group B = ∅ and returns exact
+ * database-derived access status / ineligibility reason.
+ */
+function classifyLearnerForEvent({
+  health,
+  batchInfos = [],
+  promoBatchInfos = [],
+  courseIdStr = null,
+  courseTitle = '',
+}) {
+  const hasExplicitBatches = batchInfos.length > 0;
+  const hasPromoBatches = promoBatchInfos.length > 0;
+  const isRestricted = hasExplicitBatches || Boolean(courseIdStr) || hasPromoBatches;
+
+  if (!isRestricted) {
+    return {
+      group: 'eligible',
+      isRestricted: false,
+      hasAccess: true,
+      isPromoTarget: false,
+      accessStatus: 'Eligible · Open Event',
+      ineligibilityReason: '',
+    };
+  }
+
+  const courseOk =
+    !courseIdStr ||
+    (health.hasVerifiedPaidAccess && health.effectiveAccess.allowedCourseIdSet.has(String(courseIdStr)));
+
+  const inPromoBatch = promoBatchInfos.some((pb) => {
+    const ident = String(pb.identifier || '').toLowerCase();
+    return health.activeBatchIdentifiers.has(ident) || health.assignedBatchIdentifiers.has(ident);
+  });
+
+  let isEligible = false;
+
+  if (hasExplicitBatches) {
+    const matchesTargetBatch =
+      health.hasVerifiedPaidAccess &&
+      batchInfos.some((b) => {
+        const ident = String(b.identifier || '').toLowerCase();
+        return health.activeBatchIdentifiers.has(ident) || (Boolean(b.isFullAccess) && health.hasFullAccessTier);
+      });
+    isEligible = matchesTargetBatch && courseOk;
+  } else {
+    if (hasPromoBatches) {
+      if (health.hasVerifiedPaidAccess && courseOk) {
+        if (!inPromoBatch) {
+          isEligible = true;
+        } else {
+          isEligible = Boolean(health.hasFullAccessTier);
+        }
+      }
+    } else {
+      isEligible = Boolean(health.hasVerifiedPaidAccess && courseOk);
+    }
+  }
+
+  if (isEligible) {
+    const accessStatus = hasExplicitBatches
+      ? 'Eligible · Authorized Batch Access'
+      : health.hasFullAccessTier
+        ? 'Eligible · Full LMS Access'
+        : 'Eligible · Active Verified Access';
+    return {
+      group: 'eligible',
+      isRestricted: true,
+      hasAccess: true,
+      isPromoTarget: false,
+      accessStatus,
+      ineligibilityReason: '',
+    };
+  }
+
+  let ineligibilityReason = '';
+  const pkgLabel = health.packageName || 'Current package';
+  if (health.hasPendingInstallment || health.unresolvedExternalBalance) {
+    ineligibilityReason = 'Package payment incomplete — outstanding balance or pending installment remaining';
+  } else if (health.onlyPendingExternal) {
+    ineligibilityReason = 'External payment verification pending';
+  } else if (health.act?.paymentStatus === 'pending') {
+    ineligibilityReason = 'Payment status pending verification';
+  } else if (health.act && health.act.paymentStatus === 'verified' && !health.act.isActivated) {
+    ineligibilityReason = 'Account activation incomplete (PIN / package not yet activated)';
+  } else if (
+    (health.act && ['expired', 'revoked'].includes(health.act.status)) ||
+    (!health.hasAnyActiveAccess && (health.studentEnts || []).some((e) => ['expired', 'revoked'].includes(e.status)))
+  ) {
+    ineligibilityReason = 'LMS package access expired or revoked';
+  } else if (!health.hasAnyActiveAccess) {
+    ineligibilityReason = 'No active verified LMS package or course enrollment';
+  } else if (courseIdStr && !courseOk) {
+    ineligibilityReason = courseTitle
+      ? `Missing active enrollment in required course (${courseTitle})`
+      : 'Missing required course enrollment';
+  } else if (hasExplicitBatches) {
+    const targetNames = batchInfos.map((b) => b.name).join(', ');
+    ineligibilityReason = `${pkgLabel} is not included in eligible event batches (${targetNames})`;
+  } else {
+    ineligibilityReason = `${pkgLabel} requires upgrade to Full LMS / eligible tier`;
+  }
+
+  if (hasPromoBatches && inPromoBatch) {
+    return {
+      group: 'upgrade',
+      isRestricted: true,
+      hasAccess: false,
+      isPromoTarget: true,
+      accessStatus: 'Non-Eligible · Upgrade Required',
+      ineligibilityReason,
+    };
+  }
+
+  return {
+    group: 'none',
+    isRestricted: true,
+    hasAccess: false,
+    isPromoTarget: false,
+    accessStatus: 'Not Targeted',
+    ineligibilityReason,
+  };
+}
+
+/**
+ * Loads all active learners, packages, courses, entitlements, and payment records in bulk
+ * queries so audience listing, preview counts, and event notifications complete in a single pass.
  */
 async function loadBulkEventTargetingContext() {
   const now = new Date();
-  const [pkgMeta, activeLearners, publishedCourses, activations, entitlements, grants, completedEnrollments] =
-    await Promise.all([
-      buildPackageTargetingMeta(),
-      User.find({
-        role: { $ne: 'admin' },
-        status: { $nin: ['suspended', 'deleted'] },
-      })
-        .select('_id name email status fullAccess role')
-        .lean(),
-      Course.find({ published: { $ne: false } }).select('_id title slug published').lean(),
-      DeviceActivation.find({ status: { $ne: 'revoked' } })
-        .select(
-          'studentId email isActivated status paymentStatus pinCategory packageIdentifier packageId authorizedCourses programBenefitsSnapshot'
-        )
-        .lean(),
-      UserEntitlement.find({ status: 'active' })
-        .select('studentId status source packageTier packageIdentifier packageName packageId couponCode courseIds expiresAt')
-        .lean(),
-      CourseAccess.find({}).select('studentId courseId active suspended source expiresAt').lean(),
-      Enrollment.find({ status: 'completed', courseId: { $ne: null } }).select('studentId courseId').lean(),
-    ]);
+  const [
+    pkgMeta,
+    activeLearners,
+    publishedCourses,
+    activations,
+    entitlements,
+    grants,
+    enrollments,
+    externals,
+    installments,
+  ] = await Promise.all([
+    buildPackageTargetingMeta(),
+    User.find({
+      role: { $ne: 'admin' },
+      status: { $nin: ['suspended', 'deleted'] },
+    })
+      .select('_id name email status fullAccess role')
+      .lean(),
+    Course.find({ published: { $ne: false } }).select('_id title slug published').lean(),
+    DeviceActivation.find({ status: { $ne: 'revoked' } })
+      .select(
+        'studentId email isActivated status paymentStatus pinCategory packageIdentifier packageId authorizedCourses programBenefitsSnapshot'
+      )
+      .lean(),
+    UserEntitlement.find({})
+      .select('studentId status source packageTier packageIdentifier packageName packageId couponCode courseIds expiresAt')
+      .lean(),
+    CourseAccess.find({}).select('studentId courseId active suspended source expiresAt').lean(),
+    Enrollment.find({})
+      .select('studentId courseId packageId packageIdentifier packageName status amount paidAmount confirmedAt createdAt programSnapshot.couponTier')
+      .lean(),
+    ExternalPaymentVerification.find({})
+      .select('studentId studentEmail status couponTier outstandingAmount isUpgradePayment verifiedAt paymentDate')
+      .lean(),
+    PaymentInstallment.find({ status: { $in: ['pending', 'partial'] } })
+      .select('studentId enrollmentId status amount paidAmount')
+      .lean(),
+  ]);
 
   const activationByStudent = new Map();
   const activationByEmail = new Map();
@@ -432,51 +880,51 @@ async function loadBulkEventTargetingContext() {
     if (act.email) activationByEmail.set(String(act.email).trim().toLowerCase(), act);
   }
 
+  const pushBySid = (map, items, sidFn) => {
+    for (const item of items) {
+      const sid = String(sidFn(item) || '');
+      if (!sid) continue;
+      if (!map.has(sid)) map.set(sid, []);
+      map.get(sid).push(item);
+    }
+  };
+
   const entitlementsByStudent = new Map();
-  for (const ent of entitlements) {
-    if (ent.expiresAt && new Date(ent.expiresAt) <= now) continue;
-    const sid = String(ent.studentId || '');
-    if (!sid) continue;
-    if (!entitlementsByStudent.has(sid)) entitlementsByStudent.set(sid, []);
-    entitlementsByStudent.get(sid).push(ent);
-  }
+  pushBySid(entitlementsByStudent, entitlements, (e) => e.studentId);
 
   const grantsByStudent = new Map();
-  for (const grant of grants) {
-    const sid = String(grant.studentId || '');
-    if (!sid) continue;
-    if (!grantsByStudent.has(sid)) grantsByStudent.set(sid, []);
-    grantsByStudent.get(sid).push(grant);
-  }
+  pushBySid(grantsByStudent, grants, (g) => g.studentId);
 
   const enrollmentsByStudent = new Map();
-  for (const enr of completedEnrollments) {
-    const sid = String(enr.studentId || '');
-    if (!sid || !enr.courseId) continue;
-    if (!enrollmentsByStudent.has(sid)) enrollmentsByStudent.set(sid, []);
-    enrollmentsByStudent.get(sid).push(enr);
-  }
+  pushBySid(enrollmentsByStudent, enrollments, (e) => e.studentId);
+
+  const externalsByStudent = new Map();
+  pushBySid(externalsByStudent, externals, (x) => x.studentId);
+
+  const installmentsByStudent = new Map();
+  pushBySid(installmentsByStudent, installments, (i) => i.studentId);
 
   const learnerStates = activeLearners.map((learner) => {
     const sid = String(learner._id);
     const emailKey = String(learner.email || '').trim().toLowerCase();
     const act = activationByStudent.get(sid) || (emailKey ? activationByEmail.get(emailKey) : null) || null;
-    const studentEnts = entitlementsByStudent.get(sid) || [];
-    const studentGrants = grantsByStudent.get(sid) || [];
-    const studentEnrs = enrollmentsByStudent.get(sid) || [];
+    const health = buildLearnerAccessHealth({
+      learner,
+      act,
+      studentEnts: entitlementsByStudent.get(sid) || [],
+      studentGrants: grantsByStudent.get(sid) || [],
+      studentEnrs: enrollmentsByStudent.get(sid) || [],
+      studentExternals: externalsByStudent.get(sid) || [],
+      studentInstallments: installmentsByStudent.get(sid) || [],
+      pkgMeta,
+      publishedCourses,
+      now,
+    });
 
     return {
       learner,
-      effectiveAccess: assembleEffectiveAccess({
-        learner,
-        act,
-        studentEnts,
-        studentGrants,
-        studentEnrs,
-        pkgMeta,
-        publishedCourses,
-        now,
-      }),
+      effectiveAccess: health.effectiveAccess,
+      health,
     };
   });
 
@@ -561,7 +1009,7 @@ function resolvePromoBatchInfosSyncFromEvent(event, pkgMeta) {
 }
 
 /**
- * Evaluates event access & non-eligible promo membership for a single caller (`req.user`)
+ * Evaluates event access & non-eligible upgrade membership for a single caller (`req.user`)
  * across one or more Event documents so restricted meeting links stay hidden server-side.
  */
 async function evaluateUserEventsAccess(user, events = []) {
@@ -574,8 +1022,11 @@ async function evaluateUserEventsAccess(user, events = []) {
       (Array.isArray(ev.packageIds) && ev.packageIds.length > 0) ||
       Boolean(ev.targetBatch) ||
       Boolean(ev.packageId);
+    const hasPromo =
+      (Array.isArray(ev.promoBatches) && ev.promoBatches.length > 0) ||
+      (Array.isArray(ev.promoPackageIds) && ev.promoPackageIds.length > 0);
     const hasCourse = Boolean(ev.courseId);
-    return hasBatch || hasCourse;
+    return hasBatch || hasPromo || hasCourse;
   });
 
   if (!hasAnyRestricted) {
@@ -605,54 +1056,61 @@ async function evaluateUserEventsAccess(user, events = []) {
   }
 
   const pkgMeta = await buildPackageTargetingMeta();
-  let effectiveAccess = null;
-  let pkgSummary = null;
+  let health = null;
   const userInactive = !user || ['suspended', 'deleted'].includes(user.status);
 
   if (!userInactive) {
     const now = new Date();
     const emailKey = String(user.email || '').trim().toLowerCase();
-    const [publishedCourses, actById, actByEmail, studentEnts, studentGrants, studentEnrs] = await Promise.all([
-      Course.find({ published: { $ne: false } }).select('_id title slug published').lean(),
-      DeviceActivation.findOne({ studentId: user._id, status: { $ne: 'revoked' } })
-        .select(
-          'studentId email isActivated status paymentStatus pinCategory packageIdentifier packageId authorizedCourses programBenefitsSnapshot'
-        )
-        .lean(),
-      emailKey
-        ? DeviceActivation.findOne({ email: emailKey, status: { $ne: 'revoked' } })
-            .select(
-              'studentId email isActivated status paymentStatus pinCategory packageIdentifier packageId authorizedCourses programBenefitsSnapshot'
-            )
-            .lean()
-        : Promise.resolve(null),
-      UserEntitlement.find({ studentId: user._id, status: 'active' })
-        .select('studentId status source packageTier packageIdentifier packageName packageId couponCode courseIds expiresAt')
-        .lean(),
-      CourseAccess.find({ studentId: user._id }).select('studentId courseId active suspended source expiresAt').lean(),
-      Enrollment.find({ studentId: user._id, status: 'completed', courseId: { $ne: null } })
-        .select('studentId courseId')
-        .lean(),
-    ]);
+    const [publishedCourses, actById, actByEmail, studentEnts, studentGrants, studentEnrs, studentExternals, studentInstallments] =
+      await Promise.all([
+        Course.find({ published: { $ne: false } }).select('_id title slug published').lean(),
+        DeviceActivation.findOne({ studentId: user._id, status: { $ne: 'revoked' } })
+          .select(
+            'studentId email isActivated status paymentStatus pinCategory packageIdentifier packageId authorizedCourses programBenefitsSnapshot'
+          )
+          .lean(),
+        emailKey
+          ? DeviceActivation.findOne({ email: emailKey, status: { $ne: 'revoked' } })
+              .select(
+                'studentId email isActivated status paymentStatus pinCategory packageIdentifier packageId authorizedCourses programBenefitsSnapshot'
+              )
+              .lean()
+          : Promise.resolve(null),
+        UserEntitlement.find({ studentId: user._id })
+          .select('studentId status source packageTier packageIdentifier packageName packageId couponCode courseIds expiresAt')
+          .lean(),
+        CourseAccess.find({ studentId: user._id }).select('studentId courseId active suspended source expiresAt').lean(),
+        Enrollment.find({ studentId: user._id })
+          .select('studentId courseId packageId packageIdentifier packageName status amount paidAmount confirmedAt createdAt programSnapshot.couponTier')
+          .lean(),
+        ExternalPaymentVerification.find({ studentId: user._id })
+          .select('studentId status couponTier outstandingAmount isUpgradePayment verifiedAt paymentDate')
+          .lean(),
+        PaymentInstallment.find({ studentId: user._id, status: { $in: ['pending', 'partial'] } })
+          .select('studentId enrollmentId status amount paidAmount')
+          .lean(),
+      ]);
 
-    effectiveAccess = assembleEffectiveAccess({
+    health = buildLearnerAccessHealth({
       learner: user,
       act: actById || actByEmail || null,
       studentEnts,
       studentGrants,
       studentEnrs,
+      studentExternals,
+      studentInstallments,
       pkgMeta,
       publishedCourses,
       now,
     });
-    pkgSummary = summarizeLearnerPackage(user, effectiveAccess);
   }
 
   for (const ev of events) {
     const batchInfos = resolveBatchInfosSyncFromEvent(ev, pkgMeta);
     const promoBatchInfos = resolvePromoBatchInfosSyncFromEvent(ev, pkgMeta);
     const courseIdStr = ev.courseId ? String(ev.courseId?._id || ev.courseId) : null;
-    const isRestricted = batchInfos.length > 0 || Boolean(courseIdStr);
+    const isRestricted = batchInfos.length > 0 || promoBatchInfos.length > 0 || Boolean(courseIdStr);
 
     if (!isRestricted) {
       accessMap.set(String(ev._id), {
@@ -660,12 +1118,12 @@ async function evaluateUserEventsAccess(user, events = []) {
         hasAccess: true,
         isPromoTarget: false,
         requiresUpgrade: false,
-        currentPackageName: pkgSummary?.currentPackageName || '',
+        currentPackageName: health?.currentPackageName || '',
       });
       continue;
     }
 
-    if (userInactive || !effectiveAccess) {
+    if (userInactive || !health) {
       accessMap.set(String(ev._id), {
         isRestricted: true,
         hasAccess: false,
@@ -676,44 +1134,19 @@ async function evaluateUserEventsAccess(user, events = []) {
       continue;
     }
 
-    const batchOk =
-      batchInfos.length === 0 ||
-      batchInfos.some((batchInfo) =>
-        learnerMatchesBatch({
-          learner: user,
-          effectiveAccess,
-          batchInfo,
-          packageByIdMap: pkgMeta.packageByIdMap,
-          tier1CourseIds: pkgMeta.tier1CourseIds,
-          tier2DistinctCourseIds: pkgMeta.tier2DistinctCourseIds,
-          tier3DistinctCourseIds: pkgMeta.tier3DistinctCourseIds,
-        })
-      );
-
-    const courseOk = !courseIdStr || effectiveAccess.allowedCourseIdSet.has(courseIdStr);
-    const hasAccess = batchOk && courseOk;
-
-    const isPromoTarget =
-      !hasAccess &&
-      !pkgSummary.holdsExactTier3 &&
-      promoBatchInfos.some((promoBatch) =>
-        learnerMatchesBatch({
-          learner: user,
-          effectiveAccess,
-          batchInfo: promoBatch,
-          packageByIdMap: pkgMeta.packageByIdMap,
-          tier1CourseIds: pkgMeta.tier1CourseIds,
-          tier2DistinctCourseIds: pkgMeta.tier2DistinctCourseIds,
-          tier3DistinctCourseIds: pkgMeta.tier3DistinctCourseIds,
-        })
-      );
+    const decision = classifyLearnerForEvent({
+      health,
+      batchInfos,
+      promoBatchInfos,
+      courseIdStr,
+    });
 
     accessMap.set(String(ev._id), {
-      isRestricted: true,
-      hasAccess,
-      isPromoTarget,
-      requiresUpgrade: !hasAccess,
-      currentPackageName: pkgSummary.currentPackageName || '',
+      isRestricted: decision.isRestricted,
+      hasAccess: decision.hasAccess,
+      isPromoTarget: decision.isPromoTarget,
+      requiresUpgrade: !decision.hasAccess,
+      currentPackageName: health.currentPackageName || '',
     });
   }
 
@@ -722,12 +1155,11 @@ async function evaluateUserEventsAccess(user, events = []) {
 
 /**
  * Computes two strictly separated deduplicated learner groups for an Event:
- * - Group A (`learners`/`recipientIds`): Eligible event-access recipients (targetBatches ∩ courseId,
- *   or all active learners if neither batch nor course is set).
- * - Group B (`promoLearners`/`promoRecipientIds`): Admin-selected non-eligible batches who do NOT
- *   qualify for Group A and do NOT already hold Full LMS / alternative valid event access.
+ * - Group A (`learners`/`recipientIds`): Eligible event-access recipients.
+ * - Group B (`promoLearners`/`promoRecipientIds`): Non-eligible students in selected
+ *   Section B batches who must ONLY receive the Access Upgrade email, never the event announcement.
  *
- * Priority rule: if a learner belongs to Group A, they are excluded from Group B even if also in a promo batch.
+ * Strictly prevents sending both templates to the same user or email address.
  */
 async function resolveEventRecipients({
   packageIds = [],
@@ -752,96 +1184,90 @@ async function resolveEventRecipients({
     audienceLabel = batchSummary;
   } else if (courseInfo) {
     audienceLabel = courseInfo.title;
+  } else if (promoBatchInfos.length > 0) {
+    audienceLabel = 'All eligible learners (verified access)';
   }
 
   const promoAudienceLabel = promoBatchInfos.map((b) => b.name).join(', ');
+  const ctx = await loadBulkEventTargetingContext();
+  const targetCourseIdStr = courseInfo ? String(courseInfo._id) : null;
+  const targetCourseTitle = courseInfo?.title || '';
 
-  if (batchInfos.length === 0 && !courseInfo) {
-    const activeLearners = await User.find({
-      role: { $ne: 'admin' },
-      status: { $nin: ['suspended', 'deleted'] },
-    })
-      .select('_id name email status fullAccess role')
-      .lean();
+  const formatStudentRecord = (learner, health, decision) => ({
+    ...learner,
+    studentId: String(learner._id),
+    name: learner.name || '',
+    email: learner.email || '',
+    currentPackageName: health.currentPackageName || promoBatchInfos[0]?.name || '',
+    packageName: health.packageName || 'No Package Assigned',
+    enrollmentStatus: health.enrollmentStatus || 'Not Enrolled',
+    paymentStatus: health.paymentStatus || 'Not Paid',
+    accessStatus: decision.accessStatus || '',
+    ineligibilityReason: decision.ineligibilityReason || '',
+  });
+
+  if (batchInfos.length === 0 && !courseInfo && promoBatchInfos.length === 0) {
+    const openLearners = ctx.learnerStates.map(({ learner, health }) =>
+      formatStudentRecord(learner, health, {
+        accessStatus: 'Eligible · Open Event',
+        ineligibilityReason: '',
+      })
+    );
     return {
       batchInfo: null,
       batchInfos: [],
-      promoBatchInfos,
-      promoAudienceLabel,
+      promoBatchInfos: [],
+      promoAudienceLabel: '',
       courseInfo: null,
       audienceLabel,
-      learners: activeLearners,
-      recipientIds: activeLearners.map((u) => u._id),
-      // Unrestricted events already include everyone in Group A, so zero learners are ineligible.
+      learners: openLearners,
+      recipientIds: openLearners.map((u) => u._id),
       promoLearners: [],
       promoRecipientIds: [],
+      overlapExcludedCount: 0,
     };
   }
 
-  const ctx = await loadBulkEventTargetingContext();
-  const targetCourseIdStr = courseInfo ? String(courseInfo._id) : null;
   const matchingLearners = [];
+  const promoLearners = [];
   const seenEligibleIds = new Set();
+  const seenEligibleEmails = new Set();
+  const seenPromoIds = new Set();
+  const candidateUpgradeList = [];
 
-  for (const { learner, effectiveAccess } of ctx.learnerStates) {
+  for (const { learner, health } of ctx.learnerStates) {
     const sid = String(learner._id);
-    if (seenEligibleIds.has(sid)) continue;
+    const emailKey = String(learner.email || '').trim().toLowerCase();
+    const decision = classifyLearnerForEvent({
+      health,
+      batchInfos,
+      promoBatchInfos,
+      courseIdStr: targetCourseIdStr,
+      courseTitle: targetCourseTitle,
+    });
 
-    if (batchInfos.length > 0) {
-      const inAnySelectedBatch = batchInfos.some((batchInfo) =>
-        learnerMatchesBatch({
-          learner,
-          effectiveAccess,
-          batchInfo,
-          packageByIdMap: ctx.packageByIdMap,
-          tier1CourseIds: ctx.tier1CourseIds,
-          tier2DistinctCourseIds: ctx.tier2DistinctCourseIds,
-          tier3DistinctCourseIds: ctx.tier3DistinctCourseIds,
-        })
-      );
-      if (!inAnySelectedBatch) continue;
+    if (decision.group === 'eligible') {
+      if (!seenEligibleIds.has(sid)) {
+        seenEligibleIds.add(sid);
+        if (emailKey) seenEligibleEmails.add(emailKey);
+        matchingLearners.push(formatStudentRecord(learner, health, decision));
+      }
+    } else if (decision.group === 'upgrade') {
+      candidateUpgradeList.push(formatStudentRecord(learner, health, decision));
     }
-
-    if (targetCourseIdStr && !effectiveAccess.allowedCourseIdSet.has(targetCourseIdStr)) {
-      continue;
-    }
-
-    seenEligibleIds.add(sid);
-    matchingLearners.push(learner);
   }
 
-  const promoLearners = [];
-  const seenPromoIds = new Set();
-
-  if (promoBatchInfos.length > 0) {
-    for (const { learner, effectiveAccess } of ctx.learnerStates) {
-      const sid = String(learner._id);
-      // Group A eligibility always takes priority: never send an upgrade prompt to an eligible learner.
-      if (seenEligibleIds.has(sid) || seenPromoIds.has(sid)) continue;
-
-      const summary = summarizeLearnerPackage(learner, effectiveAccess);
-      // Never mark a Full LMS / fullAccess holder as ineligible for a learning event upgrade.
-      if (summary.holdsExactTier3) continue;
-
-      const inSelectedPromoBatch = promoBatchInfos.some((promoBatch) =>
-        learnerMatchesBatch({
-          learner,
-          effectiveAccess,
-          batchInfo: promoBatch,
-          packageByIdMap: ctx.packageByIdMap,
-          tier1CourseIds: ctx.tier1CourseIds,
-          tier2DistinctCourseIds: ctx.tier2DistinctCourseIds,
-          tier3DistinctCourseIds: ctx.tier3DistinctCourseIds,
-        })
-      );
-      if (!inSelectedPromoBatch) continue;
-
-      seenPromoIds.add(sid);
-      promoLearners.push({
-        ...learner,
-        currentPackageName: summary.currentPackageName || promoBatchInfos[0]?.name || '',
-      });
+  let overlapExcludedCount = 0;
+  for (const learner of candidateUpgradeList) {
+    const sid = String(learner._id);
+    const emailKey = String(learner.email || '').trim().toLowerCase();
+    if (seenEligibleIds.has(sid) || (emailKey && seenEligibleEmails.has(emailKey))) {
+      overlapExcludedCount += 1;
+      continue;
     }
+    if (seenPromoIds.has(sid)) continue;
+    seenPromoIds.add(sid);
+    promoLearners.push(learner);
   }
 
   return {
@@ -855,42 +1281,31 @@ async function resolveEventRecipients({
     recipientIds: matchingLearners.map((u) => u._id),
     promoLearners,
     promoRecipientIds: promoLearners.map((u) => u._id),
+    overlapExcludedCount,
   };
 }
 
 /**
- * Returns the existing database-configured batches/packages for the Event form dropdown
- * alongside summary course mappings and eligible learner counts (computed in one bulk pass).
+ * Returns the existing database-configured batches/packages for the Event form dropdowns
+ * alongside summary course mappings and verified vs assigned learner counts.
  */
 async function listEventAudiences() {
   const ctx = await loadBulkEventTargetingContext();
   const batches = [];
 
   for (const pkg of ctx.allPackages) {
+    const ident = String(pkg.identifier).toLowerCase();
     const resolvedCourses = ctx.packageCoursesMap.get(String(pkg._id)) || [];
-    const batchInfo = {
-      packageId: pkg._id,
-      identifier: pkg.identifier,
-      name: pkg.name,
-      tier: pkg.tier,
-      isFullAccess: Boolean(pkg.isFullAccess),
-      courses: resolvedCourses,
-    };
 
     let eligibleLearnerCount = 0;
-    for (const { learner, effectiveAccess } of ctx.learnerStates) {
-      if (
-        learnerMatchesBatch({
-          learner,
-          effectiveAccess,
-          batchInfo,
-          packageByIdMap: ctx.packageByIdMap,
-          tier1CourseIds: ctx.tier1CourseIds,
-          tier2DistinctCourseIds: ctx.tier2DistinctCourseIds,
-          tier3DistinctCourseIds: ctx.tier3DistinctCourseIds,
-        })
-      ) {
+    let totalAssignedCount = 0;
+
+    for (const { health } of ctx.learnerStates) {
+      if (health.activeBatchIdentifiers.has(ident)) {
         eligibleLearnerCount += 1;
+      }
+      if (health.activeBatchIdentifiers.has(ident) || health.assignedBatchIdentifiers.has(ident)) {
+        totalAssignedCount += 1;
       }
     }
 
@@ -903,12 +1318,13 @@ async function listEventAudiences() {
       isFullAccess: Boolean(pkg.isFullAccess),
       courses: resolvedCourses.map((c) => ({ _id: c._id, title: c.title, slug: c.slug })),
       eligibleLearnerCount,
+      totalAssignedCount,
     });
   }
 
   return {
     batches,
-    defaultLabel: 'All eligible learners',
+    defaultLabel: 'All eligible batches',
   };
 }
 
@@ -919,4 +1335,10 @@ module.exports = {
   resolveEventRecipients,
   evaluateUserEventsAccess,
   listEventAudiences,
+  // Exported for direct unit testing of individual classification rules
+  buildLearnerAccessHealth,
+  classifyLearnerForEvent,
+  assembleEffectiveAccess,
+  summarizeLearnerPackage,
+  resolvePackageIdentifierFromRef,
 };

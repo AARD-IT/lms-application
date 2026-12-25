@@ -1,13 +1,22 @@
+const User = require('../models/User');
 const Event = require('../models/Event');
 const { sanitizeHtml } = require('../utils/sanitizeHtml');
+const { appUrl } = require('../utils/url');
 const { notifyUsers } = require('../services/notificationService');
 const activity = require('../services/activityService');
+const settingsService = require('../services/settingsService');
 const {
   resolveEventRecipients,
   evaluateUserEventsAccess,
   listEventAudiences,
 } = require('../services/eventAudienceService');
 const {
+  UPGRADE_EMAIL_SUBJECT,
+  UPGRADE_EMAIL_PARAGRAPHS,
+  UPGRADE_EMAIL_SIGNOFF,
+  buildEventEmail,
+  buildEventUpgradeEmail,
+  countValidDispatchEmails,
   sendEventAnnouncementEmails,
   sendEventUpgradeEmails,
 } = require('../services/eventEmailService');
@@ -168,9 +177,79 @@ function forStudent(event, now = new Date(), accessState = null) {
 }
 
 /**
+ * Computes exact deduplicated and mutually disjoint recipient lists for Group A
+ * (eligible event announcement) and Group B (non-eligible access upgrade notice),
+ * shared by both preview and actual notification dispatch.
+ */
+function computeEventDispatchPlan(
+  audience,
+  {
+    isUpdate = false,
+    existingNotifiedIds = [],
+    existingPromoNotifiedIds = [],
+    forceResend = false,
+    detailsChanged = true,
+  } = {}
+) {
+  const rawLearners = Array.isArray(audience?.learners) ? audience.learners : [];
+  const seen = new Set();
+  const dedupedLearners = [];
+  for (const u of rawLearners) {
+    const sid = String(u?._id || '');
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+    dedupedLearners.push(u);
+  }
+
+  const alreadyNotifiedSet = new Set((existingNotifiedIds || []).map(String));
+  const targetLearners =
+    isUpdate && !forceResend && !detailsChanged
+      ? dedupedLearners.filter((u) => !alreadyNotifiedSet.has(String(u._id)))
+      : dedupedLearners;
+
+  const allEligibleIdSet = new Set(dedupedLearners.map((u) => String(u._id)));
+  const allEligibleEmailSet = new Set(
+    dedupedLearners.map((u) => String(u?.email || '').trim().toLowerCase()).filter(Boolean)
+  );
+
+  const alreadyPromoNotifiedSet = new Set((existingPromoNotifiedIds || []).map(String));
+  const rawPromoLearners = Array.isArray(audience?.promoLearners) ? audience.promoLearners : [];
+  const seenPromo = new Set();
+  const seenPromoEmails = new Set();
+  const targetPromoLearners = [];
+
+  for (const u of rawPromoLearners) {
+    const sid = String(u?._id || '');
+    const em = String(u?.email || '').trim().toLowerCase();
+    if (!sid || seenPromo.has(sid) || allEligibleIdSet.has(sid)) continue;
+    if (em && allEligibleEmailSet.has(em)) continue;
+    seenPromo.add(sid);
+    if (isUpdate && !forceResend && alreadyPromoNotifiedSet.has(sid)) continue;
+    targetPromoLearners.push(u);
+    if (em) seenPromoEmails.add(em);
+  }
+
+  const promoEmailRecipients = targetPromoLearners.filter((u) => {
+    const em = String(u?.email || '').trim().toLowerCase();
+    return em && !allEligibleEmailSet.has(em);
+  });
+
+  return {
+    dedupedLearners,
+    targetLearners,
+    targetPromoLearners,
+    promoEmailRecipients,
+    alreadyNotifiedSet,
+    alreadyPromoNotifiedSet,
+    allEligibleIdSet,
+    allEligibleEmailSet,
+  };
+}
+
+/**
  * Sends two completely separate notifications & emails:
  * - Group A (eligible event audience): actual event notification + announcement email.
- * - Group B (admin-selected non-eligible promo batches): informational upgrade notice + upgrade email,
+ * - Group B (admin-selected non-eligible batches): Access Required upgrade notice + email,
  *   never exposing the private meeting link and never sent to any Group A eligible learner.
  */
 async function sendEventNotification(
@@ -185,38 +264,23 @@ async function sendEventNotification(
   } = {}
 ) {
   try {
-    const rawLearners = Array.isArray(audience?.learners) ? audience.learners : [];
-    const seen = new Set();
-    const dedupedLearners = [];
-    for (const u of rawLearners) {
-      const sid = String(u?._id || '');
-      if (!sid || seen.has(sid)) continue;
-      seen.add(sid);
-      dedupedLearners.push(u);
-    }
+    const plan = computeEventDispatchPlan(audience, {
+      isUpdate,
+      existingNotifiedIds,
+      existingPromoNotifiedIds,
+      forceResend,
+      detailsChanged,
+    });
 
-    const alreadyNotifiedSet = new Set((existingNotifiedIds || []).map(String));
-    const targetLearners =
-      isUpdate && !forceResend && !detailsChanged
-        ? dedupedLearners.filter((u) => !alreadyNotifiedSet.has(String(u._id)))
-        : dedupedLearners;
-
-    // Group B deduplication + strict Group A priority exclusion
-    const allEligibleIdSet = new Set(dedupedLearners.map((u) => String(u._id)));
-    const allEligibleEmailSet = new Set(
-      dedupedLearners.map((u) => String(u?.email || '').trim().toLowerCase()).filter(Boolean)
-    );
-    const alreadyPromoNotifiedSet = new Set((existingPromoNotifiedIds || []).map(String));
-    const rawPromoLearners = Array.isArray(audience?.promoLearners) ? audience.promoLearners : [];
-    const seenPromo = new Set();
-    const targetPromoLearners = [];
-    for (const u of rawPromoLearners) {
-      const sid = String(u?._id || '');
-      if (!sid || seenPromo.has(sid) || allEligibleIdSet.has(sid)) continue;
-      seenPromo.add(sid);
-      if (isUpdate && !forceResend && alreadyPromoNotifiedSet.has(sid)) continue;
-      targetPromoLearners.push(u);
-    }
+    const {
+      targetLearners,
+      targetPromoLearners,
+      promoEmailRecipients,
+      alreadyNotifiedSet,
+      alreadyPromoNotifiedSet,
+      allEligibleIdSet,
+      allEligibleEmailSet,
+    } = plan;
 
     if (!targetLearners.length && !targetPromoLearners.length) {
       return {
@@ -236,10 +300,6 @@ async function sendEventNotification(
 
     const recipients = targetLearners.map((u) => u._id);
     const promoRecipients = targetPromoLearners.map((u) => u._id);
-    const promoEmailRecipients = targetPromoLearners.filter((u) => {
-      const em = String(u?.email || '').trim().toLowerCase();
-      return em && !allEligibleEmailSet.has(em);
-    });
 
     const starts = new Date(event.startsAt);
     const dateStr = starts.toLocaleDateString('en-IN', {
@@ -268,17 +328,7 @@ async function sendEventNotification(
     const locInfo = event.location ? ` · ${event.location}` : '';
     const batchTag = event.targetBatchName ? ` (${event.targetBatchName})` : '';
 
-    const promoMessage = [
-      'Hello Learner,',
-      '',
-      'A live learning session is currently being organized on Analytics Avenue for selected learning packages.',
-      '',
-      'Your current package does not include access to this particular live event.',
-      '',
-      'Upgrade your learning package to unlock access to more live sessions, workshops, and advanced learning opportunities.',
-      '',
-      'Explore the available packages and upgrade your learning experience!',
-    ].join('\n');
+    const promoMessage = [...UPGRADE_EMAIL_PARAGRAPHS, '', ...UPGRADE_EMAIL_SIGNOFF].join('\n');
 
     const [inAppDocs, emailSummary, promoInAppDocs, promoEmailSummary] = await Promise.all([
       recipients.length
@@ -309,13 +359,13 @@ async function sendEventNotification(
             promoRecipients,
             {
               type: 'package_upgrade',
-              title: 'Live Event Happening on Analytics Avenue!',
+              title: UPGRADE_EMAIL_SUBJECT,
               message: promoMessage,
               link: '/courses?tab=packages',
               meta: {
                 isEventPromo: true,
                 eventId: event._id,
-                actionLabel: 'Explore Upgrade Options',
+                actionLabel: 'View Packages',
                 actionTo: '/courses?tab=packages',
                 courseOrPackageName: audience?.promoAudienceLabel || '',
               },
@@ -324,7 +374,7 @@ async function sendEventNotification(
           )
         : Promise.resolve([]),
       promoEmailRecipients.length
-        ? sendEventUpgradeEmails(promoEmailRecipients)
+        ? sendEventUpgradeEmails(promoEmailRecipients, { excludedEmails: allEligibleEmailSet })
         : Promise.resolve({ sent: 0, failed: 0, error: '' }),
     ]);
 
@@ -335,6 +385,27 @@ async function sendEventNotification(
       new Set([...alreadyPromoNotifiedSet, ...promoRecipients.map((id) => String(id))].filter((id) => !allEligibleIdSet.has(id)))
     );
 
+    const existingEvent = isUpdate ? await Event.findById(event._id).select('notificationDelivery').lean() : null;
+    const prevAnnouncementLogs = Array.isArray(existingEvent?.notificationDelivery?.announcementLogs)
+      ? existingEvent.notificationDelivery.announcementLogs
+      : [];
+    const prevUpgradeLogs = Array.isArray(existingEvent?.notificationDelivery?.upgradeLogs)
+      ? existingEvent.notificationDelivery.upgradeLogs
+      : [];
+
+    const mergeLogs = (prevLogs, nextLogs) => {
+      const byKey = new Map();
+      for (const row of prevLogs) {
+        const key = String(row.studentId || row.email || '');
+        if (key) byKey.set(key, row);
+      }
+      for (const row of nextLogs) {
+        const key = String(row.studentId || row.email || '');
+        if (key) byKey.set(key, row);
+      }
+      return Array.from(byKey.values());
+    };
+
     const deliveryRecord = {
       lastSentAt: new Date(),
       audienceLabel: audience?.audienceLabel || 'All eligible learners',
@@ -344,6 +415,7 @@ async function sendEventNotification(
       emailFailed: Number(emailSummary?.failed || 0),
       emailError: emailSummary?.error || '',
       notifiedUserIds: mergedNotified,
+      announcementLogs: mergeLogs(prevAnnouncementLogs, emailSummary?.deliveryLogs || []),
       promoAudienceLabel: audience?.promoAudienceLabel || '',
       promoTargetedCount: promoRecipients.length,
       promoInAppSent: Array.isArray(promoInAppDocs) ? promoInAppDocs.length : 0,
@@ -351,6 +423,7 @@ async function sendEventNotification(
       promoEmailFailed: Number(promoEmailSummary?.failed || 0),
       promoEmailError: promoEmailSummary?.error || '',
       promoNotifiedUserIds: mergedPromoNotified,
+      upgradeLogs: mergeLogs(prevUpgradeLogs, promoEmailSummary?.deliveryLogs || []),
     };
 
     await Event.updateOne({ _id: event._id }, { $set: { notificationDelivery: deliveryRecord } });
@@ -551,6 +624,278 @@ async function joinEvent(req, res, next) {
 
 /* ---------------------------------------------------------------- admin */
 
+/**
+ * POST /api/admin/events/preview-notifications
+ * Dry-run preview of recipient counts and exact rendered email templates for
+ * both Group A (eligible event announcement) and Group B (access upgrade notice).
+ */
+async function previewEventNotifications(req, res, next) {
+  try {
+    const body = req.body || {};
+    const fields = buildFields(body);
+    const existingId = body.eventId ? String(body.eventId).trim() : '';
+    const existing = existingId ? await Event.findById(existingId).lean() : null;
+
+    const batchExplicitlyProvided =
+      fields.packageIds !== undefined ||
+      fields.targetBatches !== undefined ||
+      fields.packageId !== undefined ||
+      fields.targetBatch !== undefined;
+
+    const promoBatchExplicitlyProvided =
+      fields.promoPackageIds !== undefined || fields.promoBatches !== undefined;
+
+    const audience = await resolveEventRecipients({
+      packageIds: batchExplicitlyProvided ? fields.packageIds || [] : existing?.packageIds || [],
+      targetBatches: batchExplicitlyProvided ? fields.targetBatches || [] : existing?.targetBatches || [],
+      packageId: batchExplicitlyProvided ? fields.packageId || null : existing?.packageId || null,
+      targetBatch: batchExplicitlyProvided ? fields.targetBatch || '' : existing?.targetBatch || '',
+      courseId: fields.courseId !== undefined ? fields.courseId : existing?.courseId || null,
+      promoPackageIds: promoBatchExplicitlyProvided ? fields.promoPackageIds || [] : existing?.promoPackageIds || [],
+      promoBatches: promoBatchExplicitlyProvided ? fields.promoBatches || [] : existing?.promoBatches || [],
+    });
+
+    const willPublish = fields.published !== undefined ? Boolean(fields.published) : existing ? existing.published !== false : true;
+    const willNotify =
+      willPublish &&
+      (existing
+        ? body.notifyStudents === true || (!existing.published && body.notifyStudents !== false)
+        : body.notifyStudents !== false);
+
+    const isUpdate = Boolean(existing && existing.published);
+    const detailsChanged = !existing || hasEventDetailsChanged(existing, fields);
+    const plan = computeEventDispatchPlan(audience, {
+      isUpdate,
+      existingNotifiedIds: existing?.notificationDelivery?.notifiedUserIds || [],
+      existingPromoNotifiedIds: existing?.notificationDelivery?.promoNotifiedUserIds || [],
+      forceResend: Boolean(body.forceResend),
+      detailsChanged,
+    });
+
+    const [notificationsEnabled, settings] = await Promise.all([
+      settingsService.isNotificationEnabled('learner', 'newEvent'),
+      settingsService.get(),
+    ]);
+
+    const platformName = settings.general?.platformName || 'Analytics Avenue LMS';
+    const previewEvent = {
+      _id: existing?._id || 'preview',
+      title: fields.title || existing?.title || 'Upcoming LMS Event',
+      type: fields.type || existing?.type || 'webinar',
+      mode: fields.mode || existing?.mode || 'online',
+      startsAt: fields.startsAt || existing?.startsAt || new Date(Date.now() + 48 * 3600 * 1000),
+      endsAt: fields.endsAt !== undefined ? fields.endsAt : existing?.endsAt || null,
+      location: fields.location !== undefined ? fields.location : existing?.location || 'Online',
+      joinUrl: fields.joinUrl !== undefined ? fields.joinUrl : existing?.joinUrl || '',
+      host: fields.host !== undefined ? fields.host : existing?.host || '',
+      summary: fields.summary !== undefined ? fields.summary : existing?.summary || '',
+      descriptionHtml:
+        fields.descriptionHtml !== undefined ? fields.descriptionHtml : existing?.descriptionHtml || '',
+    };
+
+    const eligibleEmailPreview = buildEventEmail({
+      to: 'eligible-student@example.com',
+      name: 'Eligible Student',
+      platformName,
+      event: previewEvent,
+      audienceLabel: audience.audienceLabel,
+      link: `${appUrl()}/events${existing?._id ? `?id=${existing._id}` : ''}`,
+    });
+
+    const upgradeEmailPreview = buildEventUpgradeEmail({
+      to: 'student@example.com',
+    });
+
+    const plannedAnnouncementEmailCount =
+      willNotify && notificationsEnabled ? countValidDispatchEmails(plan.targetLearners) : 0;
+    const plannedUpgradeEmailCount =
+      willNotify && notificationsEnabled
+        ? countValidDispatchEmails(plan.promoEmailRecipients, { excludedEmails: plan.allEligibleEmailSet })
+        : 0;
+
+    const existingDelivery = existing?.notificationDelivery || null;
+    const hasSentBefore = Boolean(existingDelivery?.lastSentAt);
+    const sentAnnouncementEmailCount = Number(existingDelivery?.emailSent || 0);
+    const sentUpgradeEmailCount = Number(existingDelivery?.promoEmailSent || 0);
+
+    // Card display counts: for existing sent events not currently queuing a resend, show actual sent counts.
+    const eventAnnouncementEmailCount =
+      willNotify || !hasSentBefore ? plannedAnnouncementEmailCount : sentAnnouncementEmailCount;
+    const upgradeNotificationEmailCount =
+      willNotify || !hasSentBefore ? plannedUpgradeEmailCount : sentUpgradeEmailCount;
+
+    const includeDetails = Boolean(body.includeDetails);
+    let eligibleStudents;
+    let nonEligibleStudents;
+    let announcementDeliveryRecords;
+    let upgradeDeliveryRecords;
+
+    if (includeDetails) {
+      const serializeStudent = (u) => ({
+        studentId: String(u._id),
+        name: u.name || '—',
+        email: u.email || '',
+        packageName: u.packageName || 'No Package Assigned',
+        enrollmentStatus: u.enrollmentStatus || 'Not Enrolled',
+        paymentStatus: u.paymentStatus || 'Not Paid',
+        accessStatus: u.accessStatus || '',
+        ineligibilityReason: u.ineligibilityReason || '',
+      });
+
+      eligibleStudents = (audience.learners || []).map(serializeStudent);
+      nonEligibleStudents = (audience.promoLearners || []).map(serializeStudent);
+
+      const buildDeliveryRecords = async ({ storedLogs = [], notifiedIds = [], queuedLearners = [], sentAt = null, sentCount = 0 }) => {
+        if (storedLogs.length > 0 && !willNotify) {
+          return storedLogs.map((log) => ({
+            studentId: String(log.studentId || ''),
+            name: log.name || '—',
+            email: log.email || '',
+            status: log.status || 'sent',
+            sentAt: log.sentAt || sentAt || null,
+            error: log.error || '',
+          }));
+        }
+
+        if (!willNotify && hasSentBefore && notifiedIds.length > 0) {
+          const idStrings = notifiedIds.map(String);
+          const users = await User.find({ _id: { $in: idStrings } }).select('_id name email').lean();
+          const userMap = new Map(users.map((u) => [String(u._id), u]));
+          const defaultStatus = sentCount > 0 ? 'sent' : 'logged';
+          return idStrings.map((sid) => {
+            const u = userMap.get(sid);
+            return {
+              studentId: sid,
+              name: u?.name || '—',
+              email: u?.email || '',
+              status: defaultStatus,
+              sentAt: sentAt || null,
+              error: '',
+            };
+          });
+        }
+
+        // Deduplicate valid email addresses in exact dispatch order
+        const seenEmails = new Set();
+        const queuedRecords = [];
+        for (const u of queuedLearners) {
+          const email = String(u?.email || '').trim().toLowerCase();
+          if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || seenEmails.has(email)) continue;
+          seenEmails.add(email);
+          queuedRecords.push({
+            studentId: String(u._id),
+            name: u.name || '—',
+            email: u.email || email,
+            status: notificationsEnabled && willNotify ? 'queued' : 'skipped',
+            sentAt: null,
+            error: !notificationsEnabled ? 'Email notifications disabled in settings' : '',
+          });
+        }
+        return queuedRecords;
+      };
+
+      [announcementDeliveryRecords, upgradeDeliveryRecords] = await Promise.all([
+        buildDeliveryRecords({
+          storedLogs: existingDelivery?.announcementLogs || [],
+          notifiedIds: existingDelivery?.notifiedUserIds || [],
+          queuedLearners: plan.targetLearners,
+          sentAt: existingDelivery?.lastSentAt || null,
+          sentCount: sentAnnouncementEmailCount,
+        }),
+        buildDeliveryRecords({
+          storedLogs: existingDelivery?.upgradeLogs || [],
+          notifiedIds: existingDelivery?.promoNotifiedUserIds || [],
+          queuedLearners: plan.promoEmailRecipients,
+          sentAt: existingDelivery?.lastSentAt || null,
+          sentCount: sentUpgradeEmailCount,
+        }),
+      ]);
+    }
+
+    res.json({
+      eligibleCount: audience.recipientIds.length,
+      nonEligibleCount: audience.promoRecipientIds.length,
+      eventAnnouncementEmailCount,
+      upgradeNotificationEmailCount,
+      sentAnnouncementEmailCount,
+      sentUpgradeEmailCount,
+      plannedAnnouncementEmailCount,
+      plannedUpgradeEmailCount,
+      hasSentBefore,
+      lastSentAt: existingDelivery?.lastSentAt || null,
+      overlapExcludedCount: audience.overlapExcludedCount || 0,
+      audienceLabel: audience.audienceLabel,
+      promoAudienceLabel: audience.promoAudienceLabel,
+      notificationsEnabled,
+      willNotify,
+      ...(includeDetails
+        ? {
+            eligibleStudents,
+            nonEligibleStudents,
+            announcementDeliveryRecords,
+            upgradeDeliveryRecords,
+          }
+        : {}),
+      previews: {
+        eligibleEmail: {
+          subject: eligibleEmailPreview.subject,
+          text: eligibleEmailPreview.text,
+          html: eligibleEmailPreview.html,
+          includesJoinUrl: eligibleEmailPreview.includesJoinUrl,
+          joinStatusNote: eligibleEmailPreview.joinStatusNote,
+        },
+        upgradeEmail: {
+          subject: upgradeEmailPreview.subject,
+          text: upgradeEmailPreview.text,
+          html: upgradeEmailPreview.html,
+        },
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+function hasEventDetailsChanged(existing, fields) {
+  const prevBatchesKey = (
+    Array.isArray(existing.targetBatches) && existing.targetBatches.length > 0
+      ? existing.targetBatches
+      : existing.targetBatch
+        ? [existing.targetBatch]
+        : []
+  )
+    .slice()
+    .sort()
+    .join(',');
+  const nextBatchesKey = (
+    fields.targetBatches !== undefined
+      ? fields.targetBatches
+      : Array.isArray(existing.targetBatches) && existing.targetBatches.length > 0
+        ? existing.targetBatches
+        : existing.targetBatch
+          ? [existing.targetBatch]
+          : []
+  )
+    .slice()
+    .sort()
+    .join(',');
+
+  return (
+    (fields.title !== undefined && fields.title !== existing.title) ||
+    (fields.startsAt !== undefined && new Date(fields.startsAt).getTime() !== new Date(existing.startsAt).getTime()) ||
+    (fields.endsAt !== undefined &&
+      (fields.endsAt ? new Date(fields.endsAt).getTime() : null) !==
+        (existing.endsAt ? new Date(existing.endsAt).getTime() : null)) ||
+    (fields.location !== undefined && fields.location !== existing.location) ||
+    (fields.joinUrl !== undefined && fields.joinUrl !== existing.joinUrl) ||
+    (fields.mode !== undefined && fields.mode !== existing.mode) ||
+    (fields.summary !== undefined && fields.summary !== existing.summary) ||
+    (fields.descriptionHtml !== undefined && fields.descriptionHtml !== existing.descriptionHtml) ||
+    prevBatchesKey !== nextBatchesKey ||
+    (fields.courseId !== undefined && String(fields.courseId || '') !== String(existing.courseId || ''))
+  );
+}
+
 /** GET /api/admin/events/audiences — existing DB batches/packages for event targeting. */
 async function getAudienceOptions(_req, res, next) {
   try {
@@ -739,40 +1084,7 @@ async function updateEvent(req, res, next) {
       fields.courseId = audience.courseInfo ? audience.courseInfo._id : null;
     }
 
-    const prevBatchesKey = (
-      Array.isArray(existing.targetBatches) && existing.targetBatches.length > 0
-        ? existing.targetBatches
-        : existing.targetBatch
-          ? [existing.targetBatch]
-          : []
-    )
-      .slice()
-      .sort()
-      .join(',');
-    const nextBatchesKey = (
-      fields.targetBatches !== undefined
-        ? fields.targetBatches
-        : Array.isArray(existing.targetBatches) && existing.targetBatches.length > 0
-          ? existing.targetBatches
-          : existing.targetBatch
-            ? [existing.targetBatch]
-            : []
-    )
-      .slice()
-      .sort()
-      .join(',');
-
-    const detailsChanged =
-      (fields.title !== undefined && fields.title !== existing.title) ||
-      (fields.startsAt !== undefined && new Date(fields.startsAt).getTime() !== new Date(existing.startsAt).getTime()) ||
-      (fields.endsAt !== undefined &&
-        (fields.endsAt ? new Date(fields.endsAt).getTime() : null) !==
-          (existing.endsAt ? new Date(existing.endsAt).getTime() : null)) ||
-      (fields.location !== undefined && fields.location !== existing.location) ||
-      (fields.joinUrl !== undefined && fields.joinUrl !== existing.joinUrl) ||
-      (fields.mode !== undefined && fields.mode !== existing.mode) ||
-      prevBatchesKey !== nextBatchesKey ||
-      (fields.courseId !== undefined && String(fields.courseId || '') !== String(existing.courseId || ''));
+    const detailsChanged = hasEventDetailsChanged(existing, fields);
 
     const event = await Event.findByIdAndUpdate(req.params.id, fields, {
       new: true,
@@ -826,12 +1138,14 @@ async function deleteEvent(req, res, next) {
 
 module.exports = {
   computeEventLifecycle,
+  computeEventDispatchPlan,
   forStudent,
   listEvents,
   getEvent,
   joinEvent,
   getLatestAnnouncement,
   getAudienceOptions,
+  previewEventNotifications,
   listAllEvents,
   createEvent,
   updateEvent,
