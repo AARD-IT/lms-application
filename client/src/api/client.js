@@ -546,6 +546,10 @@ export const getLatestEventAnnouncement = () =>
   api.get('/events/announcement').then((r) => r.data);
 export const getEvent = (id) => api.get(`/events/${id}`).then((r) => r.data);
 export const joinEvent = (id) => api.post(`/events/${id}/join`).then((r) => r.data);
+export const getPlacementSlotStatus = (id) =>
+  api.get(`/events/${id}/placement-slot`).then((r) => r.data);
+export const bookPlacementSlot = (id) =>
+  api.post(`/events/${id}/placement-slot`).then((r) => r.data);
 
 // --- admin: events ----------------------------------------------------------
 export const getEventAudiences = () => api.get('/admin/events/audiences').then((r) => r.data);

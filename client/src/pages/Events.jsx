@@ -1,29 +1,42 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  AlertCircle,
   Calendar,
+  CalendarCheck,
   CalendarClock,
   CalendarDays,
   CheckCircle2,
   Clock,
   ExternalLink,
+  Loader2,
   Lock,
   MapPin,
   Presentation,
   Radio,
+  RefreshCw,
   Search,
   Sparkles,
   User as UserIcon,
   Video,
   X,
 } from 'lucide-react';
-import { getEvent, getEvents, joinEvent, toErrorMessage } from '../api/client';
+import {
+  bookPlacementSlot,
+  getEvent,
+  getEvents,
+  getPlacementSlotStatus,
+  joinEvent,
+  toErrorMessage,
+} from '../api/client';
 import { usePageMeta } from '../components/layout/DashboardLayout.jsx';
 import { useNotifications } from '../context/NotificationContext.jsx';
 import Badge from '../components/common/Badge.jsx';
 import Button from '../components/common/Button.jsx';
 import EmptyState from '../components/common/EmptyState.jsx';
+import Modal from '../components/common/Modal.jsx';
+import ProgressBar from '../components/common/ProgressBar.jsx';
 import RichText from '../components/common/RichText.jsx';
 import Skeleton from '../components/common/Skeleton.jsx';
 import Tabs from '../components/common/Tabs.jsx';
@@ -43,6 +56,7 @@ const SCOPES = [
   { value: 'upcoming', label: 'Upcoming' },
   { value: 'ongoing', label: 'Ongoing' },
   { value: 'past', label: 'Past Events' },
+  { value: 'placement', label: 'Placement Drive' },
 ];
 
 const MODES = {
@@ -51,8 +65,10 @@ const MODES = {
   hybrid: { label: 'Hybrid', icon: Sparkles, color: 'bg-purple-50 text-purple-700 border-purple-200' },
 };
 
-const dateFormat = { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' };
-const timeFormat = { hour: '2-digit', minute: '2-digit' };
+const PLACEMENT_TRACKS = ['SQL', 'Python', 'Data Science'];
+const IST_TZ = 'Asia/Kolkata';
+const dateFormat = { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: IST_TZ };
+const timeFormat = { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: IST_TZ };
 
 /**
  * Authoritative timestamp-based event lifecycle calculation.
@@ -69,6 +85,37 @@ function computeEventStatus(event, nowMs = Date.now()) {
   return 'past';
 }
 
+function isPlacementEvent(event) {
+  return Boolean(event?.showInPlacementTab || event?.isPlacementWorkshop || event?.type === 'placement');
+}
+
+function isMultiDaySpan(starts, ends) {
+  if (!ends) return false;
+  const startDay = starts.toLocaleDateString('en-CA', { timeZone: IST_TZ });
+  const endDay = ends.toLocaleDateString('en-CA', { timeZone: IST_TZ });
+  return startDay !== endDay;
+}
+
+function formatEventSchedule(starts, ends) {
+  if (isMultiDaySpan(starts, ends)) {
+    return `${starts.toLocaleDateString('en-GB', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: IST_TZ,
+    })} – ${ends.toLocaleDateString('en-GB', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: IST_TZ,
+    })}`;
+  }
+  const timeRange = ends
+    ? `${starts.toLocaleTimeString('en-IN', timeFormat)} – ${ends.toLocaleTimeString('en-IN', timeFormat)}`
+    : starts.toLocaleTimeString('en-IN', timeFormat);
+  return `${starts.toLocaleDateString('en-GB', dateFormat)} · ${timeRange} IST`;
+}
+
 function StatusBadge({ status }) {
   if (status === 'ongoing') {
     return (
@@ -79,11 +126,7 @@ function StatusBadge({ status }) {
     );
   }
   if (status === 'upcoming') {
-    return (
-      <Badge tone="primary">
-        Upcoming
-      </Badge>
-    );
+    return <Badge tone="primary">Upcoming</Badge>;
   }
   return (
     <Badge tone="neutral" icon={CheckCircle2}>
@@ -107,7 +150,304 @@ function countdown(startsAt, nowMs = Date.now()) {
   return null;
 }
 
-function EventDetailsModal({ event, nowMs, onClose, onJoin, joiningId, joinError }) {
+/**
+ * "Book Your Slot" modal displaying real LMS SQL, Python, and Data Science
+ * task completion & enforcing mentor-allocated task eligibility.
+ */
+function PlacementSlotModal({
+  event,
+  open,
+  onClose,
+  onSlotBooked,
+  onJoin,
+  joiningId,
+  nowMs,
+}) {
+  const [slotStatus, setSlotStatus] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const eventId = event?._id || event?.id;
+
+  const loadSlotStatus = useCallback(async () => {
+    if (!eventId) return;
+    setLoading(true);
+    setError('');
+    try {
+      const data = await getPlacementSlotStatus(eventId);
+      setSlotStatus(data);
+    } catch (err) {
+      setError(toErrorMessage(err, 'Unable to load your task eligibility status.'));
+    } finally {
+      setLoading(false);
+    }
+  }, [eventId]);
+
+  useEffect(() => {
+    if (!open || !eventId) return undefined;
+    loadSlotStatus();
+
+    // Auto-refresh progress when returning from LMS Task Submission (/tasks)
+    const onFocus = () => loadSlotStatus();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [open, eventId, loadSlotStatus]);
+
+  const handleConfirmSlot = async () => {
+    if (!eventId) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      const booked = await bookPlacementSlot(eventId);
+      setSlotStatus(booked);
+      onSlotBooked?.(eventId, booked);
+    } catch (err) {
+      setError(toErrorMessage(err, 'Could not confirm your placement slot.'));
+      if (err?.response?.data?.taskProgress) {
+        setSlotStatus((prev) => ({
+          ...(prev || {}),
+          booked: false,
+          taskProgress: err.response.data.taskProgress,
+        }));
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const progress = slotStatus?.taskProgress;
+  const eligibilityStatus = progress?.eligibilityStatus || 'no_tasks_allocated';
+  const isBooked = Boolean(slotStatus?.booked || event?.slotBooked);
+  const isOngoing = event ? computeEventStatus(event, nowMs) === 'ongoing' : false;
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      fixedLayout
+      panelClassName="max-w-2xl"
+      title="Book Your Placement Slot"
+      description={event?.title || 'DATA ANALYTICS & DATA SCIENCE – PLACEMENT DRIVE!'}
+      headerExtra={
+        <Button type="button" size="sm" variant="secondary" onClick={loadSlotStatus} disabled={loading}>
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+          Refresh
+        </Button>
+      }
+      footer={
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Button type="button" variant="secondary" onClick={onClose}>
+            Close
+          </Button>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {!loading && isBooked ? (
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-700">
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  Slot Booked ✓
+                </span>
+                {isOngoing && event?.joinUrl && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => onJoin?.(event)}
+                    loading={joiningId === eventId}
+                  >
+                    Join Drive
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                )}
+              </>
+            ) : !loading && eligibilityStatus === 'tasks_pending' ? (
+              <>
+                <Button type="button" size="sm" variant="secondary" disabled aria-disabled="true">
+                  <CalendarCheck className="h-4 w-4" aria-hidden="true" />
+                  Confirm My Slot
+                </Button>
+                <Button to="/tasks" size="sm" variant="primary">
+                  Complete Tasks
+                </Button>
+              </>
+            ) : !loading && eligibilityStatus === 'no_tasks_allocated' ? (
+              <Button type="button" size="sm" variant="secondary" disabled aria-disabled="true">
+                Contact your mentor
+              </Button>
+            ) : !loading && eligibilityStatus === 'eligible' ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="primary"
+                loading={submitting}
+                disabled={submitting}
+                onClick={handleConfirmSlot}
+              >
+                <CalendarCheck className="h-4 w-4" aria-hidden="true" />
+                Confirm My Slot
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      }
+    >
+      <div className="space-y-5">
+        {/* Required Placement Instructions */}
+        <div className="rounded-xl border border-primary-100 bg-primary-50/60 p-4 text-sm leading-relaxed text-ink-800 space-y-1.5">
+          <p>
+            To participate in the upcoming placement drive, ensure you have completed all SQL, Python, and Data
+            Science tasks allocated by your mentor.
+          </p>
+          <p>Update all your completed notebooks in the LMS Tasks Section.</p>
+          <p className="font-medium text-ink-900">Verify that your submissions are up to date.</p>
+        </div>
+
+        {error && (
+          <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="flex items-center justify-center gap-2 py-10 text-sm text-ink-500">
+            <Loader2 className="h-5 w-5 animate-spin text-primary-600" />
+            Checking your SQL, Python, and Data Science task progress...
+          </div>
+        ) : progress ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-ink-500">
+                Your Mentor-Allocated Task Progress
+              </h4>
+              <span className="text-xs font-semibold tabular-nums text-ink-700">
+                {progress.totalCompleted} / {progress.totalAllocated} completed
+              </span>
+            </div>
+
+            <div className="space-y-3">
+              {PLACEMENT_TRACKS.map((trackName) => {
+                const track = progress.tracks?.[trackName] || {
+                  domain: trackName,
+                  completed: 0,
+                  total: 0,
+                  pendingTasks: [],
+                };
+                const pct = track.total > 0 ? Math.round((track.completed / track.total) * 100) : 0;
+                const isDone = track.total > 0 && track.pendingTasks.length === 0;
+
+                return (
+                  <div
+                    key={trackName}
+                    className="rounded-xl border border-ink-200 bg-white p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-ink-900">{trackName}</span>
+                        {track.total === 0 ? (
+                          <Badge tone="neutral">No tasks allocated</Badge>
+                        ) : isDone ? (
+                          <Badge tone="success" icon={CheckCircle2}>
+                            All submitted
+                          </Badge>
+                        ) : (
+                          <Badge tone="warning">
+                            {track.pendingTasks.length} pending
+                          </Badge>
+                        )}
+                      </div>
+                      <span className="text-xs font-semibold tabular-nums text-ink-700">
+                        {track.completed} / {track.total}
+                      </span>
+                    </div>
+
+                    <div className="mt-2.5">
+                      <ProgressBar
+                        value={pct}
+                        tone={isDone ? 'success' : 'primary'}
+                        label={`${trackName} progress`}
+                      />
+                    </div>
+
+                    {track.pendingTasks.length > 0 && (
+                      <div className="mt-3 rounded-lg border border-amber-200/80 bg-amber-50/50 px-3 py-2">
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">
+                          Pending Tasks
+                        </p>
+                        <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs text-amber-950">
+                          {track.pendingTasks.map((task) => (
+                            <li key={task.id}>
+                              {task.title}
+                              {task.status === 'needs_revision' ? ' (Needs revision — resubmit in Tasks)' : ''}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Eligibility Result Banner */}
+            {isBooked ? (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
+                <p className="flex items-center gap-1.5 font-bold text-emerald-800">
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  Slot Booked ✓
+                </p>
+                <p className="mt-1 leading-relaxed">
+                  Your placement drive slot is confirmed
+                  {slotStatus?.bookedAt
+                    ? ` (${new Date(slotStatus.bookedAt).toLocaleString('en-IN', {
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      })})`
+                    : ''}
+                  . You are cleared to attend once the drive link becomes active.
+                </p>
+              </div>
+            ) : eligibilityStatus === 'no_tasks_allocated' ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950">
+                <p className="font-bold">Contact your mentor</p>
+                <p className="mt-1 leading-relaxed text-amber-900">
+                  No SQL, Python, or Data Science tasks have been allocated to your account yet. Contact your mentor
+                  before booking your placement slot.
+                </p>
+              </div>
+            ) : eligibilityStatus === 'tasks_pending' ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950">
+                <p className="font-bold">Slot booking disabled until all tasks are submitted</p>
+                <p className="mt-1 leading-relaxed text-amber-900">
+                  You still have {progress.totalPending} pending task{progress.totalPending === 1 ? '' : 's'}. Click{' '}
+                  <strong>Complete Tasks</strong> below to open the LMS Task Submission page, then return here to see
+                  your updated progress.
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
+                <p className="font-bold text-emerald-800">All allocated tasks verified!</p>
+                <p className="mt-1 leading-relaxed">
+                  Book your placement drive slot using the link below.
+                </p>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </div>
+    </Modal>
+  );
+}
+
+function EventDetailsModal({
+  event,
+  nowMs,
+  onClose,
+  onJoin,
+  onOpenSlotModal,
+  joiningId,
+  joinError,
+}) {
   if (!event) return null;
 
   const starts = new Date(event.startsAt);
@@ -116,15 +456,15 @@ function EventDetailsModal({ event, nowMs, onClose, onJoin, joiningId, joinError
   const isOngoing = eventStatus === 'ongoing';
   const isPast = eventStatus === 'past';
   const hasEventAccess = event.hasAccess !== false;
+  const needsSlot = Boolean(event.requiresSlotBooking || event.isPlacementWorkshop);
+  const slotBooked = Boolean(event.slotBooked);
 
   const { label: typeLabel, icon: TypeIcon, tone } = TYPES[event.type] || TYPES.other;
   const modeKey = (event.mode || 'online').toLowerCase();
   const modeInfo = MODES[modeKey] || MODES.online;
   const ModeIcon = modeInfo.icon;
 
-  const timeRange = ends
-    ? `${starts.toLocaleTimeString('en-GB', timeFormat)} – ${ends.toLocaleTimeString('en-GB', timeFormat)}`
-    : starts.toLocaleTimeString('en-GB', timeFormat);
+  const scheduleText = formatEventSchedule(starts, ends);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6">
@@ -142,56 +482,48 @@ function EventDetailsModal({ event, nowMs, onClose, onJoin, joiningId, joinError
         initial={{ opacity: 0, scale: 0.95, y: 16 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95, y: 16 }}
-        className="relative z-10 w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl sm:p-8"
+        className="relative z-10 max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl sm:p-8"
       >
         <button
           type="button"
           onClick={onClose}
           aria-label="Close dialog"
-          className="absolute right-4 top-4 rounded-lg p-2 text-ink-400 hover:bg-ink-100 hover:text-ink-700 transition"
+          className="absolute right-4 top-4 rounded-lg p-2 text-ink-400 transition hover:bg-ink-100 hover:text-ink-700"
         >
           <X className="h-5 w-5" />
         </button>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 pr-8">
           <StatusBadge status={eventStatus} />
           <Badge tone={tone} icon={TypeIcon}>
             {typeLabel}
           </Badge>
-          <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${modeInfo.color}`}>
+          {event.isPlacementWorkshop && <Badge tone="primary">Placement Workshop</Badge>}
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${modeInfo.color}`}
+          >
             <ModeIcon className="h-3 w-3" />
             {modeInfo.label}
           </span>
         </div>
 
-        <h2 className="mt-3 text-xl font-bold text-ink-900 sm:text-2xl leading-snug">
-          {event.title}
-        </h2>
+        <h2 className="mt-3 text-xl font-bold leading-snug text-ink-900 sm:text-2xl">{event.title}</h2>
 
         {event.summary && (
-          <p className="mt-2 text-sm text-ink-600 leading-relaxed font-medium">
-            {event.summary}
-          </p>
+          <p className="mt-2 text-sm font-medium leading-relaxed text-ink-600">{event.summary}</p>
         )}
 
-        <div className="mt-5 grid gap-3 rounded-xl border border-ink-100 bg-surface-muted p-4 sm:grid-cols-2 text-xs">
+        <div className="mt-5 grid gap-3 rounded-xl border border-ink-100 bg-surface-muted p-4 text-xs sm:grid-cols-2">
           <div className="flex items-center gap-2.5 text-ink-700">
-            <Calendar className="h-4 w-4 text-primary-600 shrink-0" />
+            <Calendar className="h-4 w-4 shrink-0 text-primary-600" />
             <span>
-              <strong>Date:</strong> {starts.toLocaleDateString('en-GB', dateFormat)}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2.5 text-ink-700">
-            <Clock className="h-4 w-4 text-primary-600 shrink-0" />
-            <span>
-              <strong>Time:</strong> {timeRange}
+              <strong>Schedule:</strong> {scheduleText}
             </span>
           </div>
 
           {event.location && (
             <div className="flex items-center gap-2.5 text-ink-700">
-              <MapPin className="h-4 w-4 text-primary-600 shrink-0" />
+              <MapPin className="h-4 w-4 shrink-0 text-primary-600" />
               <span>
                 <strong>Venue/Location:</strong> {event.location}
               </span>
@@ -200,9 +532,9 @@ function EventDetailsModal({ event, nowMs, onClose, onJoin, joiningId, joinError
 
           {event.host && (
             <div className="flex items-center gap-2.5 text-ink-700">
-              <UserIcon className="h-4 w-4 text-primary-600 shrink-0" />
+              <UserIcon className="h-4 w-4 shrink-0 text-primary-600" />
               <span>
-                <strong>Instructor / Host:</strong> {event.host}
+                <strong>Mentor / Host:</strong> {event.host}
               </span>
             </div>
           )}
@@ -210,10 +542,10 @@ function EventDetailsModal({ event, nowMs, onClose, onJoin, joiningId, joinError
 
         {hasRichText(event.descriptionHtml) && (
           <div className="mt-6 border-t border-ink-100 pt-5">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-ink-400 mb-2">
+            <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-ink-400">
               Event Details &amp; Agenda
             </h4>
-            <RichText html={event.descriptionHtml} className="text-sm" />
+            <RichText html={event.descriptionHtml} className="text-sm leading-relaxed" />
           </div>
         )}
 
@@ -244,45 +576,94 @@ function EventDetailsModal({ event, nowMs, onClose, onJoin, joiningId, joinError
             Close
           </Button>
 
-          {!hasEventAccess ? (
-            <Button to="/courses?tab=packages" variant="primary">
-              Explore Upgrade Options
-            </Button>
-          ) : isPast ? (
-            <Button variant="secondary" disabled aria-disabled="true">
-              Session Ended
-            </Button>
-          ) : isOngoing && event.joinUrl ? (
-            <Button
-              type="button"
-              onClick={() => onJoin(event)}
-              loading={joiningId === (event._id || event.id)}
-              variant="primary"
-              className="bg-primary-600 text-white font-semibold shadow-md"
-            >
-              Join Session Now
-              <ExternalLink className="h-4 w-4 ml-1" />
-            </Button>
-          ) : event.joinUrlAvailableAt ? (
-            <span className="text-xs text-ink-500 font-medium">
-              Joining link opens on{' '}
-              {new Date(event.joinUrlAvailableAt).toLocaleDateString('en-GB', {
-                day: 'numeric',
-                month: 'short',
-              })}
-            </span>
-          ) : (
-            <span className="text-xs text-ink-500 font-medium">
-              Joining link activates when the session begins
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {!hasEventAccess && !isPast ? (
+              <Button to="/courses?tab=packages" variant="primary">
+                Explore Upgrade Options
+              </Button>
+            ) : isPast ? (
+              <Button variant="secondary" disabled aria-disabled="true">
+                Session Ended
+              </Button>
+            ) : needsSlot ? (
+              <>
+                {slotBooked ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onOpenSlotModal(event)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-semibold text-emerald-700 transition hover:bg-emerald-100"
+                    >
+                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                      Slot Booked ✓
+                    </button>
+                    {isOngoing && event.joinUrl ? (
+                      <Button
+                        type="button"
+                        onClick={() => onJoin(event)}
+                        loading={joiningId === (event._id || event.id)}
+                        variant="primary"
+                      >
+                        Join Session Now
+                        <ExternalLink className="ml-1 h-4 w-4" />
+                      </Button>
+                    ) : event.joinUrlAvailableAt ? (
+                      <span className="text-xs font-medium text-ink-500">
+                        Joining link opens on{' '}
+                        {new Date(event.joinUrlAvailableAt).toLocaleDateString('en-GB', {
+                          day: 'numeric',
+                          month: 'short',
+                        })}
+                      </span>
+                    ) : null}
+                  </>
+                ) : (
+                  <Button type="button" variant="primary" onClick={() => onOpenSlotModal(event)}>
+                    <CalendarCheck className="h-4 w-4" aria-hidden="true" />
+                    Book Your Slot
+                  </Button>
+                )}
+              </>
+            ) : isOngoing && event.joinUrl ? (
+              <Button
+                type="button"
+                onClick={() => onJoin(event)}
+                loading={joiningId === (event._id || event.id)}
+                variant="primary"
+                className="bg-primary-600 font-semibold text-white shadow-md"
+              >
+                Join Session Now
+                <ExternalLink className="ml-1 h-4 w-4" />
+              </Button>
+            ) : event.joinUrlAvailableAt ? (
+              <span className="text-xs font-medium text-ink-500">
+                Joining link opens on{' '}
+                {new Date(event.joinUrlAvailableAt).toLocaleDateString('en-GB', {
+                  day: 'numeric',
+                  month: 'short',
+                })}
+              </span>
+            ) : (
+              <span className="text-xs font-medium text-ink-500">
+                Joining link activates when the session begins
+              </span>
+            )}
+          </div>
         </div>
       </motion.div>
     </div>
   );
 }
 
-function EventCard({ event, nowMs, onOpenModal, onJoin, joiningId, isUnread }) {
+function EventCard({
+  event,
+  nowMs,
+  onOpenModal,
+  onOpenSlotModal,
+  onJoin,
+  joiningId,
+  isUnread,
+}) {
   const { label, icon: Icon, tone } = TYPES[event.type] || TYPES.other;
   const starts = new Date(event.startsAt);
   const ends = event.endsAt ? new Date(event.endsAt) : null;
@@ -290,41 +671,43 @@ function EventCard({ event, nowMs, onOpenModal, onJoin, joiningId, isUnread }) {
   const isOngoing = eventStatus === 'ongoing';
   const isPast = eventStatus === 'past';
   const hasEventAccess = event.hasAccess !== false;
+  const needsSlot = Boolean(event.requiresSlotBooking || event.isPlacementWorkshop);
+  const slotBooked = Boolean(event.slotBooked);
   const soon = eventStatus === 'upcoming' ? countdown(event.startsAt, nowMs) : null;
 
   const modeKey = (event.mode || 'online').toLowerCase();
   const modeInfo = MODES[modeKey] || MODES.online;
   const ModeIcon = modeInfo.icon;
 
-  const timeRange = ends
-    ? `${starts.toLocaleTimeString('en-GB', timeFormat)} – ${ends.toLocaleTimeString('en-GB', timeFormat)}`
-    : starts.toLocaleTimeString('en-GB', timeFormat);
-
-  const isRecent = !isPast && nowMs - new Date(event.createdAt || event.startsAt).getTime() < 3 * 24 * 60 * 60 * 1000;
+  const scheduleText = formatEventSchedule(starts, ends);
+  const isRecent =
+    !isPast && nowMs - new Date(event.createdAt || event.startsAt).getTime() < 3 * 24 * 60 * 60 * 1000;
 
   return (
-    <article className={`card flex flex-col gap-4 p-5 sm:flex-row sm:items-start transition hover:shadow-md ${
-      isUnread ? 'ring-2 ring-amber-400/80 bg-amber-50/10' : ''
-    }`}>
-      {/* Date block, so a list of events scans by date down the left edge. */}
-      <div className="flex shrink-0 flex-row items-center gap-3 sm:w-20 sm:flex-col sm:gap-0 sm:text-center">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-primary-600">
-          {starts.toLocaleDateString('en-GB', { month: 'short' })}
-        </span>
-        <span className="text-2xl font-bold leading-none tabular-nums text-ink-900">
-          {starts.getDate()}
-        </span>
-        <span className="text-[11px] text-ink-500 sm:mt-0.5">
-          {starts.toLocaleDateString('en-GB', { weekday: 'short' })}
-        </span>
-      </div>
+    <article
+      className={`card flex h-full flex-col p-5 transition hover:shadow-md ${
+        isUnread ? 'bg-amber-50/10 ring-2 ring-amber-400/80' : ''
+      }`}
+    >
+      {/* Top Row: Date block + badges */}
+      <div className="flex items-start gap-3.5">
+        <div className="flex w-14 shrink-0 flex-col items-center rounded-xl border border-primary-100 bg-primary-50/70 px-2 py-2 text-center">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-primary-600">
+            {starts.toLocaleDateString('en-GB', { month: 'short', timeZone: IST_TZ })}
+          </span>
+          <span className="mt-0.5 text-xl font-bold leading-none tabular-nums text-ink-900">
+            {starts.toLocaleDateString('en-GB', { day: 'numeric', timeZone: IST_TZ })}
+          </span>
+          <span className="mt-0.5 text-[10px] font-medium text-ink-500">
+            {starts.toLocaleDateString('en-GB', { weekday: 'short', timeZone: IST_TZ })}
+          </span>
+        </div>
 
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
           <StatusBadge status={eventStatus} />
 
           {(isUnread || isRecent) && (
-            <span className="rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white shadow-sm">
+            <span className="rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white shadow-xs">
               NEW
             </span>
           )}
@@ -333,45 +716,47 @@ function EventCard({ event, nowMs, onOpenModal, onJoin, joiningId, isUnread }) {
             {label}
           </Badge>
 
-          <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${modeInfo.color}`}>
+          <span
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${modeInfo.color}`}
+          >
             <ModeIcon className="h-3 w-3" />
             {modeInfo.label}
           </span>
 
           {soon && <Badge tone="warning">{soon}</Badge>}
         </div>
+      </div>
 
-        <h3 className="mt-2.5 text-base font-semibold leading-snug text-ink-900">
-          {event.title}
-        </h3>
+      {/* Middle Body */}
+      <div className="mt-4 flex flex-1 flex-col">
+        <h3 className="text-base font-semibold leading-snug text-ink-900">{event.title}</h3>
 
         {event.summary && (
-          <p className="mt-1.5 text-[13px] leading-relaxed text-ink-600 line-clamp-2">
-            {event.summary}
-          </p>
+          <p className="mt-1.5 line-clamp-3 text-[13px] leading-relaxed text-ink-600">{event.summary}</p>
         )}
 
-        <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-ink-500">
-          <span className="inline-flex items-center gap-1.5">
-            <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
-            {starts.toLocaleDateString('en-GB', dateFormat)} · {timeRange}
-          </span>
+        <div className="mt-3 space-y-1.5 text-xs text-ink-500">
+          <div className="flex items-start gap-1.5">
+            <CalendarClock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-400" aria-hidden="true" />
+            <span>{scheduleText}</span>
+          </div>
           {event.location && (
-            <span className="inline-flex items-center gap-1.5">
-              <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
-              {event.location}
-            </span>
+            <div className="flex items-start gap-1.5">
+              <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-400" aria-hidden="true" />
+              <span className="line-clamp-1">{event.location}</span>
+            </div>
           )}
           {event.host && (
-            <span className="inline-flex items-center gap-1.5">
-              <UserIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              {event.host}
-            </span>
+            <div className="flex items-start gap-1.5">
+              <UserIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-400" aria-hidden="true" />
+              <span className="line-clamp-1">Mentor: {event.host}</span>
+            </div>
           )}
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2 sm:flex-col sm:self-center">
+      {/* Bottom Action Row — aligned at the bottom across every card */}
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ink-100 pt-4">
         <Button size="sm" variant="secondary" onClick={() => onOpenModal(event)}>
           View Details
         </Button>
@@ -384,6 +769,36 @@ function EventCard({ event, nowMs, onOpenModal, onJoin, joiningId, isUnread }) {
           <Button size="sm" variant="secondary" disabled aria-disabled="true">
             Session Ended
           </Button>
+        ) : needsSlot ? (
+          slotBooked ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onOpenSlotModal(event)}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Slot Booked ✓
+              </button>
+              {isOngoing && event.joinUrl && (
+                <Button
+                  type="button"
+                  onClick={() => onJoin(event)}
+                  loading={joiningId === (event._id || event.id)}
+                  size="sm"
+                  variant="primary"
+                >
+                  Join
+                  <ExternalLink className="ml-1 h-3.5 w-3.5" aria-hidden="true" />
+                </Button>
+              )}
+            </div>
+          ) : (
+            <Button type="button" size="sm" variant="primary" onClick={() => onOpenSlotModal(event)}>
+              <CalendarCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              Book Your Slot
+            </Button>
+          )
         ) : isOngoing && event.joinUrl ? (
           <Button
             type="button"
@@ -393,10 +808,10 @@ function EventCard({ event, nowMs, onOpenModal, onJoin, joiningId, isUnread }) {
             variant="primary"
           >
             Join
-            <ExternalLink className="h-3.5 w-3.5 ml-1" aria-hidden="true" />
+            <ExternalLink className="ml-1 h-3.5 w-3.5" aria-hidden="true" />
           </Button>
         ) : event.joinUrlAvailableAt ? (
-          <p className="max-w-[9rem] text-[11px] leading-relaxed text-ink-500 text-center">
+          <p className="text-[11px] font-medium text-ink-500">
             Link opens{' '}
             {new Date(event.joinUrlAvailableAt).toLocaleDateString('en-GB', {
               day: 'numeric',
@@ -411,7 +826,10 @@ function EventCard({ event, nowMs, onOpenModal, onJoin, joiningId, isUnread }) {
 
 export default function Events() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [scope, setScope] = useState('all');
+  const initialTab = searchParams.get('tab');
+  const [scope, setScope] = useState(
+    SCOPES.some((s) => s.value === initialTab) ? initialTab : 'all'
+  );
   const [typeFilter, setTypeFilter] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -419,6 +837,7 @@ export default function Events() {
   const [status, setStatus] = useState('loading');
   const [error, setError] = useState('');
   const [selectedEvent, setSelectedEvent] = useState(null);
+  const [slotModalEvent, setSlotModalEvent] = useState(null);
   const [joiningId, setJoiningId] = useState('');
   const [joinError, setJoinError] = useState('');
 
@@ -434,6 +853,20 @@ export default function Events() {
     return () => clearInterval(id);
   }, []);
 
+  const handleOpenModal = useCallback(
+    (evt) => {
+      setJoinError('');
+      setSelectedEvent(evt);
+      const matchingNotifs = notifications.filter(
+        (n) => n.type === 'event' && !n.read && (n.link?.includes(evt._id) || n.message?.includes(evt.title))
+      );
+      for (const notif of matchingNotifs) {
+        markRead(notif.id);
+      }
+    },
+    [notifications, markRead]
+  );
+
   useEffect(() => {
     let cancelled = false;
     setStatus('loading');
@@ -448,7 +881,6 @@ export default function Events() {
         setEvents(data);
         setStatus('ready');
 
-        // Check if query param id needs to open modal
         if (eventIdParam) {
           const target = data.find((e) => e._id === eventIdParam || e.id === eventIdParam);
           if (target) {
@@ -471,19 +903,7 @@ export default function Events() {
     return () => {
       cancelled = true;
     };
-  }, [scope, typeFilter, searchQuery, eventIdParam]);
-
-  const handleOpenModal = (evt) => {
-    setJoinError('');
-    setSelectedEvent(evt);
-    // Mark matching unread event notification as read
-    const matchingNotifs = notifications.filter(
-      (n) => n.type === 'event' && !n.read && (n.link?.includes(evt._id) || n.message?.includes(evt.title))
-    );
-    for (const notif of matchingNotifs) {
-      markRead(notif.id);
-    }
-  };
+  }, [scope, typeFilter, searchQuery, eventIdParam, handleOpenModal]);
 
   const handleJoin = async (evt) => {
     const evtId = evt?._id || evt?.id;
@@ -502,6 +922,26 @@ export default function Events() {
     }
   };
 
+  const handleSlotBooked = (bookedEventId, bookingInfo) => {
+    setEvents((prev) =>
+      prev.map((ev) =>
+        String(ev._id || ev.id) === String(bookedEventId)
+          ? { ...ev, slotBooked: true, slotBookedAt: bookingInfo?.bookedAt || new Date().toISOString() }
+          : ev
+      )
+    );
+    setSelectedEvent((prev) =>
+      prev && String(prev._id || prev.id) === String(bookedEventId)
+        ? { ...prev, slotBooked: true, slotBookedAt: bookingInfo?.bookedAt || new Date().toISOString() }
+        : prev
+    );
+    setSlotModalEvent((prev) =>
+      prev && String(prev._id || prev.id) === String(bookedEventId)
+        ? { ...prev, slotBooked: true, slotBookedAt: bookingInfo?.bookedAt || new Date().toISOString() }
+        : prev
+    );
+  };
+
   const handleCloseModal = () => {
     setSelectedEvent(null);
     setJoinError('');
@@ -513,23 +953,37 @@ export default function Events() {
   };
 
   /**
-   * Re-evaluate active scope dynamically on `nowMs` too so an event that crosses
-   * its start/end boundary transitions live without stale results.
+   * Re-evaluate active scope dynamically on `nowMs` too so an event crossing
+   * its start/end boundary transitions live without stale results, sorted nearest date first.
    */
   const scopedEvents = useMemo(() => {
-    return events.filter((event) => {
+    const filtered = events.filter((event) => {
       if (scope === 'all') return true;
+      if (scope === 'placement') return isPlacementEvent(event);
       return computeEventStatus(event, nowMs) === scope;
+    });
+
+    return filtered.slice().sort((a, b) => {
+      const aStatus = computeEventStatus(a, nowMs);
+      const bStatus = computeEventStatus(b, nowMs);
+      const aPast = aStatus === 'past';
+      const bPast = bStatus === 'past';
+      if (aPast !== bPast) return aPast ? 1 : -1;
+
+      const aStart = new Date(a.startsAt).getTime();
+      const bStart = new Date(b.startsAt).getTime();
+      return aPast ? bStart - aStart : aStart - bStart;
     });
   }, [events, scope, nowMs]);
 
-  /** Grouped under a month heading so a long list stays readable. */
+  /** Grouped under a month heading (in IST) so cards scan chronologically. */
   const grouped = useMemo(() => {
     const buckets = new Map();
     for (const event of scopedEvents) {
       const key = new Date(event.startsAt).toLocaleDateString('en-GB', {
         month: 'long',
         year: 'numeric',
+        timeZone: IST_TZ,
       });
       if (!buckets.has(key)) buckets.set(key, []);
       buckets.get(key).push(event);
@@ -553,13 +1007,16 @@ export default function Events() {
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 sm:w-56">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" aria-hidden="true" />
+            <Search
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400"
+              aria-hidden="true"
+            />
             <input
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search events…"
-              className="field-input w-full pl-9 py-1.5 text-sm"
+              className="field-input w-full py-1.5 pl-9 text-sm"
             />
           </div>
           <select
@@ -570,16 +1027,18 @@ export default function Events() {
           >
             <option value="">All categories</option>
             {Object.entries(TYPES).map(([value, info]) => (
-              <option key={value} value={value}>{info.label}</option>
+              <option key={value} value={value}>
+                {info.label}
+              </option>
             ))}
           </select>
         </div>
       </div>
 
       {status === 'loading' ? (
-        <div className="space-y-4">
-          {Array.from({ length: 3 }, (_, i) => (
-            <Skeleton key={i} className="h-36 rounded-card" />
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+          {Array.from({ length: 6 }, (_, i) => (
+            <Skeleton key={i} className="h-64 rounded-card" />
           ))}
         </div>
       ) : scopedEvents.length === 0 ? (
@@ -590,14 +1049,18 @@ export default function Events() {
               ? 'No past events'
               : scope === 'ongoing'
                 ? 'No ongoing events right now'
-                : 'Nothing scheduled yet'
+                : scope === 'placement'
+                  ? 'No placement drives scheduled'
+                  : 'Nothing scheduled yet'
           }
           description={
             scope === 'past'
               ? 'Events that have already taken place will be listed here.'
               : scope === 'ongoing'
                 ? 'Live sessions currently in progress appear here.'
-                : 'When your instructors schedule a webinar, workshop or programme, it will show up here.'
+                : scope === 'placement'
+                  ? 'Placement drives and workshops will appear here as they open.'
+                  : 'When your instructors schedule a webinar, workshop or programme, it will show up here.'
           }
           action={<Button to="/dashboard">Back to dashboard</Button>}
         />
@@ -608,10 +1071,13 @@ export default function Events() {
               <h3 className="mb-3 text-[11px] font-semibold uppercase tracking-wider text-ink-400">
                 {month}
               </h3>
-              <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
                 {items.map((event) => {
                   const isUnread = notifications.some(
-                    (n) => n.type === 'event' && !n.read && (n.link?.includes(event._id) || n.message?.includes(event.title))
+                    (n) =>
+                      n.type === 'event' &&
+                      !n.read &&
+                      (n.link?.includes(event._id) || n.message?.includes(event.title))
                   );
                   return (
                     <EventCard
@@ -619,6 +1085,7 @@ export default function Events() {
                       event={event}
                       nowMs={nowMs}
                       onOpenModal={handleOpenModal}
+                      onOpenSlotModal={(evt) => setSlotModalEvent(evt)}
                       onJoin={handleJoin}
                       joiningId={joiningId}
                       isUnread={isUnread}
@@ -638,11 +1105,22 @@ export default function Events() {
             nowMs={nowMs}
             onClose={handleCloseModal}
             onJoin={handleJoin}
+            onOpenSlotModal={(evt) => setSlotModalEvent(evt)}
             joiningId={joiningId}
             joinError={joinError}
           />
         )}
       </AnimatePresence>
+
+      <PlacementSlotModal
+        event={slotModalEvent}
+        open={Boolean(slotModalEvent)}
+        onClose={() => setSlotModalEvent(null)}
+        onSlotBooked={handleSlotBooked}
+        onJoin={handleJoin}
+        joiningId={joiningId}
+        nowMs={nowMs}
+      />
     </div>
   );
 }

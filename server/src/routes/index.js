@@ -340,6 +340,8 @@ router.patch('/notifications/read-all', requireAuth, notificationController.mark
 // --- upcoming events (publicly browsable; join links gated server-side) ---
 router.get('/events', optionalAuth, eventController.listEvents);
 router.get('/events/announcement', optionalAuth, eventController.getLatestAnnouncement);
+router.get('/events/:id/placement-slot', requireAuth, eventController.getPlacementSlot);
+router.post('/events/:id/placement-slot', requireAuth, eventController.bookPlacementSlot);
 router.get('/events/:id/join', requireAuth, eventController.joinEvent);
 router.post('/events/:id/join', requireAuth, eventController.joinEvent);
 router.get('/events/:id', optionalAuth, eventController.getEvent);
