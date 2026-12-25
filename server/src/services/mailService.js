@@ -242,29 +242,43 @@ async function sendMany(messages) {
 
   if (!config) {
     console.log(`[mail] Email not configured — ${messages.length} notification email(s) not sent.`);
-    return { sent: 0, failed: messages.length, notConfigured: true, error: 'Email is not configured' };
+    return {
+      sent: 0,
+      failed: messages.length,
+      notConfigured: true,
+      error: 'Email is not configured',
+      outcomes: messages.map((m) => ({ to: m.to, sent: false, error: 'Email is not configured' })),
+    };
   }
 
   if (config.kind === 'smtp') {
     const results = await Promise.allSettled(messages.map((message) => sendMail(message)));
-    const sent = results.filter((r) => r.status === 'fulfilled' && r.value.sent).length;
-    const error = results.find((r) => r.status === 'fulfilled' && !r.value.sent)?.value?.error;
-    return { sent, failed: messages.length - sent, provider: 'smtp', ...(error ? { error } : {}) };
+    const outcomes = results.map((r, idx) =>
+      r.status === 'fulfilled'
+        ? { to: messages[idx].to, sent: Boolean(r.value.sent), error: r.value.error || '' }
+        : { to: messages[idx].to, sent: false, error: r.reason?.message || 'Send failed' }
+    );
+    const sent = outcomes.filter((o) => o.sent).length;
+    const error = outcomes.find((o) => !o.sent && o.error)?.error;
+    return { sent, failed: messages.length - sent, provider: 'smtp', ...(error ? { error } : {}), outcomes };
   }
 
   let sent = 0;
   let error;
+  const outcomes = [];
   for (let i = 0; i < messages.length; i += RESEND_BATCH_SIZE) {
     const chunk = messages.slice(i, i + RESEND_BATCH_SIZE);
     try {
       await resendPost(config.apiKey, '/emails/batch', chunk.map((message) => resendMessage(config, message)));
       sent += chunk.length;
+      chunk.forEach((m) => outcomes.push({ to: m.to, sent: true, error: '' }));
     } catch (err) {
       console.error(`[mail] resend batch of ${chunk.length} failed:`, err.message);
       error = error || err.message;
+      chunk.forEach((m) => outcomes.push({ to: m.to, sent: false, error: err.message }));
     }
   }
-  return { sent, failed: messages.length - sent, provider: 'resend', ...(error ? { error } : {}) };
+  return { sent, failed: messages.length - sent, provider: 'resend', ...(error ? { error } : {}), outcomes };
 }
 
 module.exports = { sendMail, sendMany, isConfigured, describe, RESEND_TEST_SENDER };
