@@ -7,6 +7,7 @@ import {
   CalendarClock,
   ClipboardList,
   Compass,
+  FileCheck,
   FileText,
   Heart,
   LayoutDashboard,
@@ -46,9 +47,13 @@ const accountLinks = [
 ];
 
 function Nav({ onNavigate, onClose }) {
-  const { signOut, isAdmin } = useAuth();
+  const { signOut, isAdmin, student } = useAuth();
   const { count } = useWishlist();
   const { unreadCount, unreadEventsCount } = useNotifications();
+  const visibleAccountLinks =
+    !isAdmin && student && !student.profileCompleted
+      ? [accountLinks[0], { to: '/complete-profile', label: 'Complete Profile', icon: FileCheck }, ...accountLinks.slice(1)]
+      : accountLinks;
 
   // Which running total, if any, a link shows next to its label.
   const badgeCounts = { wishlist: count, notifications: unreadCount, events: unreadEventsCount };
@@ -118,7 +123,7 @@ function Nav({ onNavigate, onClose }) {
         <p className="px-3 pb-2 pt-5 text-[11px] font-semibold uppercase tracking-wider text-ink-400">
           Account
         </p>
-        <div className="space-y-0.5">{accountLinks.map(renderLink)}</div>
+        <div className="space-y-0.5">{visibleAccountLinks.map(renderLink)}</div>
       </nav>
 
       <div className="shrink-0 space-y-0.5 border-t border-ink-100 p-3">

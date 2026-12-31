@@ -7,7 +7,7 @@ import { useAuth } from '../../context/AuthContext.jsx';
  * Sends signed-out visitors to /login and remembers where they were heading.
  */
 export default function ProtectedRoute() {
-  const { isAuthenticated, initialising, student } = useAuth();
+  const { isAuthenticated, initialising } = useAuth();
   const location = useLocation();
 
   if (initialising) {
@@ -22,26 +22,6 @@ export default function ProtectedRoute() {
     const target = `${location.pathname}${location.search || ''}`;
     const redirectParam = target && target !== '/' ? `?redirect=${encodeURIComponent(target)}` : '';
     return <Navigate to={`/login${redirectParam}`} replace state={{ from: location }} />;
-  }
-
-  // Allowed paths for learners who are completing onboarding, checking activation notifications, or activating
-  const allowedPreActivationPaths = [
-    '/complete-profile',
-    '/onboarding',
-    '/notifications',
-    '/activate',
-    '/student/activate',
-  ];
-
-  // If learner has not completed required personal details, redirect to /complete-profile
-  // while allowing access to notification and activation routes
-  if (
-    student &&
-    student.role !== 'admin' &&
-    !student.profileCompleted &&
-    !allowedPreActivationPaths.includes(location.pathname)
-  ) {
-    return <Navigate to="/complete-profile" replace />;
   }
 
   return <Outlet />;
