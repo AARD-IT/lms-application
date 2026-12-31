@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { AlertCircle, ArrowRight, Lock, Mail } from 'lucide-react';
+import { AlertCircle, ArrowRight, CheckCircle2, Lock, Mail } from 'lucide-react';
 import AuthLayout from '../components/layout/AuthLayout.jsx';
 import Button from '../components/common/Button.jsx';
 import Checkbox from '../components/common/Checkbox.jsx';
@@ -22,8 +22,21 @@ export default function Login() {
   const location = useLocation();
   const [params] = useSearchParams();
 
-  const [form, setForm] = useState({ email: '', password: '', remember: true });
+  const [form, setForm] = useState(() => ({
+    email: typeof location.state?.registeredEmail === 'string' ? location.state.registeredEmail : '',
+    password: '',
+    remember: true,
+  }));
   const [errors, setErrors] = useState({});
+  const [successMessage, setSuccessMessage] = useState(() => {
+    if (typeof location.state?.registrationSuccess === 'string' && location.state.registrationSuccess) {
+      return location.state.registrationSuccess;
+    }
+    if (params.get('registered') === '1') {
+      return 'Account created successfully! Sign in with your email and password.';
+    }
+    return '';
+  });
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -47,12 +60,9 @@ export default function Login() {
   // Passed along when switching to the sign-up form.
   const nextQuery = safeRedirect ? `?redirect=${encodeURIComponent(safeRedirect)}` : '';
 
-  // Staff land in the admin panel; learners who haven't finished onboarding land on /complete-profile.
+  // Staff land in the admin panel; learners land on their requested destination or dashboard.
   const landingFor = (user) => {
     if (user?.role === 'admin' && destination === '/dashboard') return '/admin';
-    if (user && user.role !== 'admin' && !user.profileCompleted && destination === '/dashboard') {
-      return '/complete-profile';
-    }
     return destination;
   };
 
@@ -97,6 +107,7 @@ export default function Login() {
   const onSubmit = async (event) => {
     event.preventDefault();
     setSubmitError('');
+    setSuccessMessage('');
     if (!validate()) return;
 
     setSubmitting(true);
@@ -125,6 +136,16 @@ export default function Login() {
       }
     >
       <form onSubmit={onSubmit} noValidate className="space-y-5">
+        {successMessage && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-800"
+          >
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+            <span>{successMessage}</span>
+          </div>
+        )}
+
         {submitError && (
           <div
             role="alert"

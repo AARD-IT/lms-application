@@ -101,10 +101,21 @@ export function AuthProvider({ children }) {
   );
 
   const signUp = useCallback(
-    async ({ firstName, lastName, email, password, phone }) => {
+    async ({ firstName, lastName, email, password, confirmPassword, phone }) => {
       const name = `${firstName} ${lastName}`.trim();
-      const data = await authApi.register({ firstName, lastName, name, email, password, phone });
-      return establish(data.student ?? data.user ?? data, data.token).student;
+      const data = await authApi.register({
+        firstName,
+        lastName,
+        name,
+        email,
+        password,
+        confirmPassword,
+        phone,
+      });
+      if (data?.token) {
+        return establish(data.student ?? data.user ?? data, data.token).student;
+      }
+      return data?.student ?? data?.user ?? data;
     },
     [establish]
   );

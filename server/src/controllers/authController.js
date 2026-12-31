@@ -15,12 +15,17 @@ const {
   isUserSessionCurrentlyActive,
   buildSessionClaimFilter,
 } = require('../middleware/authMiddleware');
-const { SESSION_TTL_MS } = require('../constants');
+const { SESSION_TTL_MS, USER_ROLES } = require('../constants');
 const {
   syncLearnerProfileToSheets,
   syncStudentSignupToSheets,
 } = require('../services/learnerSheetsSyncService');
 const { appUrl } = require('../utils/url');
+const {
+  MIN_PASSWORD_LENGTH,
+  normaliseEmail,
+  validateRegistrationInput,
+} = require('../utils/authValidation');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback-dev-secret-key-change-in-prod';
 const JWT_EXPIRES_IN = '7d';
@@ -29,7 +34,6 @@ const JWT_EXPIRES_IN = '7d';
 const MAX_FAILED_LOGINS = 5;
 const LOCK_MINUTES = 15;
 const RESET_TOKEN_MINUTES = 60;
-const MIN_PASSWORD_LENGTH = 8;
 
 function generateToken(user, sessionId = null) {
   const payload = { id: user._id, email: user.email };
@@ -39,41 +43,40 @@ function generateToken(user, sessionId = null) {
   });
 }
 
-const normaliseEmail = (value) => String(value || '').trim().toLowerCase();
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
 async function register(req, res, next) {
   try {
-    const { name, firstName, lastName, password, phone } = req.body || {};
-    const cleanFirstName = String(firstName || '').trim().slice(0, 40);
-    const cleanLastName = String(lastName || '').trim().slice(0, 40);
-    const resolvedName = String(name || `${cleanFirstName} ${cleanLastName}`).trim().slice(0, 80);
-    const email = normaliseEmail(req.body?.email);
+    const { valid, errors, sanitized } = validateRegistrationInput(req.body);
+    if (!valid) {
+      const firstError = Object.values(errors)[0] || 'Please fix the highlighted fields';
+      return res.status(400).json({ error: firstError, errors });
+    }
 
-    if (!resolvedName || !email || !password) {
-      return res.status(400).json({ error: 'Name, email, and password are required' });
-    }
-    if (String(password).length < MIN_PASSWORD_LENGTH) {
-      return res.status(400).json({ error: `Use at least ${MIN_PASSWORD_LENGTH} characters for your password` });
-    }
+    const { firstName, lastName, name, email, password, phone } = sanitized;
 
     const existingUser = await User.findOne({ email });
     if (existingUser) {
-      return res.status(400).json({ error: 'Email is already registered' });
+      return res.status(409).json({
+        error: 'Email is already registered',
+        errors: { email: 'Email is already registered' },
+      });
     }
 
     const sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
     const clientDeviceId = String(req.headers['x-device-id'] || req.body?.deviceId || '').trim() || null;
     const now = new Date();
 
-    // Only name/email/password/phone are taken from the body — never `role`.
+    // Only safe profile/credential fields are taken — role is always student.
+    // Issue a session immediately so the new student lands signed in on Browse Courses.
     const user = new User({
-      name: resolvedName,
-      firstName: cleanFirstName,
-      lastName: cleanLastName,
+      name,
+      firstName,
+      lastName,
       email,
       password,
-      phone: String(phone || '').trim().slice(0, 20),
+      phone,
+      role: USER_ROLES.STUDENT,
       lastLoginAt: now,
       lastActivityAt: now,
       sessionExpiresAt: new Date(now.getTime() + SESSION_TTL_MS),
@@ -130,8 +133,18 @@ async function register(req, res, next) {
     );
 
     const token = generateToken(user, sessionId);
-    res.status(201).json({ student: user, token });
+    res.status(201).json({
+      student: user,
+      token,
+      message: 'Account created successfully.',
+    });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({
+        error: 'Email is already registered',
+        errors: { email: 'Email is already registered' },
+      });
+    }
     next(err);
   }
 }

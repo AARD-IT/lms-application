@@ -7,6 +7,7 @@ import {
   CalendarClock,
   CheckCheck,
   ChevronDown,
+  FileCheck,
   LayoutGrid,
   LogOut,
   Menu,
@@ -119,7 +120,9 @@ export default function DashboardHeader({ title, subtitle, onMenuClick = () => {
     ? adminPanelMenuItems
     : student?.role === 'admin'
       ? [adminMenuItem, ...menuItems]
-      : menuItems;
+      : !student?.profileCompleted
+        ? [menuItems[0], { to: '/complete-profile', label: 'Complete profile', icon: FileCheck }, ...menuItems.slice(1)]
+        : menuItems;
 
   return (
     <header

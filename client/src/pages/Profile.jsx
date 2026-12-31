@@ -318,6 +318,11 @@ export default function Profile() {
 
             <div className="mt-10 flex flex-wrap items-center gap-3 self-start sm:self-auto">
               <Badge tone="primary">{completedLessonCount} lessons completed</Badge>
+              {student?.role !== 'admin' && !student?.profileCompleted && (
+                <Button to="/complete-profile" size="sm">
+                  Complete Profile
+                </Button>
+              )}
               {!isEditing ? (
                 <Button variant="outline" size="sm" onClick={() => setIsEditing(true)}>
                   <Pencil className="mr-1.5 h-3.5 w-3.5" />
