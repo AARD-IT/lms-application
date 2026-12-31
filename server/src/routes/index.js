@@ -251,6 +251,7 @@ router.get('/admin/courses/:courseId/lessons', ...staff, adminController.getCour
 router.put('/admin/courses/:courseId/lessons/reorder', ...superAdmin, adminController.reorderLessons);
 router.post('/admin/lessons', ...superAdmin, adminController.addLesson);
 router.put('/admin/lessons/:id', ...superAdmin, adminController.updateLesson);
+router.patch('/admin/lessons/:id/study-material-count', ...superAdmin, adminController.updateLessonStudyMaterialCount);
 router.delete('/admin/lessons/:id', ...superAdmin, adminController.deleteLesson);
 
 // --- resources (study materials / PDFs / videos) ---

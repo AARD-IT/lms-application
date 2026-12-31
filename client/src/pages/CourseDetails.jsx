@@ -8,6 +8,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  FileText,
   Globe,
   Heart,
   Hourglass,
@@ -127,6 +128,12 @@ export default function CourseDetails() {
 
   const facts = [
     { icon: BookOpen, label: `${course.lessonCount} lessons` },
+    course.studyMaterialCount !== undefined && course.studyMaterialCount !== null
+      ? {
+          icon: FileText,
+          label: `${course.studyMaterialCount} ${course.studyMaterialCount === 1 ? 'study material' : 'study materials'}`,
+        }
+      : null,
     { icon: Clock, label: formatHours(course.hours) || formatDuration(totalSeconds) },
     { icon: BarChart3, label: course.level },
     { icon: Globe, label: course.language || 'English' },

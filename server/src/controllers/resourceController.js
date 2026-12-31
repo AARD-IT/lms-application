@@ -10,6 +10,10 @@ const activityService = require('../services/activityService');
 const { courseAccessFor, grantedCourseIds } = require('../services/enrolmentService');
 const driveService = require('../services/googleDriveService');
 const { parseCsv, buildXlsxWorkbookBuffer, sanitizeDownloadFilename } = require('../utils/csvWorkbook');
+const {
+  normalizeStudyMaterialCount,
+  computeCourseStudyMaterialSummary,
+} = require('../utils/studyMaterialCount');
 
 const CSV_PARSE_MAX_BYTES = 100 * 1024 * 1024;
 const CSV_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -1895,24 +1899,27 @@ async function listMine(req, res, next) {
 
     const courseIds = courses.map((c) => c._id);
     const activeResourceFilter = isStaff ? {} : { isActive: { $ne: false }, visibility: { $ne: 'admin_only' } };
-    const [resources, lessonCounts, directResourceGrants] = await Promise.all([
+    const [resources, courseLessonDocs, directResourceGrants] = await Promise.all([
       Resource.find({
         courseId: { $in: courseIds },
         isGlobal: { $ne: true },
         isPlacementChecklist: { $ne: true },
         ...activeResourceFilter,
       }).sort({ topicOrder: 1, itemOrder: 1, createdAt: 1 }),
-      Lesson.aggregate([
-        { $match: { courseId: { $in: courseIds } } },
-        { $group: { _id: '$courseId', count: { $sum: 1 } } },
-      ]),
+      Lesson.find({ courseId: { $in: courseIds } })
+        .select('_id courseId title order folderName studyMaterialCount')
+        .sort({ order: 1, createdAt: 1 })
+        .lean(),
       ResourceAccess.find({ studentId: user._id }).select('resourceId'),
     ]);
 
     const directResourceIdSet = new Set(directResourceGrants.map((g) => String(g.resourceId)));
-    const lessonCountByCourse = new Map(
-      lessonCounts.map((item) => [String(item._id), item.count])
-    );
+    const lessonsByCourse = new Map();
+    for (const lesson of courseLessonDocs) {
+      const key = String(lesson.courseId);
+      if (!lessonsByCourse.has(key)) lessonsByCourse.set(key, []);
+      lessonsByCourse.get(key).push(lesson);
+    }
 
     const byCourse = new Map();
     for (const resource of resources) {
@@ -1955,6 +1962,15 @@ async function listMine(req, res, next) {
         });
 
         const hasAnyAuthorizedItem = isCourseAuthorized || safeResources.some((r) => !r.restricted);
+        const rawCourseLessons = lessonsByCourse.get(key) || [];
+        const materialSummary = computeCourseStudyMaterialSummary(rawCourseLessons, courseResources.length);
+        const safeLessons = rawCourseLessons.map((lesson) => ({
+          _id: lesson._id,
+          title: lesson.title,
+          order: lesson.order,
+          folderName: lesson.folderName || 'General',
+          studyMaterialCount: normalizeStudyMaterialCount(lesson.studyMaterialCount),
+        }));
 
         return {
           course: {
@@ -1970,14 +1986,17 @@ async function listMine(req, res, next) {
             level: course.level || 'All Levels',
             hours: course.hours || 0,
             lessonCount:
-              lessonCountByCourse.get(key) ??
+              rawCourseLessons.length ||
               (Array.isArray(course.lessons) ? course.lessons.length : 0),
+            studyMaterialCount: materialSummary.displayCount,
+            hasConfiguredStudyMaterialCounts: materialSummary.hasConfiguredCounts,
           },
+          lessons: safeLessons,
           access: hasAnyAuthorizedItem ? (isStaff || hasFullAccess ? 'full' : 'course') : 'restricted',
           isAuthorized: isCourseAuthorized,
           restriction,
           resources: safeResources,
-          totalCount: courseResources.length,
+          totalCount: materialSummary.displayCount,
         };
       })
     );

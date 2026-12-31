@@ -26,6 +26,12 @@ const {
   saveCourseTopics,
   validateHttpsOrUnchangedLegacyUrl,
 } = require('../services/courseResourceTopicService');
+const {
+  normalizeStudyMaterialCount,
+  hasExplicitStudyMaterialCount,
+  parseStudyMaterialCount,
+  computeCourseStudyMaterialSummary,
+} = require('../utils/studyMaterialCount');
 
 /**
  * Everything the admin dashboard is allowed to write on a course.
@@ -173,6 +179,8 @@ async function getCourseLessons(req, res, next) {
         description: lesson.description || '',
         date: lesson.date || null,
         duration: lesson.duration || 0,
+        studyMaterialCount: normalizeStudyMaterialCount(lesson.studyMaterialCount),
+        hasExplicitStudyMaterialCount: hasExplicitStudyMaterialCount(lesson),
         order: lesson.order,
         folderId: lesson.folderId || '',
         folderName: lesson.folderName || 'General',
@@ -190,10 +198,24 @@ async function getCourseLessons(req, res, next) {
 
 async function addLesson(req, res, next) {
   try {
-    const { courseId, title, description, date, driveLink, folderName, order: requestedOrder } = req.body;
+    const {
+      courseId,
+      title,
+      description,
+      date,
+      driveLink,
+      folderName,
+      order: requestedOrder,
+      studyMaterialCount: rawStudyMaterialCount,
+    } = req.body;
 
     if (!courseId || !title || !driveLink) {
       return res.status(400).json({ error: 'courseId, title, and driveLink are required' });
+    }
+
+    const materialCountParsed = parseStudyMaterialCount(rawStudyMaterialCount, { defaultValue: 0 });
+    if (!materialCountParsed.valid) {
+      return res.status(400).json({ error: materialCountParsed.error });
     }
 
     const course = await Course.findById(courseId);
@@ -276,6 +298,7 @@ async function addLesson(req, res, next) {
       driveWebViewLink: driveMetadata.webViewLink,
       mimeType: driveMetadata.mimeType,
       duration: driveMetadata.durationSeconds || 0,
+      studyMaterialCount: materialCountParsed.value,
       folderId: driveMetadata.folderId || '',
       folderName: effectiveFolder,
     });
@@ -309,7 +332,11 @@ async function addLesson(req, res, next) {
       }
     );
 
-    res.status(201).json(lesson);
+    res.status(201).json({
+      ...lesson.toJSON(),
+      studyMaterialCount: normalizeStudyMaterialCount(lesson.studyMaterialCount),
+      hasExplicitStudyMaterialCount: hasExplicitStudyMaterialCount(lesson),
+    });
   } catch (err) {
     next(err);
   }
@@ -461,11 +488,20 @@ async function updateCourse(req, res, next) {
 async function updateLesson(req, res, next) {
   try {
     const { id } = req.params;
-    const { title, description, date, folderName, order, driveLink } = req.body;
+    const { title, description, date, folderName, order, driveLink, studyMaterialCount: rawStudyMaterialCount } = req.body;
     
     const lesson = await Lesson.findById(id);
     if (!lesson) {
       return res.status(404).json({ error: 'Lesson not found' });
+    }
+
+    let nextStudyMaterialCount = undefined;
+    if (rawStudyMaterialCount !== undefined) {
+      const parsedCount = parseStudyMaterialCount(rawStudyMaterialCount);
+      if (!parsedCount.valid) {
+        return res.status(400).json({ error: parsedCount.error });
+      }
+      nextStudyMaterialCount = parsedCount.value;
     }
 
     const course = await Course.findById(lesson.courseId);
@@ -544,6 +580,9 @@ async function updateLesson(req, res, next) {
     if (order !== undefined && Number.isFinite(Number(order)) && Number(order) > 0) {
       lesson.order = Number(order);
     }
+    if (nextStudyMaterialCount !== undefined) {
+      lesson.studyMaterialCount = nextStudyMaterialCount;
+    }
 
     await lesson.save();
 
@@ -559,11 +598,75 @@ async function updateLesson(req, res, next) {
         lessonId: lesson._id,
         videoReplaced,
         newDuration: lesson.duration,
+        studyMaterialCount: normalizeStudyMaterialCount(lesson.studyMaterialCount),
         module: lesson.folderName,
       },
     });
 
-    res.json(lesson);
+    const lessonPayload = {
+      ...lesson.toJSON(),
+      studyMaterialCount: normalizeStudyMaterialCount(lesson.studyMaterialCount),
+      hasExplicitStudyMaterialCount: hasExplicitStudyMaterialCount(lesson),
+    };
+    res.json(lessonPayload);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * PATCH /api/admin/lessons/:id/study-material-count
+ * Independently updates and persists the displayed study material count for a lesson.
+ */
+async function updateLessonStudyMaterialCount(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Lesson not found' });
+    }
+
+    const parsed = parseStudyMaterialCount(req.body?.studyMaterialCount);
+    if (!parsed.valid) {
+      return res.status(400).json({ error: parsed.error });
+    }
+
+    const lesson = await Lesson.findById(id);
+    if (!lesson) {
+      return res.status(404).json({ error: 'Lesson not found' });
+    }
+
+    const previousCount = normalizeStudyMaterialCount(lesson.studyMaterialCount);
+    lesson.studyMaterialCount = parsed.value;
+    await lesson.save();
+
+    const [course, courseLessons] = await Promise.all([
+      Course.findById(lesson.courseId).select('title'),
+      Lesson.find({ courseId: lesson.courseId }).select('studyMaterialCount').lean(),
+    ]);
+    const summary = computeCourseStudyMaterialSummary(courseLessons, 0);
+
+    await activity.log(req, {
+      category: 'course',
+      action: 'lesson.study_material_count_updated',
+      summary: `Updated study material count for "${lesson.title}" (${course?.title || lesson.courseId}) from ${previousCount} to ${parsed.value}`,
+      entityType: 'course',
+      entityId: lesson.courseId,
+      meta: {
+        lessonId: lesson._id,
+        previousCount,
+        studyMaterialCount: parsed.value,
+      },
+    });
+
+    res.json({
+      lesson: {
+        ...lesson.toJSON(),
+        studyMaterialCount: parsed.value,
+        hasExplicitStudyMaterialCount: true,
+      },
+      courseId: String(lesson.courseId),
+      courseStudyMaterialCount: summary.configuredTotal,
+    });
   } catch (err) {
     next(err);
   }
@@ -640,22 +743,34 @@ async function reorderLessons(req, res, next) {
 /** GET /api/admin/courses/stats — deduplicated enrolled-student count per course, regardless of activation status. */
 async function getCourseStats(req, res, next) {
   try {
-    const [courses, summary, lessonCounts] = await Promise.all([
+    const [courses, summary, lessonStats] = await Promise.all([
       Course.find().select('title slug').sort({ createdAt: 1 }),
       computeAdminEnrolmentSummary(),
-      Lesson.aggregate([{ $group: { _id: '$courseId', count: { $sum: 1 } } }]),
+      Lesson.aggregate([
+        {
+          $group: {
+            _id: '$courseId',
+            count: { $sum: 1 },
+            studyMaterialCount: { $sum: { $ifNull: ['$studyMaterialCount', 0] } },
+          },
+        },
+      ]),
     ]);
 
     const enrolledByCourse = summary.enrolledByCourse;
-    const lessonsByCourse = new Map(lessonCounts.map((r) => [String(r._id), r.count]));
+    const statsByCourse = new Map(lessonStats.map((r) => [String(r._id), r]));
 
     res.json(
-      courses.map((course) => ({
-        courseId: course._id,
-        title: course.title,
-        enrolledCount: enrolledByCourse.get(String(course._id)) || 0,
-        lessonCount: lessonsByCourse.get(String(course._id)) || 0,
-      }))
+      courses.map((course) => {
+        const stats = statsByCourse.get(String(course._id));
+        return {
+          courseId: course._id,
+          title: course.title,
+          enrolledCount: enrolledByCourse.get(String(course._id)) || 0,
+          lessonCount: stats?.count || 0,
+          studyMaterialCount: stats?.studyMaterialCount || 0,
+        };
+      })
     );
   } catch (err) {
     next(err);
@@ -1261,6 +1376,7 @@ module.exports = {
   deleteLesson,
   updateCourse,
   updateLesson,
+  updateLessonStudyMaterialCount,
   getCourseStats,
   listStudents,
   getStudentAccess,

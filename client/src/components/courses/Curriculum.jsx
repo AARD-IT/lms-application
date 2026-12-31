@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { CheckCircle2, ChevronDown, Circle, Lock, PlayCircle } from 'lucide-react';
+import { CheckCircle2, ChevronDown, Circle, FileText, Lock, PlayCircle } from 'lucide-react';
 import { formatDuration } from '../../utils/format.js';
 import { groupLessonsIntoModules } from '../../utils/lessonPlayer.js';
 
@@ -130,16 +130,23 @@ export default function Curriculum({
                           {lesson.title}
                         </span>
 
-                        <span className={`mt-0.5 block text-[11px] ${isInProgress ? t.activeMeta : t.meta}`}>
-                          {isDone
-                            ? 'Completed · 100%'
-                            : locked
-                              ? 'Enroll to unlock course'
-                              : isInProgress
-                                ? watched > 0
-                                  ? `In progress · ${watched}%`
-                                  : `In progress · ${formatDuration(savedPos)}`
-                                : 'Not started · 0%'}
+                        <span className={`mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] ${isInProgress ? t.activeMeta : t.meta}`}>
+                          <span>
+                            {isDone
+                              ? 'Completed · 100%'
+                              : locked
+                                ? 'Enroll to unlock course'
+                                : isInProgress
+                                  ? watched > 0
+                                    ? `In progress · ${watched}%`
+                                    : `In progress · ${formatDuration(savedPos)}`
+                                  : 'Not started · 0%'}
+                          </span>
+                          <span className="inline-flex items-center gap-1 tabular-nums opacity-90">
+                            <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            {Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0))}{' '}
+                            {Math.floor(Number(lesson.studyMaterialCount) || 0) === 1 ? 'study material' : 'study materials'}
+                          </span>
                         </span>
 
                         {isInProgress && (

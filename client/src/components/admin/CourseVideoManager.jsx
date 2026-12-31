@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   Clock,
   Edit2,
+  FileText,
   FileVideo,
   Folder,
   FolderOpen,
@@ -13,6 +14,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Save,
   ShieldAlert,
   Trash2,
   Video,
@@ -24,6 +26,7 @@ import {
   reorderLessons,
   toErrorMessage,
   updateLesson,
+  updateLessonStudyMaterialCount,
 } from '../../api/client';
 import Button from '../common/Button.jsx';
 import Modal from '../common/Modal.jsx';
@@ -48,6 +51,13 @@ function formatDuration(seconds) {
   return `${secs}s`;
 }
 
+function parseNonNegativeInt(rawValue) {
+  const str = String(rawValue ?? '').trim();
+  if (!/^\d+$/.test(str)) return null;
+  const num = Number(str);
+  return Number.isSafeInteger(num) && num >= 0 ? num : null;
+}
+
 export default function CourseVideoManager({
   course,
   lessons = [],
@@ -61,6 +71,23 @@ export default function CourseVideoManager({
   // Reordering loading state
   const [reordering, setReordering] = useState(false);
 
+  // Per-lesson inline Study Material Count editor state
+  const [materialDrafts, setMaterialDrafts] = useState({});
+  const [savingMaterials, setSavingMaterials] = useState({});
+  const [materialErrors, setMaterialErrors] = useState({});
+
+  useEffect(() => {
+    setMaterialDrafts((prev) => {
+      const next = {};
+      for (const lesson of lessons) {
+        const key = String(lesson._id);
+        const serverVal = String(Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0)));
+        next[key] = Object.prototype.hasOwnProperty.call(prev, key) ? prev[key] : serverVal;
+      }
+      return next;
+    });
+  }, [lessons]);
+
   // Add Lesson Modal State
   const [addModal, setAddModal] = useState({
     open: false,
@@ -70,6 +97,7 @@ export default function CourseVideoManager({
     driveLink: '',
     folderName: '',
     order: '',
+    studyMaterialCount: '0',
     loading: false,
   });
 
@@ -82,6 +110,7 @@ export default function CourseVideoManager({
     date: '',
     folderName: '',
     order: '',
+    studyMaterialCount: '0',
     loading: false,
   });
 
@@ -117,6 +146,10 @@ export default function CourseVideoManager({
       name: moduleName,
       lessons: moduleLessons,
       totalDuration: moduleLessons.reduce((sum, l) => sum + (l.duration || 0), 0),
+      totalMaterials: moduleLessons.reduce(
+        (sum, l) => sum + Math.max(0, Math.floor(Number(l.studyMaterialCount) || 0)),
+        0
+      ),
     }));
   }, [lessons]);
 
@@ -146,6 +179,7 @@ export default function CourseVideoManager({
       driveLink: '',
       folderName: presetModule || (existingModuleNames[0] || 'Module 1: Introduction'),
       order: nextOrder,
+      studyMaterialCount: '0',
       loading: false,
     });
   };
@@ -154,6 +188,14 @@ export default function CourseVideoManager({
     e.preventDefault();
     if (!addModal.title.trim() || !addModal.driveLink.trim()) {
       flash?.error?.('Please provide both a lesson title and a Google Drive link.');
+      return;
+    }
+
+    const parsedCount = parseNonNegativeInt(
+      addModal.studyMaterialCount === '' ? '0' : addModal.studyMaterialCount
+    );
+    if (parsedCount === null) {
+      flash?.error?.('Study material count must be a non-negative whole number (0 or greater).');
       return;
     }
 
@@ -167,6 +209,7 @@ export default function CourseVideoManager({
         driveLink: addModal.driveLink.trim(),
         folderName: addModal.folderName.trim() || 'General',
         order: addModal.order ? Number(addModal.order) : undefined,
+        studyMaterialCount: parsedCount,
       };
 
       const created = await addLesson(payload);
@@ -179,6 +222,7 @@ export default function CourseVideoManager({
         driveLink: '',
         folderName: '',
         order: '',
+        studyMaterialCount: '0',
         loading: false,
       });
       onLessonAdded?.(created);
@@ -197,6 +241,7 @@ export default function CourseVideoManager({
       date: lesson.date ? lesson.date.split('T')[0] : '',
       folderName: lesson.folderName || 'General',
       order: lesson.order ?? '',
+      studyMaterialCount: String(Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0))),
       loading: false,
     });
   };
@@ -209,6 +254,12 @@ export default function CourseVideoManager({
       return;
     }
 
+    const parsedCount = parseNonNegativeInt(editModal.studyMaterialCount);
+    if (parsedCount === null) {
+      flash?.error?.('Study material count must be a non-negative whole number (0 or greater).');
+      return;
+    }
+
     setEditModal((prev) => ({ ...prev, loading: true }));
     try {
       const payload = {
@@ -217,9 +268,15 @@ export default function CourseVideoManager({
         date: editModal.date,
         folderName: editModal.folderName.trim() || 'General',
         order: editModal.order !== '' ? Number(editModal.order) : undefined,
+        studyMaterialCount: parsedCount,
       };
 
       const updated = await updateLesson(editModal.lesson._id, payload);
+      setMaterialDrafts((prev) => ({
+        ...prev,
+        [String(editModal.lesson._id)]: String(parsedCount),
+      }));
+      setMaterialErrors((prev) => ({ ...prev, [String(editModal.lesson._id)]: '' }));
       flash?.success?.(`Lesson "${updated.title}" updated successfully.`);
       setEditModal({
         open: false,
@@ -229,12 +286,46 @@ export default function CourseVideoManager({
         date: '',
         folderName: '',
         order: '',
+        studyMaterialCount: '0',
         loading: false,
       });
       onLessonUpdated?.(updated);
     } catch (err) {
       flash?.error?.(toErrorMessage(err));
       setEditModal((prev) => ({ ...prev, loading: false }));
+    }
+  };
+
+  const handleSaveMaterialCount = async (lesson) => {
+    const key = String(lesson._id);
+    const rawDraft = materialDrafts[key] ?? String(Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0)));
+    const parsed = parseNonNegativeInt(rawDraft);
+    if (parsed === null) {
+      const msg = 'Enter a non-negative whole number (0 or greater).';
+      setMaterialErrors((prev) => ({ ...prev, [key]: msg }));
+      flash?.error?.(msg);
+      return;
+    }
+
+    setSavingMaterials((prev) => ({ ...prev, [key]: true }));
+    setMaterialErrors((prev) => ({ ...prev, [key]: '' }));
+    try {
+      const res = await updateLessonStudyMaterialCount(lesson._id, parsed);
+      const updatedLesson = res?.lesson || { ...lesson, studyMaterialCount: parsed };
+      setMaterialDrafts((prev) => ({
+        ...prev,
+        [key]: String(Math.max(0, Math.floor(Number(updatedLesson.studyMaterialCount) || 0))),
+      }));
+      onLessonUpdated?.(updatedLesson);
+      flash?.success?.(
+        `Study material count for "${lesson.title}" saved as ${updatedLesson.studyMaterialCount}.`
+      );
+    } catch (err) {
+      const msg = toErrorMessage(err, 'Could not update study material count.');
+      setMaterialErrors((prev) => ({ ...prev, [key]: msg }));
+      flash?.error?.(msg);
+    } finally {
+      setSavingMaterials((prev) => ({ ...prev, [key]: false }));
     }
   };
 
@@ -345,6 +436,15 @@ export default function CourseVideoManager({
     [lessons]
   );
 
+  const totalCourseMaterials = useMemo(
+    () =>
+      lessons.reduce(
+        (sum, l) => sum + Math.max(0, Math.floor(Number(l.studyMaterialCount) || 0)),
+        0
+      ),
+    [lessons]
+  );
+
   return (
     <div className="space-y-4">
       {/* Header with Title and Add Video Button */}
@@ -356,7 +456,8 @@ export default function CourseVideoManager({
           </h4>
           <p className="text-xs text-ink-500">
             {lessons.length} {lessons.length === 1 ? 'lesson' : 'lessons'} across {groupedModules.length}{' '}
-            {groupedModules.length === 1 ? 'module' : 'modules'}. Edit, replace video source, reorder, or remove lessons.
+            {groupedModules.length === 1 ? 'module' : 'modules'} · {totalCourseMaterials}{' '}
+            {totalCourseMaterials === 1 ? 'study material' : 'study materials'} configured.
           </p>
         </div>
 
@@ -412,7 +513,8 @@ export default function CourseVideoManager({
                       {group.name}
                     </h5>
                     <p className="text-[11px] text-ink-500">
-                      {group.lessons.length} {group.lessons.length === 1 ? 'video' : 'videos'} · Total {formatDuration(group.totalDuration)}
+                      {group.lessons.length} {group.lessons.length === 1 ? 'video' : 'videos'} · Total {formatDuration(group.totalDuration)} · {group.totalMaterials}{' '}
+                      {group.totalMaterials === 1 ? 'study material' : 'study materials'}
                     </p>
                   </div>
                 </div>
@@ -510,8 +612,68 @@ export default function CourseVideoManager({
                         </div>
                       </div>
 
-                      {/* Right side: Action Buttons */}
-                      <div className="flex items-center gap-1.5 self-end sm:self-auto shrink-0 pt-2 sm:pt-0 border-t sm:border-0 border-ink-100">
+                      {/* Right side: Inline Study Material Count + Action Buttons */}
+                      <div className="flex flex-wrap items-center gap-2 self-end sm:self-auto shrink-0 pt-2 sm:pt-0 border-t sm:border-0 border-ink-100">
+                        <div className="flex flex-col items-end sm:items-start">
+                          <div className="flex items-center gap-1.5 rounded-lg border border-ink-200 bg-ink-50/70 px-2 py-1">
+                            <FileText className="h-3.5 w-3.5 shrink-0 text-primary-600" aria-hidden="true" />
+                            <label
+                              htmlFor={`material-count-${lesson._id}`}
+                              className="text-[11px] font-medium text-ink-600 whitespace-nowrap"
+                            >
+                              Materials
+                            </label>
+                            <input
+                              id={`material-count-${lesson._id}`}
+                              type="number"
+                              min={0}
+                              step={1}
+                              value={
+                                materialDrafts[String(lesson._id)] ??
+                                String(Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0)))
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                const key = String(lesson._id);
+                                setMaterialDrafts((prev) => ({ ...prev, [key]: val }));
+                                setMaterialErrors((prev) => ({ ...prev, [key]: '' }));
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSaveMaterialCount(lesson);
+                                }
+                              }}
+                              aria-label={`Study material count for ${lesson.title}`}
+                              className="w-16 rounded-md border border-ink-200 bg-white px-2 py-0.5 text-xs font-semibold tabular-nums text-ink-900 focus:border-primary-500 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={Boolean(savingMaterials[String(lesson._id)])}
+                              onClick={() => handleSaveMaterialCount(lesson)}
+                              className="inline-flex items-center gap-1 rounded-md bg-primary-600 px-2 py-1 text-[11px] font-semibold text-white transition hover:bg-primary-700 disabled:opacity-50"
+                              title="Save study material count"
+                            >
+                              {savingMaterials[String(lesson._id)] ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Save className="h-3 w-3" />
+                              )}
+                              <span>
+                                {lesson.hasExplicitStudyMaterialCount ||
+                                (lesson.studyMaterialCount !== null && lesson.studyMaterialCount !== undefined)
+                                  ? 'Update'
+                                  : 'Save'}
+                              </span>
+                            </button>
+                          </div>
+                          {materialErrors[String(lesson._id)] && (
+                            <p className="mt-1 text-[10px] font-medium text-red-600">
+                              {materialErrors[String(lesson._id)]}
+                            </p>
+                          )}
+                        </div>
+
                         {/* Edit Button */}
                         <button
                           type="button"
@@ -634,12 +796,22 @@ export default function CourseVideoManager({
             onChange={(e) => setAddModal({ ...addModal, driveLink: e.target.value })}
           />
 
-          <Input
-            label="Date"
-            type="date"
-            value={addModal.date}
-            onChange={(e) => setAddModal({ ...addModal, date: e.target.value })}
-          />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Input
+              label="Date"
+              type="date"
+              value={addModal.date}
+              onChange={(e) => setAddModal({ ...addModal, date: e.target.value })}
+            />
+            <Input
+              label="Study Material Count"
+              type="number"
+              min={0}
+              step={1}
+              value={addModal.studyMaterialCount}
+              onChange={(e) => setAddModal({ ...addModal, studyMaterialCount: e.target.value })}
+            />
+          </div>
 
           <div>
             <label htmlFor="add-lesson-desc" className="field-label">
@@ -724,12 +896,22 @@ export default function CourseVideoManager({
             />
           </div>
 
-          <Input
-            label="Date"
-            type="date"
-            value={editModal.date}
-            onChange={(e) => setEditModal({ ...editModal, date: e.target.value })}
-          />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Input
+              label="Date"
+              type="date"
+              value={editModal.date}
+              onChange={(e) => setEditModal({ ...editModal, date: e.target.value })}
+            />
+            <Input
+              label="Study Material Count"
+              type="number"
+              min={0}
+              step={1}
+              value={editModal.studyMaterialCount}
+              onChange={(e) => setEditModal({ ...editModal, studyMaterialCount: e.target.value })}
+            />
+          </div>
 
           <div>
             <label htmlFor="edit-lesson-desc" className="field-label">

@@ -5,6 +5,7 @@ import {
   BookOpen,
   CheckCircle2,
   Clock,
+  FileText,
   Heart,
   Hourglass,
   Key,
@@ -192,6 +193,12 @@ export default function CourseCard({
             <span className="inline-flex items-center gap-1.5">
               <BookOpen className="h-3.5 w-3.5 text-ink-400" aria-hidden="true" />
               {course.lessonCount} {course.lessonCount === 1 ? 'lesson' : 'lessons'}
+            </span>
+          )}
+          {course.studyMaterialCount !== undefined && course.studyMaterialCount !== null && (
+            <span className="inline-flex items-center gap-1.5 tabular-nums">
+              <FileText className="h-3.5 w-3.5 text-ink-400" aria-hidden="true" />
+              {course.studyMaterialCount} {course.studyMaterialCount === 1 ? 'study material' : 'study materials'}
             </span>
           )}
           {duration && (
