@@ -16,6 +16,7 @@ const lessonSchema = new mongoose.Schema(
     driveWebViewLink: { type: String },
     mimeType: { type: String },
     duration: { type: Number, default: 0 }, // seconds
+    studyMaterialCount: { type: Number, min: 0, default: null },
     order: { type: Number, required: true },
     folderId: { type: String },
     folderName: { type: String },

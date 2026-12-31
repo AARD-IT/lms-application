@@ -61,6 +61,7 @@ export default function AdminCourses() {
     description: '',
     date: new Date().toISOString().split('T')[0],
     driveLink: '',
+    studyMaterialCount: '0',
   });
   const [addingLesson, setAddingLesson] = useState(false);
 
@@ -129,9 +130,17 @@ export default function AdminCourses() {
 
   const handleAddLesson = async (e) => {
     e.preventDefault();
+    const rawCount = String(newLesson.studyMaterialCount ?? '0').trim() || '0';
+    if (!/^\d+$/.test(rawCount)) {
+      flash.error('Study material count must be a non-negative whole number (0 or greater).');
+      return;
+    }
     setAddingLesson(true);
     try {
-      const created = await addLesson(newLesson);
+      const created = await addLesson({
+        ...newLesson,
+        studyMaterialCount: Number(rawCount),
+      });
       flash.success(`Lesson "${created.title}" added.`);
       setCourseLessons((prev) =>
         prev[newLesson.courseId] ? { ...prev, [newLesson.courseId]: [...prev[newLesson.courseId], created] } : prev
@@ -139,7 +148,8 @@ export default function AdminCourses() {
       setCourses((prev) =>
         prev.map((c) => (c._id === newLesson.courseId ? { ...c, lessons: [...(c.lessons || []), created._id] } : c))
       );
-      setNewLesson({ ...newLesson, title: '', description: '', driveLink: '' });
+      fetchCourseStats();
+      setNewLesson({ ...newLesson, title: '', description: '', driveLink: '', studyMaterialCount: '0' });
     } catch (err) {
       flash.error(toErrorMessage(err));
     } finally {
@@ -446,7 +456,17 @@ export default function AdminCourses() {
                 onChange={(e) => setNewLesson({ ...newLesson, description: e.target.value })}
               />
             </div>
-            <Input label="Date" type="date" required value={newLesson.date} onChange={(e) => setNewLesson({ ...newLesson, date: e.target.value })} />
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Input label="Date" type="date" required value={newLesson.date} onChange={(e) => setNewLesson({ ...newLesson, date: e.target.value })} />
+              <Input
+                label="Study material count"
+                type="number"
+                min={0}
+                step={1}
+                value={newLesson.studyMaterialCount}
+                onChange={(e) => setNewLesson({ ...newLesson, studyMaterialCount: e.target.value })}
+              />
+            </div>
             <Input
               label="Google Drive video link"
               type="url"
@@ -669,6 +689,7 @@ export default function AdminCourses() {
                               l._id === updatedLesson._id ? { ...l, ...updatedLesson } : l
                             ),
                           }));
+                          fetchCourseStats();
                         }}
                         onLessonDeleted={(deletedLessonId) => {
                           setCourseLessons((prev) => ({

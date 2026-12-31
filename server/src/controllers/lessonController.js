@@ -3,6 +3,7 @@ const Lesson = require('../models/Lesson');
 const Progress = require('../models/Progress');
 const lessonProgress = require('../services/lessonProgressService');
 const { courseAccessFor } = require('../services/enrolmentService');
+const { normalizeStudyMaterialCount } = require('../utils/studyMaterialCount');
 
 /**
  * Merge each lesson with this student's progress row.
@@ -20,6 +21,7 @@ async function withProgress(lessons, studentId) {
     const progress = byLesson.get(String(lesson._id));
     return {
       ...lesson.toJSON(),
+      studyMaterialCount: normalizeStudyMaterialCount(lesson.studyMaterialCount),
       // The client builds its video src from this id alone.
       streamUrl: `/api/videos/${lesson._id}/stream`,
       progress: progress
@@ -107,6 +109,7 @@ async function getCurriculumPreview(req, res, next) {
       title: lesson.title,
       description: lesson.description || '',
       duration: lesson.duration || 0,
+      studyMaterialCount: normalizeStudyMaterialCount(lesson.studyMaterialCount),
       order: lesson.order,
       folderId: lesson.folderId || null,
       folderName: lesson.folderName || null,

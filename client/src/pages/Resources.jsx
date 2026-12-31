@@ -130,7 +130,7 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
   const [open, setOpen] = useState(defaultOpen);
   // Folders start closed by default; clicking one opens only that topic's files
   const [openTopicKey, setOpenTopicKey] = useState(null);
-  const { course, resources, isAuthorized, restriction } = group;
+  const { course, lessons = [], resources, isAuthorized, restriction } = group;
 
   // Filter resources by type and search query
   const filteredResources = useMemo(() => {
@@ -174,8 +174,13 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
         : 'Free'
       : '';
 
-  // Count only visible study materials in this course (not video lessonCount)
-  const visibleMaterialsCount = filteredResources.length;
+  // Show admin-configured count when unfiltered; reflect matching filter results when searching/filtering.
+  const isFiltering = Boolean(searchQuery?.trim() || (typeFilter && typeFilter !== 'all'));
+  const configuredMaterialsCount =
+    course.studyMaterialCount !== undefined && course.studyMaterialCount !== null
+      ? Math.max(0, Math.floor(Number(course.studyMaterialCount) || 0))
+      : filteredResources.length;
+  const visibleMaterialsCount = isFiltering ? filteredResources.length : configuredMaterialsCount;
 
   return (
     <div className="card overflow-hidden border border-ink-100 shadow-xs transition hover:border-ink-200">
@@ -282,6 +287,41 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
                 <span>{restriction?.ctaLabel || 'Enroll Now'}</span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </Link>
+            </div>
+          )}
+
+          {/* Lesson Study Material Counts (when configured by admin) */}
+          {course.hasConfiguredStudyMaterialCounts && lessons.length > 0 && !isFiltering && (
+            <div className="rounded-xl border border-ink-200/80 bg-white p-4">
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-ink-600">
+                  Study Materials by Lesson
+                </h4>
+                <span className="text-xs font-semibold text-primary-700 tabular-nums">
+                  {configuredMaterialsCount} {configuredMaterialsCount === 1 ? 'study material' : 'study materials'} total
+                </span>
+              </div>
+              <ul className="divide-y divide-ink-100">
+                {lessons.map((lesson) => {
+                  const count = Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0));
+                  return (
+                    <li
+                      key={lesson._id}
+                      className="flex items-center justify-between gap-3 py-2 text-xs"
+                    >
+                      <span className="min-w-0 truncate font-medium text-ink-800">
+                        <span className="mr-1.5 tabular-nums text-ink-400">
+                          {String(lesson.order || 0).padStart(2, '0')}
+                        </span>
+                        {lesson.title}
+                      </span>
+                      <span className="shrink-0 rounded-md bg-primary-50 px-2 py-0.5 text-[11px] font-semibold text-primary-700 tabular-nums">
+                        {count} {count === 1 ? 'study material' : 'study materials'}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           )}
 
@@ -413,10 +453,13 @@ export default function Resources() {
       .catch((err) => setError(toErrorMessage(err)));
   }, []);
 
-  // Compute total counts
+  // Compute total counts across courses using admin-configured totals when set
   const totalResourcesCount = useMemo(() => {
     if (!courses) return 0;
-    return courses.reduce((sum, g) => sum + (g.resources?.length || 0), 0);
+    return courses.reduce(
+      (sum, g) => sum + (g.course?.studyMaterialCount ?? g.resources?.length ?? 0),
+      0
+    );
   }, [courses]);
 
   const authorizedCoursesCount = useMemo(() => {

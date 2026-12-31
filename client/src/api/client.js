@@ -265,6 +265,8 @@ export const getAdminCourseLessons = (courseId) => api.get(`/admin/courses/${cou
 export const reorderLessons = (courseId, payload) => api.put(`/admin/courses/${courseId}/lessons/reorder`, payload).then((r) => r.data);
 export const addLesson = (payload) => api.post('/admin/lessons', payload).then((r) => r.data);
 export const updateLesson = (lessonId, payload) => api.put(`/admin/lessons/${lessonId}`, payload).then((r) => r.data);
+export const updateLessonStudyMaterialCount = (lessonId, studyMaterialCount) =>
+  api.patch(`/admin/lessons/${lessonId}/study-material-count`, { studyMaterialCount }).then((r) => r.data);
 export const deleteLesson = (lessonId) => api.delete(`/admin/lessons/${lessonId}`).then((r) => r.data);
 
 // --- admin: overview stats ---------------------------------------------------

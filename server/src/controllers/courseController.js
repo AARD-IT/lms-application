@@ -4,11 +4,13 @@ const Progress = require('../models/Progress');
 const CourseAccess = require('../models/CourseAccess');
 const DeviceActivation = require('../models/DeviceActivation');
 const Enrollment = require('../models/Enrollment');
+const Resource = require('../models/Resource');
 const ResourceAccess = require('../models/ResourceAccess');
 const Review = require('../models/Review');
 const { isGrantLive } = require('../services/enrolmentService');
 const { resolveEffectiveStudentAccess } = require('../services/entitlementService');
 const lessonProgress = require('../services/lessonProgressService');
+const { computeCourseStudyMaterialSummary } = require('../utils/studyMaterialCount');
 const {
   COURSE_ACCESS_STATUS,
   ACTIVATION_STATUS,
@@ -38,13 +40,24 @@ async function decorateCourses(courses, student) {
   const hasFullAccess = Boolean(student?.fullAccess);
   const studentId = student?._id || student?.id;
 
-  const [allCourseLessons, progressRows, accessRows, materialRows, reviewStats, activation, enrollments, effectiveAccess] = await Promise.all([
-    Lesson.find({ courseId: { $in: courseIds } }).select('_id courseId duration').lean(),
+  const [allCourseLessons, progressRows, accessRows, materialRows, resourceCountRows, reviewStats, activation, enrollments, effectiveAccess] = await Promise.all([
+    Lesson.find({ courseId: { $in: courseIds } }).select('_id courseId duration studyMaterialCount').lean(),
     studentId ? Progress.find({ studentId, courseId: { $in: courseIds } }).lean() : [],
     studentId
       ? CourseAccess.find({ studentId, courseId: { $in: courseIds } }).lean()
       : [],
     studentId && !isAdmin ? ResourceAccess.distinct('courseId', { studentId, courseId: { $in: courseIds } }) : [],
+    Resource.aggregate([
+      {
+        $match: {
+          courseId: { $in: courseIds },
+          isGlobal: { $ne: true },
+          isPlacementChecklist: { $ne: true },
+          ...(isAdmin ? {} : { isActive: { $ne: false }, visibility: { $ne: 'admin_only' } }),
+        },
+      },
+      { $group: { _id: '$courseId', count: { $sum: 1 } } },
+    ]),
     Review.aggregate([
       { $match: { courseId: { $in: courseIds }, hidden: false } },
       { $group: { _id: '$courseId', average: { $avg: '$rating' }, count: { $sum: 1 } } },
@@ -55,6 +68,7 @@ async function decorateCourses(courses, student) {
   ]);
 
   const reviewsByCourse = new Map(reviewStats.map((r) => [String(r._id), r]));
+  const resourceCountByCourse = new Map(resourceCountRows.map((r) => [String(r._id), r.count]));
   const materialCourses = new Set(materialRows.map(String));
   const lessonsByCourse = new Map();
   for (const lesson of allCourseLessons) {
@@ -163,11 +177,17 @@ async function decorateCourses(courses, student) {
 
     const hasAccess = accessStatus === COURSE_ACCESS_STATUS.ACCESS_GRANTED;
     const reviews = reviewsByCourse.get(key);
+    const materialSummary = computeCourseStudyMaterialSummary(
+      courseLessons,
+      resourceCountByCourse.get(key) || 0
+    );
 
     return {
       ...course.toJSON(),
       ...(reviews ? { rating: Math.round(reviews.average * 10) / 10, ratingCount: reviews.count } : {}),
       lessonCount,
+      studyMaterialCount: materialSummary.displayCount,
+      hasConfiguredStudyMaterialCounts: materialSummary.hasConfiguredCounts,
       completedLessons: completed,
       watchedSeconds: courseProg.watchedSeconds,
       totalDuration: courseProg.totalDuration,
