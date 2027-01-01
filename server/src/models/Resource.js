@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const { extractDriveInfo } = require('../services/googleDriveService');
+const { isMentorLiveSessionTitle } = require('../utils/fileFormats');
 
 const resourceNodeSchema = new mongoose.Schema(
   {
@@ -43,8 +44,26 @@ const resourceSchema = new mongoose.Schema(
     isPlacementChecklist: { type: Boolean, default: false, index: true },
     title: { type: String, required: true, trim: true },
     description: { type: String, default: '', trim: true },
-    // A shareable or private Drive/resource link managed by Admin (omitted from learner payloads)
-    url: { type: String, required: true, trim: true },
+    // A shareable or private Drive/resource link managed by Admin (omitted from learner payloads).
+    // Optional for directly uploaded files stored privately in MongoDB (`storageType: 'upload'`).
+    url: { type: String, default: '', trim: true },
+    // Storage backing: 'drive' (Google Drive proxy), 'upload' (private StoredFile), or 'external'
+    storageType: {
+      type: String,
+      enum: ['drive', 'upload', 'external'],
+      default: 'drive',
+      index: true,
+    },
+    // Private reference to uploaded binary in StoredFile (never exposed to learners)
+    storedFileId: { type: mongoose.Schema.Types.ObjectId, ref: 'StoredFile', default: null, index: true },
+    // Cached server-converted PDF (LibreOffice output for DOC/DOCX/PPT/PPTX)
+    convertedPdfFileId: { type: mongoose.Schema.Types.ObjectId, ref: 'StoredFile', default: null },
+    // Original file metadata preserved on upload and repaired on legacy records
+    originalFilename: { type: String, default: '', trim: true },
+    fileExtension: { type: String, default: '', trim: true },
+    mimeType: { type: String, default: '', trim: true },
+    fileSize: { type: Number, default: 0 },
+    isMentorLiveSession: { type: Boolean, default: false, index: true },
     type: {
       type: String,
       enum: ['pdf', 'doc', 'slides', 'link', 'video'],
@@ -73,13 +92,24 @@ resourceSchema.pre('validate', function (next) {
   if (!this.uuid || typeof this.uuid !== 'string' || !this.uuid.trim()) {
     this.uuid = crypto.randomUUID();
   }
-  if (this.isModified('url') || !this.driveFolderId) {
+  if (this.storedFileId) {
+    this.storageType = 'upload';
+    this.driveFolderId = null;
+  } else {
     const info = extractDriveInfo(this.url);
     if (info.isDrive && info.driveId) {
+      this.storageType = 'drive';
       this.driveFolderId = info.driveId;
     } else if (this.isModified('url')) {
       this.driveFolderId = null;
+      if (this.url) this.storageType = 'external';
     }
+    if (!this.url && this.storageType !== 'upload') {
+      return next(new Error('Either an uploaded file or a valid resource URL is required.'));
+    }
+  }
+  if (this.isModified('topicTitle') || this.isNew) {
+    this.isMentorLiveSession = isMentorLiveSessionTitle(this.topicTitle);
   }
   next();
 });
@@ -210,8 +240,10 @@ resourceSchema.set('toJSON', {
     ret.id = ret._id;
     delete ret._id;
     delete ret.__v;
-    // Never serialize internal Drive folder/file node tree automatically
+    // Never serialize internal Drive folder/file node tree or private storage references automatically
     delete ret.nodes;
+    delete ret.storedFileId;
+    delete ret.convertedPdfFileId;
     return ret;
   },
 });

@@ -26,6 +26,7 @@ const {
   saveCourseTopics,
   validateHttpsOrUnchangedLegacyUrl,
 } = require('../services/courseResourceTopicService');
+const { deleteResourceAndFiles } = require('./adminResourceFileController');
 const {
   normalizeStudyMaterialCount,
   hasExplicitStudyMaterialCount,
@@ -1367,12 +1368,11 @@ async function updateResource(req, res, next) {
   }
 }
 
-/** DELETE /api/admin/resources/:id — also withdraws it from anyone it was shared with. */
+/** DELETE /api/admin/resources/:id — also withdraws grants and deletes private uploaded files. */
 async function deleteResource(req, res, next) {
   try {
-    const resource = await Resource.findByIdAndDelete(req.params.id);
+    const resource = await deleteResourceAndFiles(req.params.id);
     if (!resource) return res.status(404).json({ error: 'Resource not found' });
-    await ResourceAccess.deleteMany({ resourceId: resource._id });
     res.json({ success: true });
   } catch (err) {
     next(err);

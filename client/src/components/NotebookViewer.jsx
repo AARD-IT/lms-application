@@ -1,5 +1,6 @@
 import { Fragment, useMemo, useState } from 'react';
 import { BookOpen, ChevronDown, ChevronRight, Code2, FileText, Terminal } from 'lucide-react';
+import WatermarkOverlay from './viewers/WatermarkOverlay.jsx';
 
 function sanitizeHtmlSnippet(html) {
   return String(html || '')
@@ -412,7 +413,7 @@ function NotebookOutput({ output }) {
   );
 }
 
-export default function NotebookViewer({ notebook }) {
+export default function NotebookViewer({ notebook, watermarkEmail = '', watermarkName = '' }) {
   const [collapsedOutputs, setCollapsedOutputs] = useState({});
   const cells = notebook?.cells || [];
 
@@ -429,7 +430,11 @@ export default function NotebookViewer({ notebook }) {
   }
 
   return (
-    <div className="space-y-4 select-text">
+    <div
+      className="relative space-y-4 select-none overflow-hidden rounded-2xl"
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <WatermarkOverlay email={watermarkEmail} name={watermarkName} />
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-200 bg-white px-4 py-2.5 text-xs text-ink-600 shadow-2xs">
         <div className="flex items-center gap-2">
           <BookOpen className="h-4 w-4 text-primary-600" />

@@ -4,6 +4,12 @@ const CourseModel = require('../models/Course');
 const ResourceModel = require('../models/Resource');
 const ResourceAccessModel = require('../models/ResourceAccess');
 const { checkUrl, normaliseDriveLink } = require('../utils/url');
+const {
+  MENTOR_LIVE_SESSION_FOLDER_TITLE,
+  MENTOR_LIVE_SESSION_TOPIC_ORDER,
+  isMentorLiveSessionTitle,
+  isDataScienceCourse,
+} = require('../utils/fileFormats');
 
 const RESOURCE_TYPES = ['pdf', 'doc', 'slides', 'link', 'video'];
 const VISIBILITY_OPTIONS = ['all_learners', 'enrolled_only', 'restricted', 'admin_only'];
@@ -155,6 +161,12 @@ function serializeCourseTopicItem(doc, grantCountMap = new Map()) {
     visibility: VISIBILITY_OPTIONS.includes(doc.visibility) ? doc.visibility : 'all_learners',
     description: doc.description || '',
     isActive: doc.isActive !== false,
+    storageType: doc.storageType || (doc.storedFileId ? 'upload' : 'drive'),
+    originalFilename: doc.originalFilename || '',
+    fileExtension: doc.fileExtension || '',
+    mimeType: doc.mimeType || '',
+    fileSize: Number(doc.fileSize || 0),
+    isMentorLiveSession: Boolean(doc.isMentorLiveSession || isMentorLiveSessionTitle(doc.topicTitle)),
     isLegacyHttp: isLegacyHttpUrl(doc.url),
     hasDriveFolder: hasDriveFolderReference(doc),
     nodeCount: Array.isArray(doc.nodes) ? doc.nodes.length : 0,
@@ -257,8 +269,26 @@ async function getCourseTopicsPayload(
       ),
       notes,
       materials,
+      isMentorLiveSession: isMentorLiveSessionTitle(group.topicTitle),
     };
   });
+
+  // Always include "Mentor Live Session Contents" above other topics in Data Science and Machine Learning
+  if (
+    isDataScienceCourse(course) &&
+    !topics.some((t) => isMentorLiveSessionTitle(t.topicTitle))
+  ) {
+    topics.unshift({
+      topicId: 'mentor-live-session-contents',
+      topicTitle: MENTOR_LIVE_SESSION_FOLDER_TITLE,
+      topicOrder: MENTOR_LIVE_SESSION_TOPIC_ORDER,
+      category: MENTOR_LIVE_SESSION_FOLDER_TITLE,
+      visibility: 'enrolled_only',
+      isMentorLiveSession: true,
+      notes: [],
+      materials: [],
+    });
+  }
 
   return {
     course: {
@@ -387,6 +417,11 @@ async function saveCourseTopics(
     const notesList = Array.isArray(topic.notes) ? topic.notes : [];
     const materialsList = Array.isArray(topic.materials) ? topic.materials : [];
 
+    // Allow the pinned "Mentor Live Session Contents" folder to stay empty in the editor
+    if (notesList.length + materialsList.length === 0 && isMentorLiveSessionTitle(topicTitle)) {
+      continue;
+    }
+
     if (notesList.length + materialsList.length === 0) {
       topicErr.empty = 'Add at least one Note or Material to this topic before saving.';
       hasErrors = true;
@@ -458,10 +493,17 @@ async function saveCourseTopics(
           hasErrors = true;
         }
 
-        const linkCheck = validateHttpsOrUnchangedLegacyUrl(item.url, existingDoc, 'URL');
-        if (linkCheck.error) {
-          itemErr.url = linkCheck.error;
-          hasErrors = true;
+        // Directly uploaded files (storageType === 'upload') do not require an external https:// URL
+        const isUploadedFile = Boolean(existingDoc && (existingDoc.storageType === 'upload' || existingDoc.storedFileId));
+        let resolvedUrl = existingDoc ? existingDoc.url || '' : '';
+        if (!isUploadedFile) {
+          const linkCheck = validateHttpsOrUnchangedLegacyUrl(item.url, existingDoc, 'URL');
+          if (linkCheck.error) {
+            itemErr.url = linkCheck.error;
+            hasErrors = true;
+          } else {
+            resolvedUrl = linkCheck.value;
+          }
         }
 
         if (Object.keys(itemErr).length > 0) {
@@ -491,12 +533,13 @@ async function saveCourseTopics(
               isPlacementChecklist: false,
               topicId,
               topicTitle,
-              topicOrder: tIdx,
+              topicOrder: isMentorLiveSessionTitle(topicTitle) ? MENTOR_LIVE_SESSION_TOPIC_ORDER : tIdx,
+              isMentorLiveSession: isMentorLiveSessionTitle(topicTitle),
               resourceGroup: RESOURCE_GROUPS.includes(groupName) ? groupName : 'materials',
               itemOrder: iIdx,
               type: itemType,
               title: itemTitle,
-              url: linkCheck.value,
+              url: resolvedUrl,
               category: resolvedCategory,
               visibility: resolvedVisibility,
               // Preserved fields

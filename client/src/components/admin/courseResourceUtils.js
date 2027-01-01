@@ -164,7 +164,8 @@ export function validateCourseTopicsDraft({ courseId, topics = [] }) {
 
     const notes = Array.isArray(topic.notes) ? topic.notes : [];
     const materials = Array.isArray(topic.materials) ? topic.materials : [];
-    if (notes.length + materials.length === 0) {
+    const isMentorLive = String(topic.topicTitle || '').trim().toLowerCase() === 'mentor live session contents';
+    if (notes.length + materials.length === 0 && !isMentorLive) {
       topicErr.empty = 'Add at least one Note or Material to this topic.';
       hasAnyError = true;
     }
@@ -175,6 +176,7 @@ export function validateCourseTopicsDraft({ courseId, topics = [] }) {
         const itemErr = {};
         const itemTitle = String(item.title || '').trim();
         const itemUrl = String(item.url || '').trim();
+        const isUploaded = item.storageType === 'upload';
 
         if (!itemTitle) {
           itemErr.title = 'Title is required.';
@@ -184,12 +186,14 @@ export function validateCourseTopicsDraft({ courseId, topics = [] }) {
           hasAnyError = true;
         }
 
-        if (!itemUrl) {
-          itemErr.url = 'URL is required.';
-          hasAnyError = true;
-        } else if (!isValidHttpsUrl(itemUrl) && !isUnchangedLegacyHttpItem(item)) {
-          itemErr.url = 'URL must start with https://';
-          hasAnyError = true;
+        if (!isUploaded) {
+          if (!itemUrl) {
+            itemErr.url = 'URL is required.';
+            hasAnyError = true;
+          } else if (!isValidHttpsUrl(itemUrl) && !isUnchangedLegacyHttpItem(item)) {
+            itemErr.url = 'URL must start with https://';
+            hasAnyError = true;
+          }
         }
 
         if (Object.keys(itemErr).length > 0) {
