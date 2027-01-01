@@ -9,6 +9,9 @@ const {
   resolveEventRecipients,
   evaluateUserEventsAccess,
   listEventAudiences,
+  listManualSelectionLearners,
+  getActiveManualApprovalMap,
+  extractManualApprovedStudentIds,
 } = require('../services/eventAudienceService');
 const {
   UPGRADE_EMAIL_SUBJECT,
@@ -94,6 +97,14 @@ function buildFields(body = {}) {
     if (!Number.isNaN(date.getTime())) fields[key] = date;
   }
 
+  // Explicit Section A audience mode: 'all' | 'batches' | 'none'
+  if (body.audienceMode !== undefined) {
+    const cleanAudienceMode = String(body.audienceMode || '').trim().toLowerCase();
+    if (['all', 'batches', 'none'].includes(cleanAudienceMode)) {
+      fields.audienceMode = cleanAudienceMode;
+    }
+  }
+
   // Empty string means "not tied to a course"; undefined means "leave alone".
   if (body.courseId !== undefined) fields.courseId = body.courseId || null;
 
@@ -158,13 +169,17 @@ function forStudent(event, now = new Date(), accessState = null, slotState = nul
   const hasEventAccess = accessState ? Boolean(accessState.hasAccess) : true;
   json.isRestricted = Boolean(accessState?.isRestricted);
   json.hasAccess = hasEventAccess;
+  json.isManuallyApproved = Boolean(accessState?.isManuallyApproved);
   json.requiresUpgrade = Boolean(accessState?.requiresUpgrade && !hasEventAccess);
   json.isPromoTarget = Boolean(accessState?.isPromoTarget && !hasEventAccess);
   if (accessState?.currentPackageName) {
     json.currentPackageName = accessState.currentPackageName;
   }
 
-  const slotGatePassed = !requiresSlot || Boolean(slotState?.booked && slotState?.eligible !== false);
+  const slotGatePassed =
+    !requiresSlot ||
+    Boolean(accessState?.isManuallyApproved) ||
+    Boolean(slotState?.booked && slotState?.eligible !== false);
 
   if (!hasEventAccess || !slotGatePassed) {
     // Hard privacy guarantee: never expose private join link to unauthorized or unbooked learners.
@@ -202,60 +217,82 @@ function forStudent(event, now = new Date(), accessState = null, slotState = nul
 
 /**
  * Computes exact deduplicated and mutually disjoint recipient lists for Group A
- * (eligible event announcement) and Group B (non-eligible access upgrade notice),
+ * (eligible + manually approved event announcement) and Group B (non-eligible access upgrade notice),
  * shared by both preview and actual notification dispatch.
+ *
+ * Guarantees:
+ * - At most one email per learner/email address across all sections.
+ * - Manually approved learners NEVER receive the "Access Required" upgrade email.
+ * - When editing an existing published event (`isUpdate: true` without `forceResend`),
+ *   ONLY newly added learners are emailed.
  */
 function computeEventDispatchPlan(
   audience,
   {
     isUpdate = false,
     existingNotifiedIds = [],
+    existingNotifiedEmails = [],
     existingPromoNotifiedIds = [],
+    existingPromoNotifiedEmails = [],
     forceResend = false,
-    detailsChanged = true,
   } = {}
 ) {
   const rawLearners = Array.isArray(audience?.learners) ? audience.learners : [];
   const seen = new Set();
+  const seenEligibleEmails = new Set();
   const dedupedLearners = [];
   for (const u of rawLearners) {
-    const sid = String(u?._id || '');
-    if (!sid || seen.has(sid)) continue;
+    const sid = String(u?._id || u?.studentId || '');
+    const em = String(u?.email || '').trim().toLowerCase();
+    if (!sid || seen.has(sid) || (em && seenEligibleEmails.has(em))) continue;
     seen.add(sid);
+    if (em) seenEligibleEmails.add(em);
     dedupedLearners.push(u);
   }
 
   const alreadyNotifiedSet = new Set((existingNotifiedIds || []).map(String));
+  const alreadyNotifiedEmailSet = new Set(
+    (existingNotifiedEmails || []).map((e) => String(e || '').trim().toLowerCase()).filter(Boolean)
+  );
   const targetLearners =
-    isUpdate && !forceResend && !detailsChanged
-      ? dedupedLearners.filter((u) => !alreadyNotifiedSet.has(String(u._id)))
+    isUpdate && !forceResend
+      ? dedupedLearners.filter((u) => {
+          const sid = String(u._id || u.studentId || '');
+          const em = String(u?.email || '').trim().toLowerCase();
+          return !alreadyNotifiedSet.has(sid) && !(em && alreadyNotifiedEmailSet.has(em));
+        })
       : dedupedLearners;
 
-  const allEligibleIdSet = new Set(dedupedLearners.map((u) => String(u._id)));
+  const allEligibleIdSet = new Set(dedupedLearners.map((u) => String(u._id || u.studentId || '')));
   const allEligibleEmailSet = new Set(
     dedupedLearners.map((u) => String(u?.email || '').trim().toLowerCase()).filter(Boolean)
   );
 
   const alreadyPromoNotifiedSet = new Set((existingPromoNotifiedIds || []).map(String));
+  const alreadyPromoNotifiedEmailSet = new Set(
+    (existingPromoNotifiedEmails || []).map((e) => String(e || '').trim().toLowerCase()).filter(Boolean)
+  );
   const rawPromoLearners = Array.isArray(audience?.promoLearners) ? audience.promoLearners : [];
   const seenPromo = new Set();
   const seenPromoEmails = new Set();
   const targetPromoLearners = [];
 
   for (const u of rawPromoLearners) {
-    const sid = String(u?._id || '');
+    const sid = String(u?._id || u?.studentId || '');
     const em = String(u?.email || '').trim().toLowerCase();
-    if (!sid || seenPromo.has(sid) || allEligibleIdSet.has(sid)) continue;
-    if (em && allEligibleEmailSet.has(em)) continue;
+    if (!sid || seenPromo.has(sid) || allEligibleIdSet.has(sid) || alreadyNotifiedSet.has(sid)) continue;
+    if (em && (allEligibleEmailSet.has(em) || alreadyNotifiedEmailSet.has(em) || seenPromoEmails.has(em))) continue;
     seenPromo.add(sid);
-    if (isUpdate && !forceResend && alreadyPromoNotifiedSet.has(sid)) continue;
-    targetPromoLearners.push(u);
     if (em) seenPromoEmails.add(em);
+    if (isUpdate && !forceResend && (alreadyPromoNotifiedSet.has(sid) || (em && alreadyPromoNotifiedEmailSet.has(em)))) {
+      continue;
+    }
+    targetPromoLearners.push(u);
   }
 
   const promoEmailRecipients = targetPromoLearners.filter((u) => {
     const em = String(u?.email || '').trim().toLowerCase();
-    return em && !allEligibleEmailSet.has(em);
+    return em && !allEligibleEmailSet.has(em) && !alreadyNotifiedEmailSet.has(em);
   });
 
   return {
@@ -264,9 +301,93 @@ function computeEventDispatchPlan(
     targetPromoLearners,
     promoEmailRecipients,
     alreadyNotifiedSet,
+    alreadyNotifiedEmailSet,
     alreadyPromoNotifiedSet,
+    alreadyPromoNotifiedEmailSet,
     allEligibleIdSet,
     allEligibleEmailSet,
+  };
+}
+
+/**
+ * Merges incoming manual approval studentIds with an event's existing approvals.
+ * Preserves original approver/timestamp for unchanged approvals and records
+ * server-side approver metadata + audit history for newly approved / revoked learners.
+ */
+function mergeManualApprovals({
+  incomingList = [],
+  existingList = [],
+  actorUser,
+  eligibilityMap = new Map(),
+  now = new Date(),
+}) {
+  const existingMap = getActiveManualApprovalMap(existingList);
+  const incomingIds = extractManualApprovedStudentIds(incomingList);
+  const incomingSet = new Set(incomingIds);
+
+  const actorId = actorUser?._id;
+  const actorName = String(actorUser?.name || '');
+  const actorEmail = String(actorUser?.email || '');
+
+  const nextList = [];
+  const historyEntries = [];
+  const newlyApprovedIds = [];
+  const revokedIds = [];
+
+  for (const sid of incomingIds) {
+    const prev = existingMap.get(sid);
+    if (prev && prev.approvedBy) {
+      nextList.push({
+        studentId: prev.studentId,
+        approvedBy: prev.approvedBy,
+        approvedByName: prev.approvedByName || '',
+        approvedByEmail: prev.approvedByEmail || '',
+        approvedAt: prev.approvedAt || now,
+        wasEligibleAtApproval: Boolean(prev.wasEligibleAtApproval),
+      });
+    } else {
+      const wasEligible = Boolean(eligibilityMap.get(sid));
+      nextList.push({
+        studentId: sid,
+        approvedBy: actorId,
+        approvedByName: actorName,
+        approvedByEmail: actorEmail,
+        approvedAt: now,
+        wasEligibleAtApproval: wasEligible,
+      });
+      newlyApprovedIds.push(sid);
+      historyEntries.push({
+        studentId: sid,
+        action: 'approved',
+        actorId,
+        actorName,
+        actorEmail,
+        wasEligible,
+        actedAt: now,
+      });
+    }
+  }
+
+  for (const [sid, prev] of existingMap.entries()) {
+    if (!incomingSet.has(sid)) {
+      revokedIds.push(sid);
+      historyEntries.push({
+        studentId: sid,
+        action: 'revoked',
+        actorId,
+        actorName,
+        actorEmail,
+        wasEligible: Boolean(prev.wasEligibleAtApproval),
+        actedAt: now,
+      });
+    }
+  }
+
+  return {
+    nextList,
+    historyEntries,
+    newlyApprovedIds,
+    revokedIds,
   };
 }
 
@@ -282,7 +403,9 @@ async function sendEventNotification(
   {
     isUpdate = false,
     existingNotifiedIds = [],
+    existingNotifiedEmails = [],
     existingPromoNotifiedIds = [],
+    existingPromoNotifiedEmails = [],
     forceResend = false,
     detailsChanged = true,
   } = {}
@@ -291,9 +414,10 @@ async function sendEventNotification(
     const plan = computeEventDispatchPlan(audience, {
       isUpdate,
       existingNotifiedIds,
+      existingNotifiedEmails,
       existingPromoNotifiedIds,
+      existingPromoNotifiedEmails,
       forceResend,
-      detailsChanged,
     });
 
     const {
@@ -662,7 +786,7 @@ async function joinEvent(req, res, next) {
       });
     }
 
-    if (isPlacementSlotRequired(event) && req.user?.role !== 'admin') {
+    if (isPlacementSlotRequired(event) && req.user?.role !== 'admin' && !accessState?.isManuallyApproved) {
       const slotStatus = await getWorkshopSlotStatus(event._id, req.user._id);
       if (!slotStatus.taskProgress.hasAllocatedTasks) {
         return res.status(403).json({
@@ -789,7 +913,17 @@ async function previewEventNotifications(req, res, next) {
     const promoBatchExplicitlyProvided =
       fields.promoPackageIds !== undefined || fields.promoBatches !== undefined;
 
+    const manualExplicitlyProvided = body.manuallyApprovedLearners !== undefined;
+    const effectiveAudienceMode =
+      fields.audienceMode !== undefined
+        ? fields.audienceMode
+        : existing?.audienceMode || undefined;
+    const effectiveManualApprovals = manualExplicitlyProvided
+      ? body.manuallyApprovedLearners
+      : existing?.manuallyApprovedLearners || [];
+
     const audience = await resolveEventRecipients({
+      audienceMode: effectiveAudienceMode,
       packageIds: batchExplicitlyProvided ? fields.packageIds || [] : existing?.packageIds || [],
       targetBatches: batchExplicitlyProvided ? fields.targetBatches || [] : existing?.targetBatches || [],
       packageId: batchExplicitlyProvided ? fields.packageId || null : existing?.packageId || null,
@@ -797,6 +931,7 @@ async function previewEventNotifications(req, res, next) {
       courseId: fields.courseId !== undefined ? fields.courseId : existing?.courseId || null,
       promoPackageIds: promoBatchExplicitlyProvided ? fields.promoPackageIds || [] : existing?.promoPackageIds || [],
       promoBatches: promoBatchExplicitlyProvided ? fields.promoBatches || [] : existing?.promoBatches || [],
+      manuallyApprovedLearners: effectiveManualApprovals,
     });
 
     const willPublish = fields.published !== undefined ? Boolean(fields.published) : existing ? existing.published !== false : true;
@@ -807,13 +942,20 @@ async function previewEventNotifications(req, res, next) {
         : body.notifyStudents !== false);
 
     const isUpdate = Boolean(existing && existing.published);
-    const detailsChanged = !existing || hasEventDetailsChanged(existing, fields);
+    const existingNotifiedEmails = Array.isArray(existing?.notificationDelivery?.announcementLogs)
+      ? existing.notificationDelivery.announcementLogs.map((l) => l?.email).filter(Boolean)
+      : [];
+    const existingPromoNotifiedEmails = Array.isArray(existing?.notificationDelivery?.upgradeLogs)
+      ? existing.notificationDelivery.upgradeLogs.map((l) => l?.email).filter(Boolean)
+      : [];
+
     const plan = computeEventDispatchPlan(audience, {
       isUpdate,
       existingNotifiedIds: existing?.notificationDelivery?.notifiedUserIds || [],
+      existingNotifiedEmails,
       existingPromoNotifiedIds: existing?.notificationDelivery?.promoNotifiedUserIds || [],
+      existingPromoNotifiedEmails,
       forceResend: Boolean(body.forceResend),
-      detailsChanged,
     });
 
     const [notificationsEnabled, settings] = await Promise.all([
@@ -876,7 +1018,7 @@ async function previewEventNotifications(req, res, next) {
 
     if (includeDetails) {
       const serializeStudent = (u) => ({
-        studentId: String(u._id),
+        studentId: String(u._id || u.studentId || ''),
         name: u.name || '—',
         email: u.email || '',
         packageName: u.packageName || 'No Package Assigned',
@@ -884,6 +1026,10 @@ async function previewEventNotifications(req, res, next) {
         paymentStatus: u.paymentStatus || 'Not Paid',
         accessStatus: u.accessStatus || '',
         ineligibilityReason: u.ineligibilityReason || '',
+        isManuallyApproved: Boolean(u.isManuallyApproved),
+        approvedByName: u.approvedByName || '',
+        approvedAt: u.approvedAt || null,
+        selectionSource: u.selectionSource || 'batch',
       });
 
       eligibleStudents = (audience.learners || []).map(serializeStudent);
@@ -957,8 +1103,16 @@ async function previewEventNotifications(req, res, next) {
     }
 
     res.json({
+      audienceMode: audience.audienceMode || effectiveAudienceMode || 'all',
       eligibleCount: audience.recipientIds.length,
+      eligibleByBatchCount: audience.eligibleByBatchCount ?? audience.recipientIds.length,
+      manuallyApprovedCount: audience.manuallyApprovedCount ?? 0,
+      manuallyApprovedOnlyCount: audience.manuallyApprovedOnlyCount ?? 0,
+      upgradeNoticeCount: audience.upgradeNoticeCount ?? audience.promoRecipientIds.length,
       nonEligibleCount: audience.promoRecipientIds.length,
+      totalUniqueRecipients:
+        audience.totalUniqueRecipients ??
+        audience.recipientIds.length + audience.promoRecipientIds.length,
       eventAnnouncementEmailCount,
       upgradeNotificationEmailCount,
       sentAnnouncementEmailCount,
@@ -972,6 +1126,7 @@ async function previewEventNotifications(req, res, next) {
       promoAudienceLabel: audience.promoAudienceLabel,
       notificationsEnabled,
       willNotify,
+      isUpdate,
       ...(includeDetails
         ? {
             eligibleStudents,
@@ -1035,9 +1190,222 @@ function hasEventDetailsChanged(existing, fields) {
     (fields.mode !== undefined && fields.mode !== existing.mode) ||
     (fields.summary !== undefined && fields.summary !== existing.summary) ||
     (fields.descriptionHtml !== undefined && fields.descriptionHtml !== existing.descriptionHtml) ||
+    (fields.audienceMode !== undefined && fields.audienceMode !== (existing.audienceMode || 'all')) ||
     prevBatchesKey !== nextBatchesKey ||
     (fields.courseId !== undefined && String(fields.courseId || '') !== String(existing.courseId || ''))
   );
+}
+
+/** POST/GET /api/admin/events/learners — searchable, filterable learner list for Section C manual selection. */
+async function listEventSelectionLearners(req, res, next) {
+  try {
+    const source = req.method === 'GET' ? req.query || {} : req.body || {};
+    const fields = buildFields(source);
+    const existingId = source.eventId ? String(source.eventId).trim() : '';
+    const existing = existingId ? await Event.findById(existingId).lean() : null;
+
+    const batchExplicitlyProvided =
+      fields.packageIds !== undefined ||
+      fields.targetBatches !== undefined ||
+      fields.packageId !== undefined ||
+      fields.targetBatch !== undefined;
+
+    const promoBatchExplicitlyProvided =
+      fields.promoPackageIds !== undefined || fields.promoBatches !== undefined;
+
+    const manualExplicitlyProvided = source.manuallyApprovedLearners !== undefined;
+
+    const effectiveAudienceMode =
+      fields.audienceMode !== undefined
+        ? fields.audienceMode
+        : existing?.audienceMode || undefined;
+
+    const result = await listManualSelectionLearners({
+      audienceMode: effectiveAudienceMode,
+      packageIds: batchExplicitlyProvided ? fields.packageIds || [] : existing?.packageIds || [],
+      targetBatches: batchExplicitlyProvided ? fields.targetBatches || [] : existing?.targetBatches || [],
+      packageId: batchExplicitlyProvided ? fields.packageId || null : existing?.packageId || null,
+      targetBatch: batchExplicitlyProvided ? fields.targetBatch || '' : existing?.targetBatch || '',
+      courseId: fields.courseId !== undefined ? fields.courseId : existing?.courseId || null,
+      promoPackageIds: promoBatchExplicitlyProvided ? fields.promoPackageIds || [] : existing?.promoPackageIds || [],
+      promoBatches: promoBatchExplicitlyProvided ? fields.promoBatches || [] : existing?.promoBatches || [],
+      manuallyApprovedLearners: manualExplicitlyProvided
+        ? source.manuallyApprovedLearners
+        : existing?.manuallyApprovedLearners || [],
+      eligibilityTab: source.eligibilityTab || 'all',
+      search: source.search || '',
+      batchFilter: source.batchFilter || '',
+      courseFilter: source.courseFilter || '',
+      page: source.page || 1,
+      pageSize: source.pageSize || 20,
+    });
+
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/admin/events/:id/approvals
+ * Approves selected learners for THIS event only (without changing package, payment status, or LMS access).
+ * Records who approved them and when, and optionally emails only newly approved learners.
+ */
+async function approveEventLearners(req, res, next) {
+  try {
+    const existing = await Event.findById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Event not found' });
+
+    const studentIds = extractManualApprovedStudentIds(
+      req.body?.studentIds || req.body?.manuallyApprovedLearners || []
+    );
+    if (studentIds.length === 0) {
+      return res.status(400).json({ error: 'Select at least one learner to approve.' });
+    }
+
+    // Evaluate natural eligibility before merging so we record wasEligibleAtApproval accurately.
+    const naturalAudience = await resolveEventRecipients({
+      audienceMode: existing.audienceMode || undefined,
+      packageIds: existing.packageIds || [],
+      targetBatches: existing.targetBatches || [],
+      packageId: existing.packageId || null,
+      targetBatch: existing.targetBatch || '',
+      courseId: existing.courseId || null,
+      promoPackageIds: existing.promoPackageIds || [],
+      promoBatches: existing.promoBatches || [],
+      manuallyApprovedLearners: [],
+    });
+    const eligibilityMap = new Map(
+      (naturalAudience.learners || []).map((u) => [String(u._id || u.studentId), true])
+    );
+
+    const existingIds = extractManualApprovedStudentIds(existing.manuallyApprovedLearners || []);
+    const mergedIncoming = Array.from(new Set([...existingIds, ...studentIds]));
+    const { nextList, historyEntries, newlyApprovedIds } = mergeManualApprovals({
+      incomingList: mergedIncoming,
+      existingList: existing.manuallyApprovedLearners || [],
+      actorUser: req.user,
+      eligibilityMap,
+    });
+
+    existing.manuallyApprovedLearners = nextList;
+    existing.manualApprovalHistory = [...(existing.manualApprovalHistory || []), ...historyEntries];
+    await existing.save();
+
+    let notificationResult = null;
+    const shouldNotify = Boolean(req.body?.notifyLearners) && existing.published !== false && newlyApprovedIds.length > 0;
+    if (shouldNotify) {
+      const updatedAudience = await resolveEventRecipients({
+        audienceMode: existing.audienceMode || undefined,
+        packageIds: existing.packageIds || [],
+        targetBatches: existing.targetBatches || [],
+        packageId: existing.packageId || null,
+        targetBatch: existing.targetBatch || '',
+        courseId: existing.courseId || null,
+        promoPackageIds: existing.promoPackageIds || [],
+        promoBatches: existing.promoBatches || [],
+        manuallyApprovedLearners: existing.manuallyApprovedLearners,
+      });
+
+      const newlyApprovedSet = new Set(newlyApprovedIds.map(String));
+      const onlyNewAudience = {
+        ...updatedAudience,
+        learners: (updatedAudience.learners || []).filter((u) =>
+          newlyApprovedSet.has(String(u._id || u.studentId))
+        ),
+        recipientIds: (updatedAudience.learners || [])
+          .filter((u) => newlyApprovedSet.has(String(u._id || u.studentId)))
+          .map((u) => u._id),
+        promoLearners: [],
+        promoRecipientIds: [],
+      };
+
+      const existingNotifiedEmails = Array.isArray(existing.notificationDelivery?.announcementLogs)
+        ? existing.notificationDelivery.announcementLogs.map((l) => l?.email).filter(Boolean)
+        : [];
+      notificationResult = await sendEventNotification(existing, onlyNewAudience, {
+        isUpdate: true,
+        existingNotifiedIds: existing.notificationDelivery?.notifiedUserIds || [],
+        existingNotifiedEmails,
+        existingPromoNotifiedIds: existing.notificationDelivery?.promoNotifiedUserIds || [],
+        forceResend: false,
+      });
+    }
+
+    await activity.log(req, {
+      category: 'course',
+      action: 'event.learners_approved',
+      summary: `Manually approved ${newlyApprovedIds.length} learner(s) for event "${existing.title}"`,
+      entityType: 'event',
+      entityId: existing._id,
+    });
+
+    const populated = await Event.findById(existing._id)
+      .populate('courseId', 'title slug')
+      .populate('packageId', 'name identifier tier')
+      .populate('packageIds', 'name identifier tier')
+      .populate('promoPackageIds', 'name identifier tier');
+
+    const json = populated.toJSON();
+    json.lifecycleStatus = computeEventLifecycle(json);
+    json.newlyApprovedIds = newlyApprovedIds;
+    if (notificationResult) json.notificationResult = notificationResult;
+    res.json(json);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * DELETE /api/admin/events/:id/approvals/:studentId
+ * Revokes manual approval for THIS event only, removing joining link access immediately.
+ * Does NOT alter the learner's package, payment status, or other LMS access.
+ */
+async function revokeEventLearnerApproval(req, res, next) {
+  try {
+    const existing = await Event.findById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Event not found' });
+
+    const targetStudentId = String(req.params.studentId || '').trim();
+    if (!targetStudentId) return res.status(400).json({ error: 'studentId is required' });
+
+    const existingIds = extractManualApprovedStudentIds(existing.manuallyApprovedLearners || []);
+    if (!existingIds.includes(targetStudentId)) {
+      return res.status(404).json({ error: 'Manual approval record not found for this learner.' });
+    }
+
+    const remainingIds = existingIds.filter((sid) => sid !== targetStudentId);
+    const { nextList, historyEntries } = mergeManualApprovals({
+      incomingList: remainingIds,
+      existingList: existing.manuallyApprovedLearners || [],
+      actorUser: req.user,
+    });
+
+    existing.manuallyApprovedLearners = nextList;
+    existing.manualApprovalHistory = [...(existing.manualApprovalHistory || []), ...historyEntries];
+    await existing.save();
+
+    await activity.log(req, {
+      category: 'course',
+      action: 'event.learner_approval_revoked',
+      summary: `Revoked manual event approval for learner ${targetStudentId} on "${existing.title}"`,
+      entityType: 'event',
+      entityId: existing._id,
+    });
+
+    const populated = await Event.findById(existing._id)
+      .populate('courseId', 'title slug')
+      .populate('packageId', 'name identifier tier')
+      .populate('packageIds', 'name identifier tier')
+      .populate('promoPackageIds', 'name identifier tier');
+
+    const json = populated.toJSON();
+    json.lifecycleStatus = computeEventLifecycle(json);
+    json.revokedStudentId = targetStudentId;
+    res.json(json);
+  } catch (err) {
+    next(err);
+  }
 }
 
 /** GET /api/admin/events/audiences — existing DB batches/packages for event targeting. */
@@ -1086,7 +1454,11 @@ async function createEvent(req, res, next) {
     const willPublish = fields.published !== false;
     const willNotify = willPublish && req.body?.notifyStudents !== false;
 
-    const audience = await resolveEventRecipients({
+    const incomingManualApprovals = req.body?.manuallyApprovedLearners;
+    const requestedAudienceMode = fields.audienceMode;
+
+    const naturalAudience = await resolveEventRecipients({
+      audienceMode: requestedAudienceMode,
       packageIds: fields.packageIds,
       targetBatches: fields.targetBatches,
       packageId: fields.packageId,
@@ -1094,15 +1466,42 @@ async function createEvent(req, res, next) {
       courseId: fields.courseId,
       promoPackageIds: fields.promoPackageIds,
       promoBatches: fields.promoBatches,
+      manuallyApprovedLearners: [],
     });
+
+    const eligibilityMap = new Map(
+      (naturalAudience.learners || []).map((u) => [String(u._id || u.studentId), true])
+    );
+    const { nextList: stampedApprovals, historyEntries } = mergeManualApprovals({
+      incomingList: incomingManualApprovals || [],
+      existingList: [],
+      actorUser: req.user,
+      eligibilityMap,
+    });
+
+    const audience =
+      stampedApprovals.length > 0
+        ? await resolveEventRecipients({
+            audienceMode: requestedAudienceMode,
+            packageIds: fields.packageIds,
+            targetBatches: fields.targetBatches,
+            packageId: fields.packageId,
+            targetBatch: fields.targetBatch,
+            courseId: fields.courseId,
+            promoPackageIds: fields.promoPackageIds,
+            promoBatches: fields.promoBatches,
+            manuallyApprovedLearners: stampedApprovals,
+          })
+        : naturalAudience;
 
     if (willNotify && audience.recipientIds.length === 0 && audience.promoRecipientIds.length === 0) {
       return res.status(400).json({
-        error: `No eligible enrolled learners found for "${audience.audienceLabel}". Adjust the Batch/Course target or uncheck "Notify learners" before publishing.`,
+        error: `No eligible or manually approved learners found for "${audience.audienceLabel}". Adjust the audience target, approve learners in Section C, or uncheck "Notify students" before publishing.`,
         code: 'NO_ELIGIBLE_LEARNERS',
       });
     }
 
+    fields.audienceMode = audience.audienceMode || requestedAudienceMode || 'all';
     const batchInfos = audience.batchInfos || [];
     fields.packageIds = batchInfos.map((b) => b.packageId);
     fields.targetBatches = batchInfos.map((b) => b.identifier);
@@ -1111,6 +1510,8 @@ async function createEvent(req, res, next) {
     fields.targetBatch = batchInfos.length === 1 ? batchInfos[0].identifier : '';
     fields.targetBatchName = batchInfos.map((b) => b.name).join(', ');
     fields.courseId = audience.courseInfo ? audience.courseInfo._id : null;
+    fields.manuallyApprovedLearners = stampedApprovals;
+    fields.manualApprovalHistory = historyEntries;
 
     const promoBatchInfos = audience.promoBatchInfos || [];
     fields.promoPackageIds = promoBatchInfos.map((b) => b.packageId);
@@ -1173,19 +1574,46 @@ async function updateEvent(req, res, next) {
     const promoBatchExplicitlyProvided =
       fields.promoPackageIds !== undefined || fields.promoBatches !== undefined;
 
-    const effectivePackageIds = batchExplicitlyProvided ? fields.packageIds || [] : existing.packageIds || [];
-    const effectiveTargetBatches = batchExplicitlyProvided ? fields.targetBatches || [] : existing.targetBatches || [];
-    const effectivePackageId = batchExplicitlyProvided ? fields.packageId || null : existing.packageId;
-    const effectiveTargetBatch = batchExplicitlyProvided ? fields.targetBatch || '' : existing.targetBatch;
+    const effectiveAudienceMode =
+      fields.audienceMode !== undefined ? fields.audienceMode : existing.audienceMode || undefined;
+    const isExplicitNone = effectiveAudienceMode === 'none';
+
+    const effectivePackageIds = isExplicitNone
+      ? []
+      : batchExplicitlyProvided
+        ? fields.packageIds || []
+        : existing.packageIds || [];
+    const effectiveTargetBatches = isExplicitNone
+      ? []
+      : batchExplicitlyProvided
+        ? fields.targetBatches || []
+        : existing.targetBatches || [];
+    const effectivePackageId = isExplicitNone
+      ? null
+      : batchExplicitlyProvided
+        ? fields.packageId || null
+        : existing.packageId;
+    const effectiveTargetBatch = isExplicitNone
+      ? ''
+      : batchExplicitlyProvided
+        ? fields.targetBatch || ''
+        : existing.targetBatch;
     const effectivePromoPackageIds = promoBatchExplicitlyProvided
       ? fields.promoPackageIds || []
       : existing.promoPackageIds || [];
     const effectivePromoBatches = promoBatchExplicitlyProvided
       ? fields.promoBatches || []
       : existing.promoBatches || [];
-    const effectiveCourseId = fields.courseId !== undefined ? fields.courseId : existing.courseId;
+    const effectiveCourseId = isExplicitNone
+      ? null
+      : fields.courseId !== undefined
+        ? fields.courseId
+        : existing.courseId;
 
-    const audience = await resolveEventRecipients({
+    const manualExplicitlyProvided = req.body?.manuallyApprovedLearners !== undefined;
+
+    const naturalAudience = await resolveEventRecipients({
+      audienceMode: effectiveAudienceMode,
       packageIds: effectivePackageIds,
       targetBatches: effectiveTargetBatches,
       packageId: effectivePackageId,
@@ -1193,7 +1621,41 @@ async function updateEvent(req, res, next) {
       courseId: effectiveCourseId,
       promoPackageIds: effectivePromoPackageIds,
       promoBatches: effectivePromoBatches,
+      manuallyApprovedLearners: [],
     });
+
+    let effectiveManualApprovals = existing.manuallyApprovedLearners || [];
+    let historyAppend = [];
+    if (manualExplicitlyProvided) {
+      const eligibilityMap = new Map(
+        (naturalAudience.learners || []).map((u) => [String(u._id || u.studentId), true])
+      );
+      const merged = mergeManualApprovals({
+        incomingList: req.body.manuallyApprovedLearners,
+        existingList: existing.manuallyApprovedLearners || [],
+        actorUser: req.user,
+        eligibilityMap,
+      });
+      effectiveManualApprovals = merged.nextList;
+      historyAppend = merged.historyEntries;
+      fields.manuallyApprovedLearners = effectiveManualApprovals;
+      fields.manualApprovalHistory = [...(existing.manualApprovalHistory || []), ...historyAppend];
+    }
+
+    const audience =
+      effectiveManualApprovals.length > 0
+        ? await resolveEventRecipients({
+            audienceMode: effectiveAudienceMode,
+            packageIds: effectivePackageIds,
+            targetBatches: effectiveTargetBatches,
+            packageId: effectivePackageId,
+            targetBatch: effectiveTargetBatch,
+            courseId: effectiveCourseId,
+            promoPackageIds: effectivePromoPackageIds,
+            promoBatches: effectivePromoBatches,
+            manuallyApprovedLearners: effectiveManualApprovals,
+          })
+        : naturalAudience;
 
     const nextPublished = fields.published !== undefined ? Boolean(fields.published) : wasPublished;
     const willNotify =
@@ -1202,19 +1664,24 @@ async function updateEvent(req, res, next) {
 
     if (willNotify && audience.recipientIds.length === 0 && audience.promoRecipientIds.length === 0) {
       return res.status(400).json({
-        error: `No eligible enrolled learners found for "${audience.audienceLabel}". Adjust the Batch/Course target or uncheck "Notify learners" before publishing.`,
+        error: `No eligible or manually approved learners found for "${audience.audienceLabel}". Adjust the audience target, approve learners in Section C, or uncheck "Notify students" before publishing.`,
         code: 'NO_ELIGIBLE_LEARNERS',
       });
     }
 
+    fields.audienceMode = audience.audienceMode || effectiveAudienceMode || 'all';
     const batchInfos = audience.batchInfos || [];
-    if (batchExplicitlyProvided || batchInfos.length > 0) {
+    if (isExplicitNone || batchExplicitlyProvided || batchInfos.length > 0) {
       fields.packageIds = batchInfos.map((b) => b.packageId);
       fields.targetBatches = batchInfos.map((b) => b.identifier);
       fields.targetBatchNames = batchInfos.map((b) => b.name);
       fields.packageId = batchInfos.length === 1 ? batchInfos[0].packageId : null;
       fields.targetBatch = batchInfos.length === 1 ? batchInfos[0].identifier : '';
       fields.targetBatchName = batchInfos.map((b) => b.name).join(', ');
+    }
+
+    if (isExplicitNone) {
+      fields.courseId = null;
     }
 
     const promoBatchInfos = audience.promoBatchInfos || [];
@@ -1224,7 +1691,7 @@ async function updateEvent(req, res, next) {
       fields.promoBatchNames = promoBatchInfos.map((b) => b.name);
     }
 
-    if (fields.courseId !== undefined) {
+    if (!isExplicitNone && fields.courseId !== undefined) {
       fields.courseId = audience.courseInfo ? audience.courseInfo._id : null;
     }
 
@@ -1241,10 +1708,18 @@ async function updateEvent(req, res, next) {
 
     let notificationResult = null;
     if (willNotify) {
+      const existingNotifiedEmails = Array.isArray(existing.notificationDelivery?.announcementLogs)
+        ? existing.notificationDelivery.announcementLogs.map((l) => l?.email).filter(Boolean)
+        : [];
+      const existingPromoNotifiedEmails = Array.isArray(existing.notificationDelivery?.upgradeLogs)
+        ? existing.notificationDelivery.upgradeLogs.map((l) => l?.email).filter(Boolean)
+        : [];
       notificationResult = await sendEventNotification(event, audience, {
         isUpdate: wasPublished,
         existingNotifiedIds: existing.notificationDelivery?.notifiedUserIds || [],
+        existingNotifiedEmails,
         existingPromoNotifiedIds: existing.notificationDelivery?.promoNotifiedUserIds || [],
+        existingPromoNotifiedEmails,
         forceResend: Boolean(req.body?.forceResend),
         detailsChanged,
       });
@@ -1283,6 +1758,7 @@ async function deleteEvent(req, res, next) {
 module.exports = {
   computeEventLifecycle,
   computeEventDispatchPlan,
+  mergeManualApprovals,
   isPlacementSlotRequired,
   forStudent,
   listEvents,
@@ -1292,6 +1768,9 @@ module.exports = {
   bookPlacementSlot,
   getLatestAnnouncement,
   getAudienceOptions,
+  listEventSelectionLearners,
+  approveEventLearners,
+  revokeEventLearnerApproval,
   previewEventNotifications,
   listAllEvents,
   createEvent,

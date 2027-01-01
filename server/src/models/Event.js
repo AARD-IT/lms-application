@@ -43,6 +43,16 @@ const eventSchema = new mongoose.Schema(
     thumbnailUrl: { type: String, default: '' },
     // Optional tie to a course, so it can be targeted at that course's students.
     courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course' },
+    // Explicit Section A audience mode:
+    // - 'all': all verified paid learners (default for backwards compatibility)
+    // - 'batches': restricted to selected packageIds/targetBatches and/or courseId
+    // - 'none': no batch-based Section A audience (e.g. manual Section C selection only)
+    audienceMode: {
+      type: String,
+      enum: ['all', 'batches', 'none'],
+      default: 'all',
+      index: true,
+    },
     // Optional tie to one or more existing learner batches/packages (e.g. ['core-skills', 'full-lms']).
     packageId: { type: mongoose.Schema.Types.ObjectId, ref: 'Package', default: null, index: true },
     targetBatch: { type: String, default: '', trim: true, index: true },
@@ -54,6 +64,37 @@ const eventSchema = new mongoose.Schema(
     promoPackageIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Package' }],
     promoBatches: { type: [String], default: [], index: true },
     promoBatchNames: { type: [String], default: [] },
+
+    // Section C: Event-scoped manual learner approvals.
+    // Approving or revoking here NEVER changes a learner's package, payment status, or other LMS access.
+    manuallyApprovedLearners: {
+      type: [
+        {
+          studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+          approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+          approvedByName: { type: String, default: '' },
+          approvedByEmail: { type: String, default: '' },
+          approvedAt: { type: Date, default: Date.now },
+          wasEligibleAtApproval: { type: Boolean, default: false },
+        },
+      ],
+      default: [],
+    },
+    // Audit trail for manual event approvals and revocations.
+    manualApprovalHistory: {
+      type: [
+        {
+          studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+          action: { type: String, enum: ['approved', 'revoked'], required: true },
+          actorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+          actorName: { type: String, default: '' },
+          actorEmail: { type: String, default: '' },
+          wasEligible: { type: Boolean, default: false },
+          actedAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
 
     // Recorded summary of the most recent in-app + email announcement delivery (Group A + Group B tracked separately).
     notificationDelivery: {
