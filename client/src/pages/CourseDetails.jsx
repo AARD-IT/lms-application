@@ -154,7 +154,7 @@ export default function CourseDetails() {
       : [
           `${course.lessonCount} on-demand video ${course.lessonCount === 1 ? 'lesson' : 'lessons'}`,
           'Lifetime access on any device',
-          'View-only protected interview activities',
+          'Downloadable interview activities',
           ...(course.certificateIncluded !== false ? ['Certificate of completion'] : []),
         ];
 

@@ -212,41 +212,20 @@ export const getMaskedResourceView = (resourceToken) =>
   api.get(`/resource/${encodeURIComponent(resourceToken)}`).then((r) => r.data);
 export const createResourcePlaybackSession = (playbackSessionPath) =>
   api.post(playbackSessionPath, {}, { withCredentials: true }).then((r) => r.data);
-export const createResourceViewSession = (viewSessionPath) =>
-  api.post(viewSessionPath, {}, { withCredentials: true }).then((r) => r.data);
 export const launchResourceColab = (colabPath) =>
   api.post(colabPath).then((r) => r.data);
 export const launchMaskedResourceColab = (resourceToken) =>
   api.post(`/resource/${encodeURIComponent(resourceToken)}/colab`).then((r) => r.data);
 export const togglePlacementChecklistProgress = (progressPath, payload) =>
   api.patch(progressPath, payload).then((r) => r.data);
-
-const buildViewHeaders = (viewToken) =>
-  viewToken ? { 'X-Resource-View-Token': viewToken } : undefined;
-
-export const fetchMaskedResourceNotebook = (contentPath, viewToken = '') =>
-  api.get(contentPath, { headers: buildViewHeaders(viewToken), withCredentials: true }).then((r) => r.data);
-export const fetchMaskedResourceText = (contentPath, viewToken = '') =>
-  api
-    .get(contentPath, {
-      responseType: 'text',
-      transformResponse: [(v) => v],
-      headers: buildViewHeaders(viewToken),
-      withCredentials: true,
-    })
-    .then((r) => r.data);
-export const fetchMaskedResourceCsvTable = (contentPath, params = {}, viewToken = '') =>
-  api
-    .get(contentPath, { params, headers: buildViewHeaders(viewToken), withCredentials: true })
-    .then((r) => r.data);
-export const fetchMaskedResourceContentBlob = (contentPath, viewToken = '') =>
-  api
-    .get(contentPath, {
-      responseType: 'blob',
-      headers: buildViewHeaders(viewToken),
-      withCredentials: true,
-    })
-    .then((r) => r.data);
+export const fetchMaskedResourceNotebook = (contentPath) =>
+  api.get(contentPath).then((r) => r.data);
+export const fetchMaskedResourceText = (contentPath) =>
+  api.get(contentPath, { responseType: 'text', transformResponse: [(v) => v] }).then((r) => r.data);
+export const fetchMaskedResourceCsvTable = (contentPath, params = {}) =>
+  api.get(contentPath, { params }).then((r) => r.data);
+export const fetchMaskedResourceContentBlob = (contentPath) =>
+  api.get(contentPath, { responseType: 'blob' }).then((r) => r.data);
 
 /** Downloads an authorized CSV / Excel resource file via authenticated API blob without exposing Drive URLs. */
 export async function downloadProtectedResourceFile(downloadPath, fallbackFilename = 'dataset') {
@@ -522,28 +501,6 @@ export const updateResource = (resourceId, payload) =>
   api.put(`/admin/resources/${resourceId}`, payload).then((r) => r.data);
 export const deleteResource = (resourceId) =>
   api.delete(`/admin/resources/${resourceId}`).then((r) => r.data);
-export const uploadCourseResourceFile = (courseId, formData, onProgress) =>
-  api
-    .post(`/admin/courses/${courseId}/resources/upload`, formData, {
-      onUploadProgress: (event) => {
-        if (!onProgress || !event.total) return;
-        onProgress(Math.round((event.loaded / event.total) * 100));
-      },
-    })
-    .then((r) => r.data);
-export const renameCourseResource = (resourceId, payload) =>
-  api.put(`/admin/resources/${resourceId}/rename`, payload).then((r) => r.data);
-export const replaceCourseResourceFile = (resourceId, formData, onProgress) =>
-  api
-    .put(`/admin/resources/${resourceId}/replace`, formData, {
-      onUploadProgress: (event) => {
-        if (!onProgress || !event.total) return;
-        onProgress(Math.round((event.loaded / event.total) * 100));
-      },
-    })
-    .then((r) => r.data);
-export const repairResourceMetadata = (payload = {}) =>
-  api.post('/admin/resources/repair-metadata', payload).then((r) => r.data);
 
 // --- notifications ----------------------------------------------------------
 export const getNotifications = (cursor) =>

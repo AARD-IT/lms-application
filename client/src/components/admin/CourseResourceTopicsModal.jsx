@@ -17,17 +17,14 @@ import {
   RefreshCw,
   ShieldAlert,
   Trash2,
-  Upload,
   X,
 } from 'lucide-react';
 import {
   addResource,
   getCourseResourceTopics,
-  replaceCourseResourceFile,
   saveCourseResourceTopics,
   toErrorMessage,
   updateResource,
-  uploadCourseResourceFile,
 } from '../../api/client';
 import Button from '../common/Button.jsx';
 import Modal from '../common/Modal.jsx';
@@ -67,34 +64,13 @@ const EMPTY_SINGLE_FORM = {
 
 const VISIBILITY_LABEL_MAP = Object.fromEntries(VISIBILITY_OPTIONS.map((v) => [v.value, v.label]));
 
-const SUPPORTED_UPLOAD_EXTENSIONS = new Set([
-  '.pdf', '.doc', '.docx', '.ppt', '.pptx', '.xls', '.xlsx', '.csv', '.tsv',
-  '.ipynb', '.txt', '.md', '.markdown', '.py', '.js', '.jsx', '.mjs', '.cjs',
-  '.ts', '.tsx', '.sql', '.json', '.yaml', '.yml', '.r', '.java', '.c', '.h',
-  '.cpp', '.cc', '.cxx', '.hpp', '.cs', '.go', '.rs', '.php', '.rb', '.sh',
-  '.bash', '.bat', '.ps1', '.html', '.htm', '.css', '.scss', '.xml', '.ini',
-  '.cfg', '.conf', '.log', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg',
-]);
-
-const ACCEPT_ATTR = Array.from(SUPPORTED_UPLOAD_EXTENSIONS).join(',');
-
-function formatBytes(bytes) {
-  if (!bytes || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 /**
  * Shared Notes / Materials section inside the Right Panel of the Topic Workspace.
- * Supports direct file upload, replace, rename, and delete for PDFs, Office docs,
- * spreadsheets, notebooks, code, TXT, and images — blocking unsupported formats cleanly.
  */
 function TopicItemsSection({
   group,
   title,
   emptyLabel,
-  courseId,
   items,
   topic,
   topicErrors,
@@ -103,124 +79,11 @@ function TopicItemsSection({
   onBulkAddItems,
   onUpdateItem,
   onRequestRemoveItem,
-  onFileUploaded,
-  onFileReplaced,
 }) {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [pasteWarning, setPasteWarning] = useState('');
-  const [uploadingFile, setUploadingFile] = useState(false);
-  const [replacingId, setReplacingId] = useState('');
-  const [uploadNotice, setUploadNotice] = useState(null);
-  const uploadInputRef = useRef(null);
-  const replaceInputRef = useRef(null);
-  const replaceTargetRef = useRef(null);
   const isNotes = group === 'notes';
-
-  const validateClientFile = (file) => {
-    const name = String(file?.name || '');
-    const dotIdx = name.lastIndexOf('.');
-    const ext = dotIdx >= 0 ? name.slice(dotIdx).toLowerCase() : '';
-    if (ext && !SUPPORTED_UPLOAD_EXTENSIONS.has(ext)) {
-      return `Format "${ext}" is not supported for view-only preview. Allowed: PDF, DOC, DOCX, PPT, PPTX, XLS, XLSX, CSV, IPYNB, TXT, code files, and images.`;
-    }
-    if (file.size > 50 * 1024 * 1024) {
-      return 'File exceeds the 50 MB upload limit.';
-    }
-    return '';
-  };
-
-  const handleUploadPick = async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !courseId) return;
-
-    const clientErr = validateClientFile(file);
-    if (clientErr) {
-      setUploadNotice({ type: 'error', text: clientErr });
-      return;
-    }
-
-    setUploadingFile(true);
-    setUploadNotice(null);
-    try {
-      const formData = new FormData();
-      formData.append('file', file);
-      formData.append('topicId', topic.isNewTopic ? '' : topic.topicId || '');
-      formData.append('topicTitle', topic.topicTitle || '');
-      formData.append('resourceGroup', group);
-      formData.append('category', topic.category && topic.category !== MIXED_VALUE ? topic.category : 'General');
-      formData.append(
-        'visibility',
-        topic.visibility && topic.visibility !== MIXED_VALUE
-          ? topic.visibility
-          : topic.isMentorLiveSession
-          ? 'enrolled_only'
-          : 'enrolled_only'
-      );
-
-      const res = await uploadCourseResourceFile(courseId, formData);
-      if (res?.warning) {
-        setUploadNotice({ type: 'warning', text: res.warning });
-      } else {
-        setUploadNotice({
-          type: 'success',
-          text: `Uploaded "${res?.resource?.title || file.name}" (${res?.resource?.fileExtension || ''}).`,
-        });
-      }
-      onFileUploaded?.(res?.resource);
-    } catch (err) {
-      setUploadNotice({
-        type: 'error',
-        text: toErrorMessage(err, 'Failed to upload file.'),
-      });
-    } finally {
-      setUploadingFile(false);
-    }
-  };
-
-  const triggerReplace = (item) => {
-    replaceTargetRef.current = item;
-    replaceInputRef.current?.click();
-  };
-
-  const handleReplacePick = async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    const targetItem = replaceTargetRef.current;
-    replaceTargetRef.current = null;
-    if (!file || !targetItem?.id) return;
-
-    const clientErr = validateClientFile(file);
-    if (clientErr) {
-      setUploadNotice({ type: 'error', text: clientErr });
-      return;
-    }
-
-    setReplacingId(String(targetItem.id));
-    setUploadNotice(null);
-    try {
-      const formData = new FormData();
-      formData.append('file', file);
-      const res = await replaceCourseResourceFile(targetItem.id, formData);
-      if (res?.warning) {
-        setUploadNotice({ type: 'warning', text: res.warning });
-      } else {
-        setUploadNotice({
-          type: 'success',
-          text: `Replaced "${targetItem.title}" with "${file.name}".`,
-        });
-      }
-      onFileReplaced?.(res?.resource);
-    } catch (err) {
-      setUploadNotice({
-        type: 'error',
-        text: toErrorMessage(err, 'Failed to replace file.'),
-      });
-    } finally {
-      setReplacingId('');
-    }
-  };
 
   const handleBulkSubmit = () => {
     const { entries, invalidLines } = parseBulkResourceLinks(pasteText, group, topic);
@@ -303,35 +166,6 @@ function TopicItemsSection({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            ref={uploadInputRef}
-            type="file"
-            accept={ACCEPT_ATTR}
-            onChange={handleUploadPick}
-            className="hidden"
-          />
-          <input
-            ref={replaceInputRef}
-            type="file"
-            accept={ACCEPT_ATTR}
-            onChange={handleReplacePick}
-            className="hidden"
-          />
-          {courseId && (
-            <button
-              type="button"
-              disabled={uploadingFile}
-              onClick={() => uploadInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-60"
-            >
-              {uploadingFile ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Upload className="h-3.5 w-3.5" />
-              )}
-              {uploadingFile ? 'Uploading…' : 'Upload File'}
-            </button>
-          )}
           <button
             type="button"
             onClick={() => {
@@ -353,29 +187,6 @@ function TopicItemsSection({
           </button>
         </div>
       </div>
-
-      {uploadNotice && (
-        <div
-          role={uploadNotice.type === 'error' ? 'alert' : 'status'}
-          className={`flex items-center justify-between gap-2 border-b px-4 py-2.5 text-xs font-medium ${
-            uploadNotice.type === 'error'
-              ? 'border-red-200 bg-red-50 text-red-700'
-              : uploadNotice.type === 'warning'
-              ? 'border-amber-200 bg-amber-50 text-amber-800'
-              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
-          }`}
-        >
-          <span>{uploadNotice.text}</span>
-          <button
-            type="button"
-            onClick={() => setUploadNotice(null)}
-            className="shrink-0 opacity-70 hover:opacity-100"
-            aria-label="Dismiss notice"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
 
       {pasteOpen && (
         <div className="border-b border-primary-100 bg-primary-50/40 p-3.5 space-y-2">
@@ -471,51 +282,19 @@ function TopicItemsSection({
 
                   <div>
                     <label className="mb-1 block text-[11px] font-medium text-ink-500">
-                      {item.storageType === 'upload' ? 'Uploaded File (Private Storage)' : 'URL (https://)'}{' '}
-                      {item.storageType !== 'upload' && <span className="text-red-500">*</span>}
+                      URL (https://) <span className="text-red-500">*</span>
                     </label>
-                    {item.storageType === 'upload' ? (
-                      <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-1.5 text-xs">
-                        <div className="min-w-0 truncate">
-                          <span className="font-semibold text-emerald-900">
-                            {item.originalFilename || 'Stored File'}
-                          </span>
-                          <span className="ml-1.5 text-[10px] text-emerald-700">
-                            {item.fileExtension || ''}
-                            {item.fileSize ? ` · ${formatBytes(item.fileSize)}` : ''}
-                          </span>
-                        </div>
-                        {item.id && (
-                          <button
-                            type="button"
-                            disabled={replacingId === String(item.id)}
-                            onClick={() => triggerReplace(item)}
-                            className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-60"
-                          >
-                            {replacingId === String(item.id) ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Upload className="h-3 w-3" />
-                            )}
-                            Replace
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      <>
-                        <input
-                          type="url"
-                          value={item.url || ''}
-                          onChange={(e) => onUpdateItem(group, itemKey, { url: e.target.value })}
-                          onPaste={(e) => handleUrlPaste(itemKey, item, e)}
-                          placeholder="https://drive.google.com/..."
-                          className={`field-input py-2 text-xs ${
-                            itemErr.url ? 'border-red-400 focus:border-red-500 focus:ring-red-500/20' : ''
-                          }`}
-                        />
-                        {itemErr.url && <p className="mt-1 text-[11px] font-medium text-red-600">{itemErr.url}</p>}
-                      </>
-                    )}
+                    <input
+                      type="url"
+                      value={item.url || ''}
+                      onChange={(e) => onUpdateItem(group, itemKey, { url: e.target.value })}
+                      onPaste={(e) => handleUrlPaste(itemKey, item, e)}
+                      placeholder="https://drive.google.com/..."
+                      className={`field-input py-2 text-xs ${
+                        itemErr.url ? 'border-red-400 focus:border-red-500 focus:ring-red-500/20' : ''
+                      }`}
+                    />
+                    {itemErr.url && <p className="mt-1 text-[11px] font-medium text-red-600">{itemErr.url}</p>}
                   </div>
 
                   <div className="flex justify-end md:pt-5">
@@ -652,7 +431,6 @@ export default function CourseResourceTopicsModal({
               topicId: t.topicId || createClientKey('topic'),
               clientKey: t.topicId || createClientKey(`topic_${idx}`),
               isNewTopic: false,
-              isMentorLiveSession: Boolean(t.isMentorLiveSession),
               topicTitle: t.topicTitle || 'General Resources',
               category: t.category || 'General',
               visibility: t.visibility || 'all_learners',
@@ -1065,7 +843,6 @@ export default function CourseResourceTopicsModal({
             type: n.type || 'pdf',
             title: String(n.title || '').trim(),
             url: String(n.url || '').trim(),
-            storageType: n.storageType || 'drive',
             category: n.category,
             visibility: n.visibility,
           })),
@@ -1075,7 +852,6 @@ export default function CourseResourceTopicsModal({
             type: m.type || 'pdf',
             title: String(m.title || '').trim(),
             url: String(m.url || '').trim(),
-            storageType: m.storageType || 'drive',
             category: m.category,
             visibility: m.visibility,
           })),
@@ -1653,8 +1429,7 @@ export default function CourseResourceTopicsModal({
                       <TopicItemsSection
                         group="notes"
                         title="Notes"
-                        emptyLabel="No notes in this topic yet. Upload a PDF/document or paste Drive links."
-                        courseId={selectedCourseId}
+                        emptyLabel="No notes in this topic yet. Add a note row or paste Drive links."
                         items={selectedTopic.notes || []}
                         topic={selectedTopic}
                         topicErrors={selectedTopicErrors}
@@ -1663,20 +1438,13 @@ export default function CourseResourceTopicsModal({
                         onBulkAddItems={handleBulkAddItems}
                         onUpdateItem={handleUpdateItem}
                         onRequestRemoveItem={handleRequestRemoveItem}
-                        onFileUploaded={(uploaded) =>
-                          loadCourseTopics(selectedCourseId, uploaded?.topicId || activeTopicKey)
-                        }
-                        onFileReplaced={(replaced) =>
-                          loadCourseTopics(selectedCourseId, replaced?.topicId || activeTopicKey)
-                        }
                       />
 
                       {/* MATERIALS SECTION */}
                       <TopicItemsSection
                         group="materials"
                         title="Materials"
-                        emptyLabel="No materials in this topic yet. Upload a PDF/document or paste Drive links."
-                        courseId={selectedCourseId}
+                        emptyLabel="No materials in this topic yet. Add a material row or paste Drive links."
                         items={selectedTopic.materials || []}
                         topic={selectedTopic}
                         topicErrors={selectedTopicErrors}
@@ -1685,12 +1453,6 @@ export default function CourseResourceTopicsModal({
                         onBulkAddItems={handleBulkAddItems}
                         onUpdateItem={handleUpdateItem}
                         onRequestRemoveItem={handleRequestRemoveItem}
-                        onFileUploaded={(uploaded) =>
-                          loadCourseTopics(selectedCourseId, uploaded?.topicId || activeTopicKey)
-                        }
-                        onFileReplaced={(replaced) =>
-                          loadCourseTopics(selectedCourseId, replaced?.topicId || activeTopicKey)
-                        }
                       />
                     </>
                   )}
