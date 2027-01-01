@@ -21,11 +21,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  approveEventLearners,
   createEvent,
   deleteEvent,
   getAllEvents,
   getEventAudiences,
   previewEventNotifications,
+  revokeEventLearnerApproval,
   toErrorMessage,
   updateEvent,
 } from '../../api/client';
@@ -34,6 +36,7 @@ import Button from '../common/Button.jsx';
 import Input from '../common/Input.jsx';
 import Modal from '../common/Modal.jsx';
 import RichTextEditor from '../common/RichTextEditor.jsx';
+import ManualLearnerSelector from './ManualLearnerSelector.jsx';
 
 /**
  * Admin CRUD & notification management for upcoming events — the backend behind
@@ -60,6 +63,7 @@ const EMPTY = {
   joinUrl: '',
   host: '',
   courseId: '',
+  audienceMode: 'all',
   targetBatches: [],
   promoBatches: [],
   thumbnailUrl: '',
@@ -675,6 +679,10 @@ export default function EventManager({ courses = [], onChanged }) {
   const [editingId, setEditingId] = useState(null);
   const [editingBatchFallback, setEditingBatchFallback] = useState({});
   const [editingPromoFallback, setEditingPromoFallback] = useState({});
+  const [manualApprovals, setManualApprovals] = useState([]);
+  const [approvingBusy, setApprovingBusy] = useState(false);
+  const [revokingId, setRevokingId] = useState(null);
+  const [learnerRefreshToken, setLearnerRefreshToken] = useState(0);
   const [saving, setSaving] = useState(false);
   const [notifyStudents, setNotifyStudents] = useState(true);
   const [error, setError] = useState('');
@@ -725,7 +733,19 @@ export default function EventManager({ courses = [], onChanged }) {
 
   const buildPayload = useCallback(
     (overrideNotify) => {
-      const selectedKeys = Array.isArray(form.targetBatches) ? form.targetBatches.filter(Boolean) : [];
+      const effectiveAudienceMode =
+        form.audienceMode === 'none'
+          ? 'none'
+          : (Array.isArray(form.targetBatches) && form.targetBatches.filter(Boolean).length > 0) || Boolean(form.courseId)
+            ? 'batches'
+            : 'all';
+
+      const selectedKeys =
+        effectiveAudienceMode === 'none'
+          ? []
+          : Array.isArray(form.targetBatches)
+            ? form.targetBatches.filter(Boolean)
+            : [];
       const resolvedPackageIds = selectedKeys
         .map((key) => {
           const found = batches.find((b) => b.identifier === key || String(b._id) === key);
@@ -743,20 +763,22 @@ export default function EventManager({ courses = [], onChanged }) {
 
       return {
         ...form,
+        audienceMode: effectiveAudienceMode,
         startsAt: form.startsAt ? new Date(form.startsAt).toISOString() : '',
         endsAt: form.endsAt ? new Date(form.endsAt).toISOString() : '',
-        courseId: form.courseId || null,
+        courseId: effectiveAudienceMode === 'none' ? null : form.courseId || null,
         targetBatches: selectedKeys,
         packageIds: resolvedPackageIds,
         promoBatches: selectedPromoKeys,
         promoPackageIds: resolvedPromoPackageIds,
         targetBatch: selectedKeys.length === 1 ? selectedKeys[0] : '',
         packageId: resolvedPackageIds.length === 1 ? resolvedPackageIds[0] : null,
+        manuallyApprovedLearners: manualApprovals.map((a) => String(a.studentId || a._id || a)),
         notifyStudents: overrideNotify !== undefined ? overrideNotify : notifyStudents,
         ...(editingId ? { eventId: editingId } : {}),
       };
     },
-    [form, batches, editingBatchFallback, editingPromoFallback, notifyStudents, editingId]
+    [form, batches, editingBatchFallback, editingPromoFallback, manualApprovals, notifyStudents, editingId]
   );
 
   const fetchPreview = useCallback(
@@ -796,7 +818,127 @@ export default function EventManager({ courses = [], onChanged }) {
   }, [open, fetchPreview]);
 
   const setTargetBatches = (nextBatches) => {
-    setForm((prev) => ({ ...prev, targetBatches: nextBatches }));
+    setForm((prev) => ({
+      ...prev,
+      targetBatches: nextBatches,
+      audienceMode: nextBatches.length > 0 ? 'batches' : prev.audienceMode === 'none' ? 'none' : 'all',
+    }));
+  };
+
+  const setAudienceMode = (nextMode) => {
+    setForm((prev) => ({
+      ...prev,
+      audienceMode: nextMode,
+      ...(nextMode === 'none'
+        ? { targetBatches: [], courseId: '' }
+        : nextMode === 'all'
+          ? { targetBatches: [] }
+          : {}),
+    }));
+  };
+
+  const handleManualApprove = async (selectedItems = [], { notifyLearners = false } = {}) => {
+    const ids = selectedItems.map((item) => String(item.studentId)).filter(Boolean);
+    if (ids.length === 0) return false;
+
+    if (editingId) {
+      setApprovingBusy(true);
+      setError('');
+      try {
+        const updated = await approveEventLearners(editingId, {
+          studentIds: ids,
+          notifyLearners: Boolean(notifyLearners),
+        });
+        const metaMap = new Map(selectedItems.map((item) => [String(item.studentId), item]));
+        const nextApprovals = (updated.manuallyApprovedLearners || []).map((entry) => {
+          const sid = String(entry.studentId || entry._id || entry);
+          const known = metaMap.get(sid);
+          return {
+            ...entry,
+            studentId: sid,
+            name: known?.name || entry.name || '',
+            email: known?.email || entry.email || '',
+          };
+        });
+        setManualApprovals(nextApprovals);
+        setEvents((prev) => prev.map((e) => (e._id === editingId ? updated : e)));
+        setLearnerRefreshToken((v) => v + 1);
+        const sentNote =
+          updated.notificationResult?.emailSent > 0
+            ? ` and emailed ${updated.notificationResult.emailSent} newly approved learner(s)`
+            : '';
+        setNotice(
+          `Approved ${updated.newlyApprovedIds?.length ?? ids.length} learner(s) for this event only${sentNote}.`
+        );
+        return true;
+      } catch (err) {
+        setError(toErrorMessage(err, 'Failed to approve selected learners.'));
+        return false;
+      } finally {
+        setApprovingBusy(false);
+      }
+    }
+
+    // Creating a new event: stage approvals locally; server stamps approvedBy & approvedAt on create.
+    setManualApprovals((prev) => {
+      const byId = new Map(prev.map((a) => [String(a.studentId), a]));
+      for (const item of selectedItems) {
+        const sid = String(item.studentId);
+        if (!byId.has(sid)) {
+          byId.set(sid, {
+            studentId: sid,
+            name: item.name || '',
+            email: item.email || '',
+            packageName: item.packageName || '',
+            wasEligibleAtApproval: Boolean(item.eligible),
+          });
+        }
+      }
+      return Array.from(byId.values());
+    });
+    setNotice(
+      `Staged ${ids.length} learner(s) for event-only approval. They will be saved when you create the event.`
+    );
+    return true;
+  };
+
+  const handleManualRevoke = async (studentId) => {
+    const sid = String(studentId || '');
+    if (!sid) return false;
+
+    if (editingId) {
+      setRevokingId(sid);
+      setError('');
+      try {
+        const updated = await revokeEventLearnerApproval(editingId, sid);
+        const prevMetaById = new Map(manualApprovals.map((a) => [String(a.studentId), a]));
+        setManualApprovals(
+          (updated.manuallyApprovedLearners || []).map((entry) => {
+            const id = String(entry.studentId || entry._id || entry);
+            const prevMeta = prevMetaById.get(id);
+            return {
+              ...entry,
+              studentId: id,
+              name: prevMeta?.name || entry.name || '',
+              email: prevMeta?.email || entry.email || '',
+            };
+          })
+        );
+        setEvents((prev) => prev.map((e) => (e._id === editingId ? updated : e)));
+        setLearnerRefreshToken((v) => v + 1);
+        setNotice('Manual event approval revoked. Joining link access has been removed immediately.');
+        return true;
+      } catch (err) {
+        setError(toErrorMessage(err, 'Failed to revoke event approval.'));
+        return false;
+      } finally {
+        setRevokingId(null);
+      }
+    }
+
+    setManualApprovals((prev) => prev.filter((a) => String(a.studentId) !== sid));
+    setNotice('Removed learner from staged event approvals.');
+    return true;
   };
 
   const setPromoBatches = (nextPromoBatches) => {
@@ -816,6 +958,7 @@ export default function EventManager({ courses = [], onChanged }) {
     setEditingId(null);
     setEditingBatchFallback({});
     setEditingPromoFallback({});
+    setManualApprovals([]);
     setNotifyStudents(true);
     setError('');
     setPreviewData(null);
@@ -884,10 +1027,24 @@ export default function EventManager({ courses = [], onChanged }) {
     setEditingId(event._id);
     setEditingBatchFallback(fallbackMap);
     setEditingPromoFallback(promoFallbackMap);
+    setManualApprovals(
+      Array.isArray(event.manuallyApprovedLearners)
+        ? event.manuallyApprovedLearners.map((entry) => ({
+            ...entry,
+            studentId: String(entry.studentId?._id || entry.studentId || entry._id || entry),
+          }))
+        : []
+    );
     setOpen(true);
     setError('');
     setNotice('');
     setNotifyStudents(event.published === false);
+    const loadedMode =
+      event.audienceMode === 'none'
+        ? 'none'
+        : savedList.length > 0 || Boolean(idOf(event.courseId))
+          ? 'batches'
+          : 'all';
     setForm({
       title: event.title || '',
       type: event.type || 'webinar',
@@ -900,6 +1057,7 @@ export default function EventManager({ courses = [], onChanged }) {
       joinUrl: event.joinUrl || '',
       host: event.host || '',
       courseId: idOf(event.courseId),
+      audienceMode: loadedMode,
       targetBatches: savedList,
       promoBatches: savedPromoList,
       thumbnailUrl: event.thumbnailUrl || '',
@@ -1150,33 +1308,75 @@ export default function EventManager({ courses = [], onChanged }) {
                   </button>
                 </div>
 
-                <BatchMultiSelectField
-                  id="event-batch-trigger"
-                  label="Select eligible batches / packages"
-                  hint="Leave on 'All eligible batches' for all verified paid access, or select specific batches."
-                  batches={batches}
-                  batchesLoading={batchesLoading}
-                  batchesError={batchesError}
-                  onRetry={loadAudiences}
-                  selectedKeys={form.targetBatches}
-                  fallbackMap={editingBatchFallback}
-                  defaultLabel="All eligible batches"
-                  onChange={setTargetBatches}
-                />
-
                 <div>
-                  <label className="field-label" htmlFor="event-course">
-                    Course restriction (optional)
+                  <label className="field-label" htmlFor="event-audience-mode">
+                    Audience mode
                   </label>
-                  <select id="event-course" className="field-input" value={form.courseId} onChange={set('courseId')}>
-                    <option value="">All courses</option>
-                    {courses.map((course) => (
-                      <option key={course._id} value={course._id}>
-                        {course.title}
-                      </option>
-                    ))}
+                  <select
+                    id="event-audience-mode"
+                    className="field-input"
+                    value={form.audienceMode}
+                    onChange={(e) => setAudienceMode(e.target.value)}
+                  >
+                    <option value="all">All eligible batches</option>
+                    <option value="batches">Selected batches / course</option>
+                    <option value="none">None (manual selection only)</option>
                   </select>
                 </div>
+
+                {form.audienceMode === 'none' ? (
+                  <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2.5 text-[11.5px] leading-relaxed text-indigo-900">
+                    <strong>Section A is set to None.</strong> No batch-based learners are included automatically.
+                    Only learners manually approved in <strong>Section C</strong> below will receive access and the invitation email.
+                  </div>
+                ) : (
+                  <>
+                    <BatchMultiSelectField
+                      id="event-batch-trigger"
+                      label="Select eligible batches / packages"
+                      hint="Leave on 'All eligible batches' for all verified paid access, or select specific batches."
+                      batches={batches}
+                      batchesLoading={batchesLoading}
+                      batchesError={batchesError}
+                      onRetry={loadAudiences}
+                      selectedKeys={form.targetBatches}
+                      fallbackMap={editingBatchFallback}
+                      defaultLabel="All eligible batches"
+                      onChange={setTargetBatches}
+                    />
+
+                    <div>
+                      <label className="field-label" htmlFor="event-course">
+                        Course restriction (optional)
+                      </label>
+                      <select
+                        id="event-course"
+                        className="field-input"
+                        value={form.courseId}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setForm((prev) => ({
+                            ...prev,
+                            courseId: val,
+                            audienceMode:
+                              val || prev.targetBatches.length > 0
+                                ? 'batches'
+                                : prev.audienceMode === 'none'
+                                  ? 'none'
+                                  : 'all',
+                          }));
+                        }}
+                      >
+                        <option value="">All courses</option>
+                        {courses.map((course) => (
+                          <option key={course._id} value={course._id}>
+                            {course.title}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="mt-4 flex items-start gap-2 rounded-lg border border-primary-100 bg-primary-50/60 px-3 py-2.5 text-[11.5px] leading-relaxed text-primary-900">
@@ -1247,6 +1447,32 @@ export default function EventManager({ courses = [], onChanged }) {
             </div>
           </div>
 
+          {/* Section C – Select Learners Manually (works alone or with Sections A & B) */}
+          <ManualLearnerSelector
+            editingId={editingId}
+            audienceMode={form.audienceMode}
+            targetBatches={form.targetBatches}
+            packageIds={
+              form.audienceMode === 'none'
+                ? []
+                : form.targetBatches
+                    .map((key) => batches.find((b) => b.identifier === key || String(b._id) === key)?._id || editingBatchFallback[key]?._id || null)
+                    .filter(Boolean)
+            }
+            courseId={form.audienceMode === 'none' ? null : form.courseId || null}
+            promoBatches={form.promoBatches}
+            promoPackageIds={form.promoBatches
+              .map((key) => batches.find((b) => b.identifier === key || String(b._id) === key)?._id || editingPromoFallback[key]?._id || null)
+              .filter(Boolean)}
+            courses={courses}
+            approvedLearners={manualApprovals}
+            onApprove={handleManualApprove}
+            onRevoke={handleManualRevoke}
+            approvingBusy={approvingBusy}
+            revokingId={revokingId}
+            refreshToken={learnerRefreshToken}
+          />
+
           <div>
             <label className="field-label" htmlFor="event-summary">
               Short summary
@@ -1293,6 +1519,7 @@ export default function EventManager({ courses = [], onChanged }) {
             {previewError ? (
               <p className="mt-2 text-xs text-red-600">{previewError}</p>
             ) : (
+              <>
               <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 <button
                   type="button"
@@ -1301,32 +1528,48 @@ export default function EventManager({ courses = [], onChanged }) {
                 >
                   <div className="flex items-center justify-between gap-1">
                     <p className="text-[11px] font-medium text-ink-600 group-hover:text-primary-700">
-                      Eligible students
+                      Eligible by batch
                     </p>
                     <span className="text-[10px] font-semibold text-primary-600 opacity-80 group-hover:opacity-100">
                       View →
                     </span>
                   </div>
                   <p className="mt-0.5 text-base font-bold tabular-nums text-ink-900">
-                    {previewData?.eligibleCount ?? '—'}
+                    {previewData?.eligibleByBatchCount ?? '—'}
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openDetailsModal('eligible')}
+                  className="group rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-left transition hover:border-emerald-400 hover:bg-emerald-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] font-medium text-emerald-800">
+                      Manually approved
+                    </p>
+                    <span className="text-[10px] font-semibold text-emerald-700 opacity-80 group-hover:opacity-100">
+                      View →
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-base font-bold tabular-nums text-emerald-900">
+                    {previewData?.manuallyApprovedCount ?? manualApprovals.length}
                   </p>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => openDetailsModal('nonEligible')}
-                  className="group rounded-lg border border-ink-200 bg-surface-muted px-3 py-2 text-left transition hover:border-amber-300 hover:bg-amber-50/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+                  className="group rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-left transition hover:border-amber-400 hover:bg-amber-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
                 >
                   <div className="flex items-center justify-between gap-1">
-                    <p className="text-[11px] font-medium text-ink-600 group-hover:text-amber-800">
-                      Non-eligible students
-                    </p>
-                    <span className="text-[10px] font-semibold text-amber-700 opacity-80 group-hover:opacity-100">
+                    <p className="text-[11px] font-medium text-amber-800">Upgrade notices</p>
+                    <span className="text-[10px] font-semibold text-amber-800 opacity-80 group-hover:opacity-100">
                       View →
                     </span>
                   </div>
-                  <p className="mt-0.5 text-base font-bold tabular-nums text-ink-900">
-                    {previewData?.nonEligibleCount ?? '—'}
+                  <p className="mt-0.5 text-base font-bold tabular-nums text-amber-900">
+                    {previewData?.upgradeNoticeCount ?? previewData?.nonEligibleCount ?? '—'}
                   </p>
                 </button>
 
@@ -1336,32 +1579,40 @@ export default function EventManager({ courses = [], onChanged }) {
                   className="group rounded-lg border border-primary-200 bg-primary-50/50 px-3 py-2 text-left transition hover:border-primary-400 hover:bg-primary-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
                 >
                   <div className="flex items-center justify-between gap-1">
-                    <p className="text-[11px] font-medium text-primary-700">Event announcement emails</p>
+                    <p className="text-[11px] font-medium text-primary-700">Total unique recipients</p>
                     <span className="text-[10px] font-semibold text-primary-700 opacity-80 group-hover:opacity-100">
                       Logs →
                     </span>
                   </div>
                   <p className="mt-0.5 text-base font-bold tabular-nums text-primary-800">
-                    {previewData?.eventAnnouncementEmailCount ?? '—'}
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => openDetailsModal('upgradeEmails')}
-                  className="group rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-left transition hover:border-amber-400 hover:bg-amber-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <p className="text-[11px] font-medium text-amber-800">Access upgrade emails</p>
-                    <span className="text-[10px] font-semibold text-amber-800 opacity-80 group-hover:opacity-100">
-                      Logs →
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-base font-bold tabular-nums text-amber-900">
-                    {previewData?.upgradeNotificationEmailCount ?? '—'}
+                    {previewData?.totalUniqueRecipients ?? '—'}
                   </p>
                 </button>
               </div>
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-500">
+                <span>
+                  Announcement emails:{' '}
+                  <button
+                    type="button"
+                    onClick={() => openDetailsModal('announcementEmails')}
+                    className="font-semibold text-primary-700 underline hover:text-primary-900"
+                  >
+                    {previewData?.eventAnnouncementEmailCount ?? '—'}
+                  </button>
+                  {' · '}Upgrade emails:{' '}
+                  <button
+                    type="button"
+                    onClick={() => openDetailsModal('upgradeEmails')}
+                    className="font-semibold text-amber-800 underline hover:text-amber-950"
+                  >
+                    {previewData?.upgradeNotificationEmailCount ?? '—'}
+                  </button>
+                </span>
+                {editingId && (
+                  <span className="text-ink-500">Editing emails only newly added learners.</span>
+                )}
+              </div>
+              </>
             )}
           </div>
 
@@ -1466,30 +1717,35 @@ export default function EventManager({ courses = [], onChanged }) {
               {/* Summary Strip */}
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <div className="rounded-xl border border-ink-100 bg-surface-muted p-3">
-                  <p className="text-[11px] font-medium text-ink-500">Eligible students</p>
+                  <p className="text-[11px] font-medium text-ink-500">Eligible by batch</p>
                   <p className="mt-0.5 text-xl font-bold tabular-nums text-ink-900">
-                    {previewData?.eligibleCount ?? 0}
+                    {previewData?.eligibleByBatchCount ?? 0}
                   </p>
                 </div>
-                <div className="rounded-xl border border-ink-100 bg-surface-muted p-3">
-                  <p className="text-[11px] font-medium text-ink-500">Non-eligible students</p>
-                  <p className="mt-0.5 text-xl font-bold tabular-nums text-ink-900">
-                    {previewData?.nonEligibleCount ?? 0}
-                  </p>
-                </div>
-                <div className="rounded-xl border border-primary-200 bg-primary-50/70 p-3">
-                  <p className="text-[11px] font-medium text-primary-700">Event announcement emails</p>
-                  <p className="mt-0.5 text-xl font-bold tabular-nums text-primary-800">
-                    {previewData?.eventAnnouncementEmailCount ?? 0}
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
+                  <p className="text-[11px] font-medium text-emerald-800">Manually approved</p>
+                  <p className="mt-0.5 text-xl font-bold tabular-nums text-emerald-900">
+                    {previewData?.manuallyApprovedCount ?? 0}
                   </p>
                 </div>
                 <div className="rounded-xl border border-amber-200 bg-amber-50 p-3">
-                  <p className="text-[11px] font-medium text-amber-800">Access upgrade notification emails</p>
+                  <p className="text-[11px] font-medium text-amber-800">Upgrade notices</p>
                   <p className="mt-0.5 text-xl font-bold tabular-nums text-amber-900">
-                    {previewData?.upgradeNotificationEmailCount ?? 0}
+                    {previewData?.upgradeNoticeCount ?? previewData?.nonEligibleCount ?? 0}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-primary-200 bg-primary-50/70 p-3">
+                  <p className="text-[11px] font-medium text-primary-700">Total unique recipients</p>
+                  <p className="mt-0.5 text-xl font-bold tabular-nums text-primary-800">
+                    {previewData?.totalUniqueRecipients ?? 0}
                   </p>
                 </div>
               </div>
+              {editingId && (
+                <p className="text-xs text-ink-600">
+                  Editing an event sends emails <strong>only to newly added learners</strong> ({previewData?.plannedAnnouncementEmailCount ?? 0} invitation, {previewData?.plannedUpgradeEmailCount ?? 0} upgrade notice).
+                </p>
+              )}
 
               {previewData?.overlapExcludedCount > 0 && (
                 <p className="text-xs text-ink-600">
@@ -1648,18 +1904,26 @@ export default function EventManager({ courses = [], onChanged }) {
                       );
                     })()}
                     {event.courseId?.title && <Badge tone="neutral">{event.courseId.title}</Badge>}
+                    {event.audienceMode === 'none' && <Badge tone="warning">Manual only</Badge>}
+                    {Array.isArray(event.manuallyApprovedLearners) && event.manuallyApprovedLearners.length > 0 && (
+                      <Badge tone="success">
+                        +{event.manuallyApprovedLearners.length} manually approved
+                      </Badge>
+                    )}
                   </div>
                   <p className="mt-0.5 text-xs text-ink-500">
                     {TYPES.find((t) => t.value === event.type)?.label || 'Event'} ·{' '}
                     {starts.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}
                     {hasValidEnd ? ` – ${ends.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : ''}
                     {event.location ? ` · ${event.location}` : ''}
-                    {!(Array.isArray(event.targetBatchNames) && event.targetBatchNames.length > 0) &&
-                    !event.targetBatchName &&
-                    !event.packageId?.name &&
-                    !event.courseId?.title
-                      ? ' · All eligible learners'
-                      : ''}
+                    {event.audienceMode === 'none'
+                      ? ' · Section A: None'
+                      : !(Array.isArray(event.targetBatchNames) && event.targetBatchNames.length > 0) &&
+                          !event.targetBatchName &&
+                          !event.packageId?.name &&
+                          !event.courseId?.title
+                        ? ' · All eligible learners'
+                        : ''}
                     {event.notificationDelivery?.targetedCount > 0
                       ? ` · Eligible notified: ${event.notificationDelivery.inAppSent ?? event.notificationDelivery.targetedCount}` +
                         (event.notificationDelivery.emailSent > 0

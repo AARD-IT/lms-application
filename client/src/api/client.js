@@ -563,8 +563,14 @@ export const bookPlacementSlot = (id) =>
 
 // --- admin: events ----------------------------------------------------------
 export const getEventAudiences = () => api.get('/admin/events/audiences').then((r) => r.data);
+export const listEventSelectionLearners = (payload) =>
+  api.post('/admin/events/learners', payload).then((r) => r.data);
 export const previewEventNotifications = (payload) =>
   api.post('/admin/events/preview-notifications', payload).then((r) => r.data);
+export const approveEventLearners = (eventId, payload) =>
+  api.post(`/admin/events/${eventId}/approvals`, payload).then((r) => r.data);
+export const revokeEventLearnerApproval = (eventId, studentId) =>
+  api.delete(`/admin/events/${eventId}/approvals/${studentId}`).then((r) => r.data);
 export const getAllEvents = () => api.get('/admin/events').then((r) => r.data);
 export const createEvent = (payload) => api.post('/admin/events', payload).then((r) => r.data);
 export const updateEvent = (id, payload) => api.put(`/admin/events/${id}`, payload).then((r) => r.data);

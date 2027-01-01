@@ -373,10 +373,14 @@ router.get('/events/:id', optionalAuth, eventController.getEvent);
 
 // --- admin: events ---
 router.get('/admin/events/audiences', ...staff, eventController.getAudienceOptions);
+router.get('/admin/events/learners', ...staff, eventController.listEventSelectionLearners);
+router.post('/admin/events/learners', ...staff, eventController.listEventSelectionLearners);
 router.post('/admin/events/preview-notifications', ...staff, eventController.previewEventNotifications);
 router.get('/admin/events', ...staff, eventController.listAllEvents);
 router.post('/admin/events', ...superAdmin, eventController.createEvent);
 router.put('/admin/events/:id', ...superAdmin, eventController.updateEvent);
+router.post('/admin/events/:id/approvals', ...superAdmin, eventController.approveEventLearners);
+router.delete('/admin/events/:id/approvals/:studentId', ...superAdmin, eventController.revokeEventLearnerApproval);
 router.delete('/admin/events/:id', ...superAdmin, eventController.deleteEvent);
 
 // --- task submissions ---

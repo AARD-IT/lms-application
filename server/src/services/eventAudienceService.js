@@ -921,18 +921,76 @@ async function loadBulkEventTargetingContext() {
       now,
     });
 
+    const learnerCourseIdSet = new Set();
+    for (const cid of health.effectiveAccess?.allowedCourseIdSet || []) {
+      learnerCourseIdSet.add(String(cid));
+    }
+    for (const enr of enrollmentsByStudent.get(sid) || []) {
+      if (enr.courseId) learnerCourseIdSet.add(String(enr.courseId));
+    }
+    for (const grant of grantsByStudent.get(sid) || []) {
+      if (grant.courseId && grant.active !== false && !grant.suspended) {
+        learnerCourseIdSet.add(String(grant.courseId));
+      }
+    }
+
     return {
       learner,
       effectiveAccess: health.effectiveAccess,
       health,
+      learnerCourseIdSet,
     };
   });
 
   return {
     ...pkgMeta,
+    publishedCourses,
     activeLearners,
     learnerStates,
   };
+}
+
+/**
+ * Resolves the effective Section A audience mode without silently turning
+ * an explicit 'none' (manual-only) event into an open 'all' event.
+ */
+function normalizeEffectiveAudienceMode({ audienceMode, batchInfos = [], courseInfo = null, hasCourseId = false } = {}) {
+  const raw = String(audienceMode || '').trim().toLowerCase();
+  if (raw === 'none') return 'none';
+  if (batchInfos.length > 0 || Boolean(courseInfo) || Boolean(hasCourseId)) return 'batches';
+  return 'all';
+}
+
+/**
+ * Normalizes Event.manuallyApprovedLearners (or raw studentId arrays) into a Map keyed by studentId string.
+ */
+function getActiveManualApprovalMap(manuallyApprovedLearners = []) {
+  const map = new Map();
+  if (!Array.isArray(manuallyApprovedLearners)) return map;
+  for (const entry of manuallyApprovedLearners) {
+    if (!entry) continue;
+    const isObject =
+      typeof entry === 'object' &&
+      !(entry instanceof mongoose.Types.ObjectId) &&
+      typeof entry.toHexString !== 'function' &&
+      ('studentId' in entry || !mongoose.isValidObjectId(entry));
+    const rawId = isObject ? (entry.studentId?._id || entry.studentId || entry._id || entry.id) : entry;
+    const sid = String(rawId || '').trim();
+    if (!sid) continue;
+    map.set(sid, {
+      studentId: sid,
+      approvedBy: isObject ? entry.approvedBy || null : null,
+      approvedByName: isObject ? String(entry.approvedByName || '') : '',
+      approvedByEmail: isObject ? String(entry.approvedByEmail || '') : '',
+      approvedAt: isObject && entry.approvedAt ? entry.approvedAt : null,
+      wasEligibleAtApproval: isObject ? Boolean(entry.wasEligibleAtApproval) : false,
+    });
+  }
+  return map;
+}
+
+function extractManualApprovedStudentIds(manuallyApprovedLearners = []) {
+  return Array.from(getActiveManualApprovalMap(manuallyApprovedLearners).keys());
 }
 
 function resolveBatchInfosSyncFromEvent(event, pkgMeta) {
@@ -1026,7 +1084,9 @@ async function evaluateUserEventsAccess(user, events = []) {
       (Array.isArray(ev.promoBatches) && ev.promoBatches.length > 0) ||
       (Array.isArray(ev.promoPackageIds) && ev.promoPackageIds.length > 0);
     const hasCourse = Boolean(ev.courseId);
-    return hasBatch || hasPromo || hasCourse;
+    const isManualOnly = String(ev.audienceMode || '').toLowerCase() === 'none';
+    const hasManualApprovals = Array.isArray(ev.manuallyApprovedLearners) && ev.manuallyApprovedLearners.length > 0;
+    return hasBatch || hasPromo || hasCourse || isManualOnly || hasManualApprovals;
   });
 
   if (!hasAnyRestricted) {
@@ -1036,6 +1096,7 @@ async function evaluateUserEventsAccess(user, events = []) {
         hasAccess: true,
         isPromoTarget: false,
         requiresUpgrade: false,
+        isManuallyApproved: false,
         currentPackageName: '',
       });
     }
@@ -1049,6 +1110,7 @@ async function evaluateUserEventsAccess(user, events = []) {
         hasAccess: true,
         isPromoTarget: false,
         requiresUpgrade: false,
+        isManuallyApproved: false,
         currentPackageName: 'Admin',
       });
     }
@@ -1106,11 +1168,25 @@ async function evaluateUserEventsAccess(user, events = []) {
     });
   }
 
+  const userIdStr = user?._id ? String(user._id) : '';
+
   for (const ev of events) {
     const batchInfos = resolveBatchInfosSyncFromEvent(ev, pkgMeta);
     const promoBatchInfos = resolvePromoBatchInfosSyncFromEvent(ev, pkgMeta);
     const courseIdStr = ev.courseId ? String(ev.courseId?._id || ev.courseId) : null;
-    const isRestricted = batchInfos.length > 0 || promoBatchInfos.length > 0 || Boolean(courseIdStr);
+    const manualMap = getActiveManualApprovalMap(ev.manuallyApprovedLearners);
+    const manualEntry = userIdStr ? manualMap.get(userIdStr) || null : null;
+    const effectiveMode = normalizeEffectiveAudienceMode({
+      audienceMode: ev.audienceMode,
+      batchInfos,
+      hasCourseId: Boolean(courseIdStr),
+    });
+    const isRestricted =
+      effectiveMode === 'none' ||
+      batchInfos.length > 0 ||
+      promoBatchInfos.length > 0 ||
+      Boolean(courseIdStr) ||
+      manualMap.size > 0;
 
     if (!isRestricted) {
       accessMap.set(String(ev._id), {
@@ -1118,6 +1194,7 @@ async function evaluateUserEventsAccess(user, events = []) {
         hasAccess: true,
         isPromoTarget: false,
         requiresUpgrade: false,
+        isManuallyApproved: false,
         currentPackageName: health?.currentPackageName || '',
       });
       continue;
@@ -1129,7 +1206,39 @@ async function evaluateUserEventsAccess(user, events = []) {
         hasAccess: false,
         isPromoTarget: false,
         requiresUpgrade: false,
+        isManuallyApproved: false,
         currentPackageName: '',
+      });
+      continue;
+    }
+
+    // Event-scoped manual approval ALWAYS grants access to this event (even if non-eligible or audienceMode === 'none').
+    if (manualEntry) {
+      accessMap.set(String(ev._id), {
+        isRestricted: true,
+        hasAccess: true,
+        isPromoTarget: false,
+        requiresUpgrade: false,
+        isManuallyApproved: true,
+        approvedAt: manualEntry.approvedAt || null,
+        approvedByName: manualEntry.approvedByName || '',
+        currentPackageName: health.currentPackageName || '',
+      });
+      continue;
+    }
+
+    if (effectiveMode === 'none') {
+      const inPromoBatch = promoBatchInfos.some((pb) => {
+        const ident = String(pb.identifier || '').toLowerCase();
+        return health.activeBatchIdentifiers.has(ident) || health.assignedBatchIdentifiers.has(ident);
+      });
+      accessMap.set(String(ev._id), {
+        isRestricted: true,
+        hasAccess: false,
+        isPromoTarget: inPromoBatch,
+        requiresUpgrade: true,
+        isManuallyApproved: false,
+        currentPackageName: health.currentPackageName || '',
       });
       continue;
     }
@@ -1146,6 +1255,7 @@ async function evaluateUserEventsAccess(user, events = []) {
       hasAccess: decision.hasAccess,
       isPromoTarget: decision.isPromoTarget,
       requiresUpgrade: !decision.hasAccess,
+      isManuallyApproved: false,
       currentPackageName: health.currentPackageName || '',
     });
   }
@@ -1155,13 +1265,15 @@ async function evaluateUserEventsAccess(user, events = []) {
 
 /**
  * Computes two strictly separated deduplicated learner groups for an Event:
- * - Group A (`learners`/`recipientIds`): Eligible event-access recipients.
+ * - Group A (`learners`/`recipientIds`): Eligible event-access recipients (Section A + Section C manual approvals).
  * - Group B (`promoLearners`/`promoRecipientIds`): Non-eligible students in selected
- *   Section B batches who must ONLY receive the Access Upgrade email, never the event announcement.
+ *   Section B batches who must ONLY receive the Access Upgrade email, never the event announcement
+ *   and NEVER if they are manually approved in Section C.
  *
- * Strictly prevents sending both templates to the same user or email address.
+ * Strictly prevents sending both templates or duplicate emails to the same user or email address.
  */
 async function resolveEventRecipients({
+  audienceMode = undefined,
   packageIds = [],
   targetBatches = [],
   packageId = null,
@@ -1169,16 +1281,33 @@ async function resolveEventRecipients({
   courseId = null,
   promoPackageIds = [],
   promoBatches = [],
+  manuallyApprovedLearners = [],
 } = {}) {
+  const isExplicitNone = String(audienceMode || '').trim().toLowerCase() === 'none';
+
   const [batchInfos, promoBatchInfos, courseInfo] = await Promise.all([
-    resolveBatchSelections({ packageIds, targetBatches, packageId, targetBatch }),
+    isExplicitNone
+      ? Promise.resolve([])
+      : resolveBatchSelections({ packageIds, targetBatches, packageId, targetBatch }),
     resolveBatchSelections({ packageIds: promoPackageIds, targetBatches: promoBatches }),
-    resolveCourseSelection(courseId),
+    isExplicitNone ? Promise.resolve(null) : resolveCourseSelection(courseId),
   ]);
+
+  const effectiveMode = normalizeEffectiveAudienceMode({
+    audienceMode,
+    batchInfos,
+    courseInfo,
+  });
+  const manualApprovalMap = getActiveManualApprovalMap(manuallyApprovedLearners);
 
   let audienceLabel = 'All eligible learners';
   const batchSummary = batchInfos.map((b) => b.name).join(', ');
-  if (batchInfos.length > 0 && courseInfo) {
+  if (effectiveMode === 'none') {
+    audienceLabel =
+      manualApprovalMap.size > 0
+        ? `Manual selection (${manualApprovalMap.size} learner${manualApprovalMap.size === 1 ? '' : 's'})`
+        : 'None (no batch audience)';
+  } else if (batchInfos.length > 0 && courseInfo) {
     audienceLabel = `${batchInfos.map((b) => b.name).join(' + ')} ∩ ${courseInfo.title}`;
   } else if (batchInfos.length > 0) {
     audienceLabel = batchSummary;
@@ -1193,7 +1322,7 @@ async function resolveEventRecipients({
   const targetCourseIdStr = courseInfo ? String(courseInfo._id) : null;
   const targetCourseTitle = courseInfo?.title || '';
 
-  const formatStudentRecord = (learner, health, decision) => ({
+  const formatStudentRecord = (learner, health, decision, manualEntry = null, selectionSource = 'batch') => ({
     ...learner,
     studentId: String(learner._id),
     name: learner.name || '',
@@ -1204,16 +1333,36 @@ async function resolveEventRecipients({
     paymentStatus: health.paymentStatus || 'Not Paid',
     accessStatus: decision.accessStatus || '',
     ineligibilityReason: decision.ineligibilityReason || '',
+    isManuallyApproved: Boolean(manualEntry),
+    approvedBy: manualEntry?.approvedBy || null,
+    approvedByName: manualEntry?.approvedByName || '',
+    approvedAt: manualEntry?.approvedAt || null,
+    wasEligibleAtApproval: manualEntry ? Boolean(manualEntry.wasEligibleAtApproval) : false,
+    selectionSource,
   });
 
-  if (batchInfos.length === 0 && !courseInfo && promoBatchInfos.length === 0) {
-    const openLearners = ctx.learnerStates.map(({ learner, health }) =>
-      formatStudentRecord(learner, health, {
-        accessStatus: 'Eligible · Open Event',
-        ineligibilityReason: '',
-      })
-    );
+  if (effectiveMode === 'all' && promoBatchInfos.length === 0 && manualApprovalMap.size === 0) {
+    const seenOpenIds = new Set();
+    const seenOpenEmails = new Set();
+    const openLearners = [];
+    for (const { learner, health } of ctx.learnerStates) {
+      const sid = String(learner._id);
+      const emailKey = String(learner.email || '').trim().toLowerCase();
+      if (seenOpenIds.has(sid) || (emailKey && seenOpenEmails.has(emailKey))) continue;
+      seenOpenIds.add(sid);
+      if (emailKey) seenOpenEmails.add(emailKey);
+      openLearners.push(
+        formatStudentRecord(
+          learner,
+          health,
+          { accessStatus: 'Eligible · Open Event', ineligibilityReason: '' },
+          null,
+          'batch'
+        )
+      );
+    }
     return {
+      audienceMode: effectiveMode,
       batchInfo: null,
       batchInfos: [],
       promoBatchInfos: [],
@@ -1224,6 +1373,11 @@ async function resolveEventRecipients({
       recipientIds: openLearners.map((u) => u._id),
       promoLearners: [],
       promoRecipientIds: [],
+      eligibleByBatchCount: openLearners.length,
+      manuallyApprovedCount: 0,
+      manuallyApprovedOnlyCount: 0,
+      upgradeNoticeCount: 0,
+      totalUniqueRecipients: openLearners.length,
       overlapExcludedCount: 0,
     };
   }
@@ -1233,31 +1387,80 @@ async function resolveEventRecipients({
   const seenEligibleIds = new Set();
   const seenEligibleEmails = new Set();
   const seenPromoIds = new Set();
+  const seenPromoEmails = new Set();
   const candidateUpgradeList = [];
+  let overlapExcludedCount = 0;
+  let eligibleByBatchCount = 0;
+  let manuallyApprovedCount = 0;
+  let manuallyApprovedOnlyCount = 0;
 
   for (const { learner, health } of ctx.learnerStates) {
     const sid = String(learner._id);
     const emailKey = String(learner.email || '').trim().toLowerCase();
-    const decision = classifyLearnerForEvent({
-      health,
-      batchInfos,
-      promoBatchInfos,
-      courseIdStr: targetCourseIdStr,
-      courseTitle: targetCourseTitle,
+    const manualEntry = manualApprovalMap.get(sid) || null;
+    const inPromoBatch = promoBatchInfos.some((pb) => {
+      const ident = String(pb.identifier || '').toLowerCase();
+      return health.activeBatchIdentifiers.has(ident) || health.assignedBatchIdentifiers.has(ident);
     });
 
-    if (decision.group === 'eligible') {
-      if (!seenEligibleIds.has(sid)) {
+    let decision;
+    if (effectiveMode === 'none') {
+      decision = {
+        group: inPromoBatch ? 'upgrade' : 'none',
+        isRestricted: true,
+        hasAccess: false,
+        isPromoTarget: inPromoBatch,
+        accessStatus: inPromoBatch ? 'Non-Eligible · Upgrade Required' : 'Not Targeted',
+        ineligibilityReason: 'No batch audience selected for this event (manual selection only)',
+      };
+    } else {
+      decision = classifyLearnerForEvent({
+        health,
+        batchInfos,
+        promoBatchInfos,
+        courseIdStr: targetCourseIdStr,
+        courseTitle: targetCourseTitle,
+      });
+    }
+
+    const isEligibleByRule = decision.group === 'eligible';
+
+    if (isEligibleByRule || manualEntry) {
+      if (isEligibleByRule) eligibleByBatchCount += 1;
+      if (manualEntry) {
+        manuallyApprovedCount += 1;
+        if (!isEligibleByRule) {
+          manuallyApprovedOnlyCount += 1;
+          if (inPromoBatch) overlapExcludedCount += 1;
+        }
+      }
+
+      if (!seenEligibleIds.has(sid) && !(emailKey && seenEligibleEmails.has(emailKey))) {
         seenEligibleIds.add(sid);
         if (emailKey) seenEligibleEmails.add(emailKey);
-        matchingLearners.push(formatStudentRecord(learner, health, decision));
+        const selectionSource =
+          isEligibleByRule && manualEntry ? 'batch_and_manual' : manualEntry ? 'manual' : 'batch';
+        const effectiveDecision = manualEntry
+          ? {
+              ...decision,
+              group: 'eligible',
+              hasAccess: true,
+              isPromoTarget: false,
+              accessStatus: isEligibleByRule
+                ? `${decision.accessStatus} · Manually Approved`
+                : 'Eligible · Manually Approved',
+              ineligibilityReason: '',
+            }
+          : decision;
+        matchingLearners.push(
+          formatStudentRecord(learner, health, effectiveDecision, manualEntry, selectionSource)
+        );
       }
     } else if (decision.group === 'upgrade') {
-      candidateUpgradeList.push(formatStudentRecord(learner, health, decision));
+      candidateUpgradeList.push(formatStudentRecord(learner, health, decision, null, 'upgrade'));
     }
   }
 
-  let overlapExcludedCount = 0;
   for (const learner of candidateUpgradeList) {
     const sid = String(learner._id);
     const emailKey = String(learner.email || '').trim().toLowerCase();
@@ -1265,12 +1468,16 @@ async function resolveEventRecipients({
       overlapExcludedCount += 1;
       continue;
     }
-    if (seenPromoIds.has(sid)) continue;
+    if (seenPromoIds.has(sid) || (emailKey && seenPromoEmails.has(emailKey))) continue;
     seenPromoIds.add(sid);
+    if (emailKey) seenPromoEmails.add(emailKey);
     promoLearners.push(learner);
   }
 
+  const totalUniqueRecipients = matchingLearners.length + promoLearners.length;
+
   return {
+    audienceMode: effectiveMode,
     batchInfo: batchInfos.length === 1 ? batchInfos[0] : null,
     batchInfos,
     promoBatchInfos,
@@ -1281,7 +1488,188 @@ async function resolveEventRecipients({
     recipientIds: matchingLearners.map((u) => u._id),
     promoLearners,
     promoRecipientIds: promoLearners.map((u) => u._id),
+    eligibleByBatchCount,
+    manuallyApprovedCount,
+    manuallyApprovedOnlyCount,
+    upgradeNoticeCount: promoLearners.length,
+    totalUniqueRecipients,
     overlapExcludedCount,
+  };
+}
+
+/**
+ * Lists all active learners with live Eligible / Non-eligible badges, batch/package,
+ * payment status, access status, and manual approval state for Section C selection.
+ */
+async function listManualSelectionLearners({
+  audienceMode = undefined,
+  packageIds = [],
+  targetBatches = [],
+  packageId = null,
+  targetBatch = '',
+  courseId = null,
+  promoPackageIds = [],
+  promoBatches = [],
+  manuallyApprovedLearners = [],
+  eligibilityTab = 'all',
+  search = '',
+  batchFilter = '',
+  courseFilter = '',
+  page = 1,
+  pageSize = 20,
+} = {}) {
+  const isExplicitNone = String(audienceMode || '').trim().toLowerCase() === 'none';
+
+  const [batchInfos, promoBatchInfos, courseInfo, ctx] = await Promise.all([
+    isExplicitNone
+      ? Promise.resolve([])
+      : resolveBatchSelections({ packageIds, targetBatches, packageId, targetBatch }),
+    resolveBatchSelections({ packageIds: promoPackageIds, targetBatches: promoBatches }),
+    isExplicitNone ? Promise.resolve(null) : resolveCourseSelection(courseId),
+    loadBulkEventTargetingContext(),
+  ]);
+
+  const effectiveMode = normalizeEffectiveAudienceMode({
+    audienceMode,
+    batchInfos,
+    courseInfo,
+  });
+  const manualApprovalMap = getActiveManualApprovalMap(manuallyApprovedLearners);
+  const targetCourseIdStr = courseInfo ? String(courseInfo._id) : null;
+  const targetCourseTitle = courseInfo?.title || '';
+
+  const allRows = ctx.learnerStates.map(({ learner, health, learnerCourseIdSet }) => {
+    const sid = String(learner._id);
+    const manualEntry = manualApprovalMap.get(sid) || null;
+
+    let decision;
+    if (effectiveMode === 'none') {
+      decision = {
+        group: 'none',
+        isRestricted: true,
+        hasAccess: false,
+        isPromoTarget: false,
+        accessStatus: health.hasVerifiedPaidAccess
+          ? 'Active LMS Access (Not in Event)'
+          : health.hasAnyActiveAccess
+            ? 'Partial / Limited Access'
+            : 'No Active Access',
+        ineligibilityReason: 'Section A is set to None — requires manual approval to attend',
+      };
+    } else {
+      decision = classifyLearnerForEvent({
+        health,
+        batchInfos,
+        promoBatchInfos,
+        courseIdStr: targetCourseIdStr,
+        courseTitle: targetCourseTitle,
+      });
+    }
+
+    const isEligible = Boolean(decision.hasAccess);
+    const batchIdentifiers = Array.from(
+      new Set([...(health.activeBatchIdentifiers || []), ...(health.assignedBatchIdentifiers || [])])
+    );
+
+    return {
+      studentId: sid,
+      name: learner.name || '',
+      email: learner.email || '',
+      packageName: health.packageName || 'No Package Assigned',
+      batchIdentifiers,
+      courseIds: Array.from(learnerCourseIdSet || []),
+      enrollmentStatus: health.enrollmentStatus || 'Not Enrolled',
+      paymentStatus: health.paymentStatus || 'Not Paid',
+      accessStatus: decision.accessStatus || (isEligible ? 'Eligible' : 'Not Eligible'),
+      eligible: isEligible,
+      eligibilityLabel: isEligible ? 'Eligible' : 'Non-eligible',
+      ineligibilityReason: decision.ineligibilityReason || '',
+      isManuallyApproved: Boolean(manualEntry),
+      approvedBy: manualEntry?.approvedBy || null,
+      approvedByName: manualEntry?.approvedByName || '',
+      approvedByEmail: manualEntry?.approvedByEmail || '',
+      approvedAt: manualEntry?.approvedAt || null,
+      wasEligibleAtApproval: manualEntry ? Boolean(manualEntry.wasEligibleAtApproval) : false,
+    };
+  });
+
+  // Sort alphabetically by name then email
+  allRows.sort((a, b) => {
+    const na = String(a.name || a.email || '').toLowerCase();
+    const nb = String(b.name || b.email || '').toLowerCase();
+    return na.localeCompare(nb);
+  });
+
+  const q = String(search || '').trim().toLowerCase();
+  const bFilter = String(batchFilter || '').trim().toLowerCase();
+  const cFilter = String(courseFilter || '').trim();
+
+  const baseFiltered = allRows.filter((row) => {
+    if (q) {
+      const hay = `${row.name} ${row.email}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (bFilter && bFilter !== 'all') {
+      if (bFilter === '__none__') {
+        if (row.batchIdentifiers.length > 0) return false;
+      } else if (!row.batchIdentifiers.includes(bFilter)) {
+        return false;
+      }
+    }
+    if (cFilter && cFilter !== 'all') {
+      if (!row.courseIds.includes(cFilter)) return false;
+    }
+    return true;
+  });
+
+  const counts = {
+    all: baseFiltered.length,
+    eligible: baseFiltered.filter((r) => r.eligible).length,
+    nonEligible: baseFiltered.filter((r) => !r.eligible).length,
+  };
+
+  const tabKey = String(eligibilityTab || 'all').trim().toLowerCase();
+  const tabFiltered = baseFiltered.filter((row) => {
+    if (tabKey === 'eligible') return row.eligible;
+    if (tabKey === 'non_eligible' || tabKey === 'non-eligible' || tabKey === 'noneligible') return !row.eligible;
+    return true;
+  });
+
+  const safePageSize = Math.min(Math.max(Number(pageSize) || 20, 1), 100);
+  const total = tabFiltered.length;
+  const totalPages = Math.max(1, Math.ceil(total / safePageSize));
+  const safePage = Math.min(Math.max(Number(page) || 1, 1), totalPages);
+  const start = (safePage - 1) * safePageSize;
+  const pagedLearners = tabFiltered.slice(start, start + safePageSize);
+
+  return {
+    audienceMode: effectiveMode,
+    learners: pagedLearners,
+    total,
+    page: safePage,
+    pageSize: safePageSize,
+    totalPages,
+    counts,
+    filteredIds: tabFiltered.map((r) => r.studentId),
+    filteredItems: tabFiltered.map((r) => ({
+      studentId: r.studentId,
+      name: r.name,
+      email: r.email,
+      packageName: r.packageName,
+      eligible: r.eligible,
+      isManuallyApproved: r.isManuallyApproved,
+    })),
+    filterOptions: {
+      batches: ctx.allPackages.map((p) => ({
+        identifier: p.identifier,
+        name: p.name,
+        tier: p.tier,
+      })),
+      courses: (ctx.publishedCourses || []).map((c) => ({
+        _id: String(c._id),
+        title: c.title,
+      })),
+    },
   };
 }
 
@@ -1335,6 +1723,10 @@ module.exports = {
   resolveEventRecipients,
   evaluateUserEventsAccess,
   listEventAudiences,
+  listManualSelectionLearners,
+  normalizeEffectiveAudienceMode,
+  getActiveManualApprovalMap,
+  extractManualApprovedStudentIds,
   // Exported for direct unit testing of individual classification rules
   buildLearnerAccessHealth,
   classifyLearnerForEvent,
