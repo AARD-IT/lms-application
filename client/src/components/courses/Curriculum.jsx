@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { CheckCircle2, ChevronDown, Circle, FileText, Lock, PlayCircle } from 'lucide-react';
+import { CheckCircle2, ChevronDown, Circle, Lock, PlayCircle } from 'lucide-react';
 import { formatDuration } from '../../utils/format.js';
 import { groupLessonsIntoModules } from '../../utils/lessonPlayer.js';
 
@@ -141,11 +141,6 @@ export default function Curriculum({
                                     ? `In progress · ${watched}%`
                                     : `In progress · ${formatDuration(savedPos)}`
                                   : 'Not started · 0%'}
-                          </span>
-                          <span className="inline-flex items-center gap-1 tabular-nums opacity-90">
-                            <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
-                            {Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0))}{' '}
-                            {Math.floor(Number(lesson.studyMaterialCount) || 0) === 1 ? 'interview activity' : 'interview activities'}
                           </span>
                         </span>
 

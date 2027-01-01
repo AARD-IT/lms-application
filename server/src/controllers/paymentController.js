@@ -642,6 +642,8 @@ async function createRazorpayOrder(req, res, next) {
             error: couponErr.message,
             code: couponErr.code || 'INVALID_COUPON',
             offerEnded: Boolean(couponErr.offerEnded),
+            temporarilyReserved: Boolean(couponErr.temporarilyReserved),
+            reasonKind: couponErr.reasonKind || null,
           });
         }
       }
@@ -706,6 +708,8 @@ async function createRazorpayOrder(req, res, next) {
             error: reserveErr.message,
             code: reserveErr.code || 'OFFER_ENDED',
             offerEnded: Boolean(reserveErr.offerEnded),
+            temporarilyReserved: Boolean(reserveErr.temporarilyReserved),
+            reasonKind: reserveErr.reasonKind || null,
           });
         }
       }

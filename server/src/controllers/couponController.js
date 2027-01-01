@@ -165,6 +165,7 @@ async function validateCoupon(req, res, next) {
         error: err.message,
         code: err.code || 'INVALID_COUPON',
         offerEnded: Boolean(err.offerEnded),
+        temporarilyReserved: Boolean(err.temporarilyReserved),
         reasonKind: err.reasonKind || null,
       });
     }
@@ -250,6 +251,7 @@ async function activateWithCoupon(req, res, next) {
         error: err.message,
         code: err.code || 'INVALID_COUPON',
         offerEnded: Boolean(err.offerEnded),
+        temporarilyReserved: Boolean(err.temporarilyReserved),
         reasonKind: err.reasonKind || null,
       });
     }
@@ -260,6 +262,7 @@ async function activateWithCoupon(req, res, next) {
 /** GET /api/admin/coupons?search=&status=&applicableTo= */
 async function listCoupons(req, res, next) {
   try {
+    await couponService.ensureNewYearCoupon();
     const { search = '', status = '', applicableTo = '' } = req.query || {};
     const query = {};
     if (search.trim()) {
@@ -357,6 +360,7 @@ function buildCouponPayload(body, isUpdate = false) {
     packageIdentifiers = [],
     courseIds = [],
     eligibleEmails = [],
+    activationDurationHours = null,
     startsAt = null,
     expiresAt = null,
     maxUses = null,
@@ -545,6 +549,17 @@ function buildCouponPayload(body, isUpdate = false) {
     assignedToUserId && mongoose.isValidObjectId(assignedToUserId) ? assignedToUserId : null;
   payload.assignedToEmail = String(assignedToEmail || '').trim().toLowerCase();
 
+  const activationDurNum =
+    activationDurationHours !== null && activationDurationHours !== '' && activationDurationHours !== undefined
+      ? Number(activationDurationHours)
+      : null;
+  if (activationDurNum !== null && (!Number.isFinite(activationDurNum) || activationDurNum < 1)) {
+    const err = new Error('Validity duration (hours) must be 1 or greater');
+    err.status = 400;
+    throw err;
+  }
+  payload.activationDurationHours = activationDurNum !== null ? Math.round(activationDurNum) : null;
+
   const parsedStart = parseOptionalDate(startsAt, 'start date/time');
   const parsedEnd = parseOptionalDate(expiresAt, 'end date/time');
   if (parsedStart && parsedEnd && parsedEnd <= parsedStart) {
@@ -664,10 +679,35 @@ async function updateCoupon(req, res, next) {
       const tierCourses = await packageService.resolveCoursesForCouponTier(rest.couponTier);
       rest.grantCourseIds = tierCourses.map((c) => c._id);
     }
-    if (coupon.firstActivatedAt && Number(coupon.activationDurationHours) > 0) {
-      // Preserve the original first-activation window across off/on edits unless explicitly reset
-      if (!rest.startsAt && coupon.startsAt) rest.startsAt = coupon.startsAt;
-      if (!rest.expiresAt && coupon.expiresAt) rest.expiresAt = coupon.expiresAt;
+    const hasStartsAtField = Object.prototype.hasOwnProperty.call(req.body || {}, 'startsAt');
+    const hasExpiresAtField = Object.prototype.hasOwnProperty.call(req.body || {}, 'expiresAt');
+    const hasDurationField = Object.prototype.hasOwnProperty.call(req.body || {}, 'activationDurationHours');
+
+    if (coupon.firstActivatedAt) {
+      if (!hasStartsAtField && !rest.startsAt && coupon.startsAt) {
+        rest.startsAt = coupon.startsAt;
+      }
+      if (!hasExpiresAtField) {
+        const nextDur = hasDurationField ? rest.activationDurationHours : coupon.activationDurationHours;
+        if (
+          hasDurationField &&
+          nextDur != null &&
+          Number(nextDur) > 0 &&
+          Number(nextDur) !== Number(coupon.activationDurationHours || 0)
+        ) {
+          rest.expiresAt = new Date(
+            new Date(coupon.firstActivatedAt).getTime() + Number(nextDur) * 60 * 60 * 1000
+          );
+        } else if (coupon.expiresAt) {
+          rest.expiresAt = coupon.expiresAt;
+        }
+      }
+    }
+    if (!hasDurationField && coupon.activationDurationHours != null) {
+      rest.activationDurationHours = coupon.activationDurationHours;
+    }
+    if (coupon.code === couponService.NEWYEAR_COUPON_CODE && !coupon.newYear72hMigratedAt) {
+      coupon.newYear72hMigratedAt = new Date();
     }
     Object.assign(coupon, rest);
     if (coupon.active) {

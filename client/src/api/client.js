@@ -262,6 +262,8 @@ export function resolveMaskedStreamUrl(streamUrl) {
 // --- admin ----------------------------------------------------------------
 export const createCourse = (payload) => api.post('/admin/courses', payload).then((r) => r.data);
 export const updateCourse = (courseId, payload) => api.put(`/admin/courses/${courseId}`, payload).then((r) => r.data);
+export const updateCourseStudyMaterialCount = (courseId, studyMaterialCount) =>
+  api.patch(`/admin/courses/${courseId}/study-material-count`, { studyMaterialCount }).then((r) => r.data);
 export const deleteCourse = (courseId) => api.delete(`/admin/courses/${courseId}`).then((r) => r.data);
 export const getAdminCourseLessons = (courseId) => api.get(`/admin/courses/${courseId}/lessons`).then((r) => r.data);
 export const reorderLessons = (courseId, payload) => api.put(`/admin/courses/${courseId}/lessons/reorder`, payload).then((r) => r.data);

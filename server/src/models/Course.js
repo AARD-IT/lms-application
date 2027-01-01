@@ -42,6 +42,10 @@ const courseSchema = new mongoose.Schema(
     language: { type: String, default: '' },
     certificateIncluded: { type: Boolean, default: true },
 
+    // Admin-configured total materials count displayed for the whole course.
+    // null means automatic count based on uploaded resources.
+    studyMaterialCount: { type: Number, default: null, min: 0 },
+
     // Unpublished courses stay out of the student-facing catalogue but
     // remain visible and editable in the admin dashboard.
     published: { type: Boolean, default: true },

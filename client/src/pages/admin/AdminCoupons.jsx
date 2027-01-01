@@ -138,6 +138,8 @@ const EMPTY_FORM = {
   packageIdentifiers: [],
   courseIds: [],
   eligibleEmailsText: '',
+  activationDurationHours: '',
+  firstActivatedAt: null,
   startsAt: '',
   expiresAt: '',
   maxUses: '',
@@ -162,6 +164,7 @@ export default function AdminCoupons() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingCoupon, setEditingCoupon] = useState(null);
   const [form, setForm] = useState(EMPTY_FORM);
+  const [expiresAtCustom, setExpiresAtCustom] = useState(false);
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -267,6 +270,7 @@ export default function AdminCoupons() {
   const openCreateModal = () => {
     setEditingCoupon(null);
     setForm(EMPTY_FORM);
+    setExpiresAtCustom(false);
     setFormError('');
     setEditorOpen(true);
   };
@@ -307,12 +311,15 @@ export default function AdminCoupons() {
         ? coupon.courseIds.map((c) => (typeof c === 'object' ? c._id : c))
         : [],
       eligibleEmailsText: Array.isArray(coupon.eligibleEmails) ? coupon.eligibleEmails.join(', ') : '',
+      activationDurationHours: coupon.activationDurationHours ?? '',
+      firstActivatedAt: coupon.firstActivatedAt || null,
       startsAt: toDateTimeLocal(coupon.startsAt),
       expiresAt: toDateTimeLocal(coupon.expiresAt),
       maxUses: coupon.maxUses ?? '',
       perUserLimit: coupon.perUserLimit ?? '',
       active: coupon.active !== false,
     });
+    setExpiresAtCustom(false);
     setFormError('');
     setEditorOpen(true);
   };
@@ -432,6 +439,10 @@ export default function AdminCoupons() {
         .split(/[\s,;]+/)
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean),
+      activationDurationHours:
+        form.activationDurationHours !== '' && form.activationDurationHours !== null
+          ? Number(form.activationDurationHours)
+          : null,
       startsAt: fromDateTimeLocal(form.startsAt),
       expiresAt: fromDateTimeLocal(form.expiresAt),
       maxUses: form.maxUses !== '' ? Number(form.maxUses) : null,
@@ -1082,6 +1093,14 @@ export default function AdminCoupons() {
                         <div className="mt-0.5 text-[11.5px] text-ink-500">
                           End: {c.expiresAt ? formatDate(c.expiresAt, true) : 'No expiry'}
                         </div>
+                        {c.activationDurationHours ? (
+                          <div className="mt-0.5 text-[11px] font-medium text-primary-700">
+                            Validity:{' '}
+                            {Number(c.activationDurationHours) % 24 === 0
+                              ? `${Number(c.activationDurationHours) / 24}d (${c.activationDurationHours}h)`
+                              : `${c.activationDurationHours}h`}
+                          </div>
+                        ) : null}
                       </td>
 
                       <td>
@@ -1605,25 +1624,78 @@ export default function AdminCoupons() {
             </div>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label className="field-label">Start Date &amp; Time</label>
-              <input
-                type="datetime-local"
-                value={form.startsAt}
-                onChange={(e) => setForm({ ...form, startsAt: e.target.value })}
-                className="admin-field w-full"
-              />
+          <div className="space-y-3 rounded-xl border border-ink-200 bg-ink-50/40 p-3.5">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label className="field-label">Validity Duration (Hours from Activation)</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={form.activationDurationHours}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    const durNum = Number(nextVal);
+                    let nextExpiresAt = form.expiresAt;
+                    const anchor = form.firstActivatedAt || fromDateTimeLocal(form.startsAt);
+                    if (!expiresAtCustom && anchor && nextVal !== '' && Number.isFinite(durNum) && durNum >= 1) {
+                      nextExpiresAt = toDateTimeLocal(
+                        new Date(new Date(anchor).getTime() + Math.round(durNum) * 60 * 60 * 1000)
+                      );
+                    }
+                    setForm({
+                      ...form,
+                      activationDurationHours: nextVal,
+                      expiresAt: nextExpiresAt,
+                    });
+                  }}
+                  placeholder="Optional e.g. 72 (3 days)"
+                  className="admin-field w-full"
+                />
+                <p className="mt-1 text-[10.5px] text-ink-500">
+                  {form.activationDurationHours && Number(form.activationDurationHours) >= 1
+                    ? Number(form.activationDurationHours) % 24 === 0
+                      ? `${Number(form.activationDurationHours) / 24} day(s) (${form.activationDurationHours} hours) from first activation.`
+                      : `${form.activationDurationHours} hours from first activation.`
+                    : 'Optional fixed window started on first activation (e.g. 72h = 3 days).'}
+                </p>
+              </div>
+
+              {form.firstActivatedAt && (
+                <div className="flex flex-col justify-center rounded-lg border border-ink-200 bg-white px-3 py-2 text-xs">
+                  <span className="font-semibold text-ink-600">First Activated At</span>
+                  <span className="mt-0.5 font-mono font-bold text-ink-900">
+                    {formatDate(form.firstActivatedAt, true)}
+                  </span>
+                  <span className="mt-0.5 text-[10.5px] text-ink-500">
+                    Re-toggling Active preserves this anchor unless End Date is edited.
+                  </span>
+                </div>
+              )}
             </div>
 
-            <div>
-              <label className="field-label">End Date &amp; Time</label>
-              <input
-                type="datetime-local"
-                value={form.expiresAt}
-                onChange={(e) => setForm({ ...form, expiresAt: e.target.value })}
-                className="admin-field w-full"
-              />
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label className="field-label">Start Date &amp; Time</label>
+                <input
+                  type="datetime-local"
+                  value={form.startsAt}
+                  onChange={(e) => setForm({ ...form, startsAt: e.target.value })}
+                  className="admin-field w-full"
+                />
+              </div>
+
+              <div>
+                <label className="field-label">End Date &amp; Time</label>
+                <input
+                  type="datetime-local"
+                  value={form.expiresAt}
+                  onChange={(e) => {
+                    setExpiresAtCustom(true);
+                    setForm({ ...form, expiresAt: e.target.value });
+                  }}
+                  className="admin-field w-full"
+                />
+              </div>
             </div>
           </div>
 
@@ -1809,6 +1881,24 @@ export default function AdminCoupons() {
                 <span className="text-ink-500 block">End Time</span>
                 <span className="text-ink-800">
                   {detailModal.coupon.expiresAt ? formatDate(detailModal.coupon.expiresAt, true) : 'No expiry'}
+                </span>
+              </div>
+              <div>
+                <span className="text-ink-500 block">Validity Duration</span>
+                <span className="text-ink-800">
+                  {detailModal.coupon.activationDurationHours
+                    ? Number(detailModal.coupon.activationDurationHours) % 24 === 0
+                      ? `${Number(detailModal.coupon.activationDurationHours) / 24} days (${detailModal.coupon.activationDurationHours}h)`
+                      : `${detailModal.coupon.activationDurationHours} hours`
+                    : 'Not fixed'}
+                </span>
+              </div>
+              <div>
+                <span className="text-ink-500 block">First Activated</span>
+                <span className="text-ink-800">
+                  {detailModal.coupon.firstActivatedAt
+                    ? formatDate(detailModal.coupon.firstActivatedAt, true)
+                    : 'Not yet activated'}
                 </span>
               </div>
               <div>

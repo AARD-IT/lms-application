@@ -132,6 +132,7 @@ router.get('/courses/:courseId/curriculum', optionalAuth, lessonController.getCu
 // --- admin courses ---
 router.post('/admin/courses', ...superAdmin, adminController.createCourse);
 router.put('/admin/courses/:id', ...superAdmin, adminController.updateCourse);
+router.patch('/admin/courses/:id/study-material-count', ...superAdmin, adminController.updateCourseStudyMaterialCount);
 router.delete('/admin/courses/:id', ...superAdmin, adminController.deleteCourse);
 
 // --- admin: overview ---

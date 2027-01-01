@@ -30,7 +30,10 @@ function hasExplicitStudyMaterialCount(lesson) {
  * Strictly parses admin input for studyMaterialCount.
  * Rejects blanks (when required), negatives, decimals, and non-numeric values.
  */
-function parseStudyMaterialCount(rawValue, { defaultValue = null } = {}) {
+function parseStudyMaterialCount(rawValue, { defaultValue = null, allowNull = false } = {}) {
+  if (rawValue === null && allowNull) {
+    return { valid: true, value: null };
+  }
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
     if (defaultValue !== null) {
       return { valid: true, value: defaultValue };
@@ -78,10 +81,38 @@ function computeCourseStudyMaterialSummary(lessons = [], fallbackResourceCount =
   };
 }
 
+/**
+ * Computes a course's display study material count from the admin-configured course total
+ * (`course.studyMaterialCount`), falling back to `fallbackResourceCount` when no manual total is set.
+ * Ignores legacy per-lesson `studyMaterialCount` values without deleting them.
+ */
+function resolveCourseStudyMaterialSummary(course, fallbackResourceCount = 0) {
+  const fallback = Math.max(0, Math.floor(Number(fallbackResourceCount) || 0));
+  const raw = course?.studyMaterialCount;
+  if (raw !== null && raw !== undefined && raw !== '') {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed >= 0) {
+      return {
+        manualCount: parsed,
+        isManualCount: true,
+        actualResourceCount: fallback,
+        displayCount: parsed,
+      };
+    }
+  }
+  return {
+    manualCount: null,
+    isManualCount: false,
+    actualResourceCount: fallback,
+    displayCount: fallback,
+  };
+}
+
 module.exports = {
   NON_NEGATIVE_INTEGER_ERROR,
   normalizeStudyMaterialCount,
   hasExplicitStudyMaterialCount,
   parseStudyMaterialCount,
   computeCourseStudyMaterialSummary,
+  resolveCourseStudyMaterialSummary,
 };

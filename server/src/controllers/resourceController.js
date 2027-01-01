@@ -14,7 +14,7 @@ const { fetchPlacementChecklistContent } = require('../services/placementCheckli
 const { parseCsv, buildXlsxWorkbookBuffer, sanitizeDownloadFilename } = require('../utils/csvWorkbook');
 const {
   normalizeStudyMaterialCount,
-  computeCourseStudyMaterialSummary,
+  resolveCourseStudyMaterialSummary,
 } = require('../utils/studyMaterialCount');
 
 const CSV_PARSE_MAX_BYTES = 100 * 1024 * 1024;
@@ -2025,7 +2025,7 @@ async function listMine(req, res, next) {
 
     const courseFilter = isStaff ? {} : { published: { $ne: false } };
     const courses = await Course.find(courseFilter)
-      .select('title slug description thumbnail accent category price level hours lessons published')
+      .select('title slug description thumbnail accent category price level hours lessons published studyMaterialCount')
       .sort({ createdAt: 1 });
 
     const courseIds = courses.map((c) => c._id);
@@ -2094,7 +2094,8 @@ async function listMine(req, res, next) {
 
         const hasAnyAuthorizedItem = isCourseAuthorized || safeResources.some((r) => !r.restricted);
         const rawCourseLessons = lessonsByCourse.get(key) || [];
-        const materialSummary = computeCourseStudyMaterialSummary(rawCourseLessons, courseResources.length);
+        const actualResourceCount = courseResources.length;
+        const materialSummary = resolveCourseStudyMaterialSummary(course, actualResourceCount);
         const safeLessons = rawCourseLessons.map((lesson) => ({
           _id: lesson._id,
           title: lesson.title,
@@ -2120,7 +2121,10 @@ async function listMine(req, res, next) {
               rawCourseLessons.length ||
               (Array.isArray(course.lessons) ? course.lessons.length : 0),
             studyMaterialCount: materialSummary.displayCount,
-            hasConfiguredStudyMaterialCounts: materialSummary.hasConfiguredCounts,
+            manualStudyMaterialCount: materialSummary.manualCount,
+            isManualStudyMaterialCount: materialSummary.isManualCount,
+            actualResourceCount,
+            hasConfiguredStudyMaterialCounts: false,
           },
           lessons: safeLessons,
           access: hasAnyAuthorizedItem ? (isStaff || hasFullAccess ? 'full' : 'course') : 'restricted',

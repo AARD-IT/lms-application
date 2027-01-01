@@ -256,32 +256,35 @@ function createCouponHarness({ fullLmsPrice = 60000 } = {}) {
   return { CouponModel, EnrollmentModel, PackageModel, coupons, enrollments, packages };
 }
 
-test('hides banner before first activation, starts 48h once, and off/on reactivation does not restart window', async () => {
+test('hides banner before first activation, starts 72h once, and off/on reactivation does not restart window', async () => {
   const { CouponModel, PackageModel } = createCouponHarness({ fullLmsPrice: 60000 });
   const coupon = await couponService.ensureNewYearCoupon({ CouponModel });
+  assert.equal(coupon.activationDurationHours, 72);
 
   // Before admin activates -> hidden banner, no countdown, no "Offer ended"
   const t0 = new Date('2027-01-01T10:00:00.000Z');
   const beforeAct = await couponService.getOfferSummary('NEWYEAR50', { CouponModel, PackageModel, now: t0 });
   assert.equal(beforeAct.showBanner, false);
   assert.equal(beforeAct.offerPhase, 'unactivated');
+  assert.equal(beforeAct.durationHours, 72);
 
-  // Admin first activation sets 48-hour expiry
+  // Admin first activation sets 72-hour (3-day) expiry
   const activated = await CouponModel.findOne({ code: 'NEWYEAR50' });
   activated.active = true;
   couponService.applyAdminActivationTiming(activated, true, { now: t0 });
   await activated.save();
 
-  const expectedExpiry = new Date(t0.getTime() + 48 * 60 * 60 * 1000).toISOString();
+  const expectedExpiry = new Date(t0.getTime() + 72 * 60 * 60 * 1000).toISOString();
   const activeSummary = await couponService.getOfferSummary('NEWYEAR50', { CouponModel, PackageModel, now: t0 });
   assert.equal(activeSummary.showBanner, true);
   assert.equal(activeSummary.offerPhase, 'active');
   assert.equal(activeSummary.expiresAt, expectedExpiry);
+  assert.equal(activeSummary.durationHours, 72);
   assert.equal(activeSummary.spotsLeft, 50);
   assert.equal(activeSummary.originalPrice, 60000);
   assert.equal(activeSummary.finalPrice, 30000);
 
-  // Admin turns coupon OFF, then turns ON 10 hours later -> expiry MUST remain original 48h timestamp
+  // Admin turns coupon OFF, then turns ON 10 hours later -> expiry MUST remain original 72h timestamp
   const t10 = new Date(t0.getTime() + 10 * 60 * 60 * 1000);
   const loaded = await CouponModel.findOne({ code: 'NEWYEAR50' });
   loaded.active = false;
@@ -333,8 +336,8 @@ test('validates NEWYEAR50 for Full LMS only and rejects expired window with "Off
     /Full LMS/i
   );
 
-  // Past 48h expiry -> "Offer ended" & full price fallback in offer summary
-  const tExpired = new Date(t0.getTime() + 48 * 60 * 60 * 1000 + 1000);
+  // Past 72h expiry -> "Offer ended" & full price fallback in offer summary
+  const tExpired = new Date(t0.getTime() + 72 * 60 * 60 * 1000 + 1000);
   await assert.rejects(
     couponService.validateAndCalculateDiscount({
       code: 'NEWYEAR50',
@@ -369,8 +372,8 @@ test('prevents 51st buyer and simultaneous last-spot race, honours valid reserva
   const enr50 = { _id: makeOid(), studentId: buyer50._id, transactionId: 'TXN-50', amount: 30000, originalAmount: 60000, discountAmount: 30000, couponCode: 'NEWYEAR50', packageIdentifier: 'full-lms' };
   const enr51 = { _id: makeOid(), studentId: buyer51._id, transactionId: 'TXN-51', amount: 30000, originalAmount: 60000, discountAmount: 30000, couponCode: 'NEWYEAR50', packageIdentifier: 'full-lms' };
 
-  // Two buyers race simultaneously for the last (50th) spot before expiry
-  const tNearExpiry = new Date(t0.getTime() + 47 * 60 * 60 * 1000 + 55 * 60 * 1000);
+  // Two buyers race simultaneously for the last (50th) spot before 72h expiry
+  const tNearExpiry = new Date(t0.getTime() + 71 * 60 * 60 * 1000 + 55 * 60 * 1000);
   const raceResults = await Promise.allSettled([
     couponService.reserveCouponSpot({
       code: 'NEWYEAR50',
@@ -398,7 +401,19 @@ test('prevents 51st buyer and simultaneous last-spot race, honours valid reserva
   const rejected = raceResults.filter((r) => r.status === 'rejected');
   assert.equal(fulfilled.length, 1);
   assert.equal(rejected.length, 1);
-  assert.match(rejected[0].reason.message, /Offer ended/);
+  assert.match(rejected[0].reason.message, /All spots are currently reserved\. Please try again shortly\./);
+  assert.equal(rejected[0].reason.temporarilyReserved, true);
+  assert.equal(rejected[0].reason.offerEnded, false);
+
+  // While 50th spot is held by an unpaid order, offer summary reports temporary reservation (NOT Offer ended)
+  const reservedSummary = await couponService.getOfferSummary('NEWYEAR50', {
+    CouponModel,
+    PackageModel,
+    now: tNearExpiry,
+  });
+  assert.equal(reservedSummary.allSpotsReserved, true);
+  assert.equal(reservedSummary.offerEnded, false);
+  assert.equal(reservedSummary.reservedMessage, 'All spots are currently reserved. Please try again shortly.');
 
   // Abandoned checkout releases spot so the waiting buyer can reserve it
   await couponService.releaseCouponReservation({
@@ -408,9 +423,10 @@ test('prevents 51st buyer and simultaneous last-spot race, honours valid reserva
   });
   const afterAbandon = await couponService.getOfferSummary('NEWYEAR50', { CouponModel, PackageModel, now: tNearExpiry });
   assert.equal(afterAbandon.spotsLeft, 1);
+  assert.equal(afterAbandon.allSpotsReserved, false);
 
-  // Buyer 51 reserves the freed 50th spot just before the 48h window ends,
-  // then pays 2 minutes AFTER the 48h mark while their reservation is still valid (Condition 5).
+  // Buyer 51 reserves the freed 50th spot just before the 72h window ends,
+  // then pays 2 minutes AFTER the 72h mark while their reservation is still valid (Condition 5).
   await couponService.reserveCouponSpot({
     code: 'NEWYEAR50',
     enrollmentId: enr51._id,
@@ -422,7 +438,7 @@ test('prevents 51st buyer and simultaneous last-spot race, honours valid reserva
     EnrollmentModel,
   });
 
-  const t2MinAfterExpiry = new Date(t0.getTime() + 48 * 60 * 60 * 1000 + 2 * 60 * 1000);
+  const t2MinAfterExpiry = new Date(t0.getTime() + 72 * 60 * 60 * 1000 + 2 * 60 * 1000);
   const firstSettle = await couponService.redeemCouponForEnrollment({
     couponCode: 'NEWYEAR50',
     enrollment: enr51,
@@ -571,8 +587,8 @@ test('normalizes case and internal spaces and returns specific messages and IST 
   assert.equal(validRes.discountAmount, 30000);
   assert.equal(validRes.finalAmount, 30000);
 
-  // Expired -> specific "expired" + "Offer ended"
-  const tExpired = new Date(t0.getTime() + 48 * 60 * 60 * 1000 + 5000);
+  // Expired -> specific "expired" + "Offer ended" (past 72h)
+  const tExpired = new Date(t0.getTime() + 72 * 60 * 60 * 1000 + 5000);
   await assert.rejects(
     couponService.validateAndCalculateDiscount({
       code: 'newyear50',
@@ -620,5 +636,94 @@ test('normalizes case and internal spaces and returns specific messages and IST 
       EnrollmentModel,
     }),
     /already used/i
+  );
+});
+
+test('migrates existing 48h/drifted NEWYEAR50 once to firstActivatedAt + 72h and never overwrites subsequent admin edits', async () => {
+  const { CouponModel, PackageModel } = createCouponHarness({ fullLmsPrice: 60000 });
+  const tFirst = new Date('2027-01-01T01:53:55.386Z');
+  const tDriftedEnd = new Date('2027-01-05T01:30:00.000Z');
+
+  await CouponModel.create({
+    code: 'NEWYEAR50',
+    description: 'New Year Offer: 48 hours promo',
+    pricingMode: 'discount',
+    discountType: 'percent',
+    discountValue: 50,
+    applicableTo: 'full_lms',
+    packageIdentifiers: ['full-lms'],
+    activationDurationHours: 48,
+    maxUses: 50,
+    perUserLimit: 1,
+    active: true,
+    firstActivatedAt: tFirst,
+    startsAt: new Date('2027-01-01T01:30:00.000Z'),
+    expiresAt: tDriftedEnd,
+  });
+
+  const migrated = await couponService.ensureNewYearCoupon({ CouponModel });
+  assert.equal(migrated.activationDurationHours, 72);
+  assert.equal(
+    new Date(migrated.expiresAt).toISOString(),
+    new Date(tFirst.getTime() + 72 * 60 * 60 * 1000).toISOString()
+  );
+  assert.ok(migrated.newYear72hMigratedAt);
+
+  const adminCustomEnd = new Date('2027-01-06T12:00:00.000Z');
+  migrated.discountValue = 40;
+  migrated.activationDurationHours = 96;
+  migrated.maxUses = 75;
+  migrated.expiresAt = adminCustomEnd;
+  await migrated.save();
+
+  const afterSecondEnsure = await couponService.ensureNewYearCoupon({ CouponModel });
+  assert.equal(afterSecondEnsure.discountValue, 40);
+  assert.equal(afterSecondEnsure.activationDurationHours, 96);
+  assert.equal(afterSecondEnsure.maxUses, 75);
+  assert.equal(new Date(afterSecondEnsure.expiresAt).toISOString(), adminCustomEnd.toISOString());
+
+  const summary = await couponService.getOfferSummary('NEWYEAR50', {
+    CouponModel,
+    PackageModel,
+    now: new Date('2027-01-01T12:00:00.000Z'),
+  });
+  assert.equal(summary.discountPercent, 40);
+  assert.equal(summary.discountAmount, 24000);
+  assert.equal(summary.finalPrice, 36000);
+  assert.equal(summary.maxUses, 75);
+});
+
+test('validateAndCalculateDiscount shows temporary reservation message when remaining spots are held by unpaid orders', async () => {
+  const { CouponModel, EnrollmentModel } = createCouponHarness({ fullLmsPrice: 60000 });
+  const c = await couponService.ensureNewYearCoupon({ CouponModel });
+  const t0 = new Date('2027-01-01T10:00:00.000Z');
+  c.active = true;
+  couponService.applyAdminActivationTiming(c, true, { now: t0 });
+  c.usedCount = 49;
+  c.reservations.push({
+    enrollmentId: makeOid(),
+    studentId: makeOid(),
+    orderId: 'order_hold',
+    reservedAt: t0,
+    expiresAt: new Date(t0.getTime() + 15 * 60 * 1000),
+  });
+  await c.save();
+
+  const otherStudent = { _id: makeOid(), name: 'Other', email: 'other@example.com' };
+  await assert.rejects(
+    couponService.validateAndCalculateDiscount({
+      code: 'NEWYEAR50',
+      baseAmount: 60000,
+      targetType: 'full_lms',
+      packageIdentifier: 'full-lms',
+      user: otherStudent,
+      now: t0,
+      CouponModel,
+      EnrollmentModel,
+    }),
+    (err) =>
+      err.message === 'All spots are currently reserved. Please try again shortly.' &&
+      err.temporarilyReserved === true &&
+      err.offerEnded === false
   );
 });
