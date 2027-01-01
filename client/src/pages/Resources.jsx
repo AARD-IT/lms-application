@@ -7,12 +7,15 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
+  FileCode,
   FileSpreadsheet,
   FileText,
   Folder,
   FolderOpen,
   Link as LinkIcon,
   Lock,
+  Loader2,
   Presentation,
   Search,
   Sparkles,
@@ -23,6 +26,7 @@ import { usePageMeta } from '../components/layout/DashboardLayout.jsx';
 import Skeleton from '../components/common/Skeleton.jsx';
 import { ErrorState } from '../components/States.jsx';
 import { getMyResources, toErrorMessage } from '../api/client';
+import { openProtectedColabNotebook } from '../utils/colab.js';
 import { groupCourseResourcesByTopic } from '../utils/resourceTopics.js';
 
 const TYPE_CONFIG = {
@@ -58,29 +62,33 @@ const TYPE_CONFIG = {
   },
 };
 
-function getDisplayFormatBadge(resource) {
-  const ext = String(resource.fileExtension || '').toLowerCase();
-  if (ext === '.pdf') return 'PDF';
-  if (ext === '.doc' || ext === '.docx') return ext.replace('.', '').toUpperCase();
-  if (ext === '.ppt' || ext === '.pptx') return ext.replace('.', '').toUpperCase();
-  if (ext === '.xls' || ext === '.xlsx') return ext.replace('.', '').toUpperCase();
-  if (ext === '.csv' || ext === '.tsv') return ext.replace('.', '').toUpperCase();
-  if (ext === '.ipynb') return 'IPYNB';
-  if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].includes(ext)) return 'Image';
-  if (ext) return ext.replace('.', '').toUpperCase();
-  return (TYPE_CONFIG[resource.type] || TYPE_CONFIG.pdf).label;
-}
-
 /**
- * Single view-only resource item row rendered inside a topic folder's Notes or Materials group.
- * Never exposes Google Drive / Colab / external links or download buttons.
+ * Single resource item row rendered inside a topic folder's Notes or Materials group.
  */
 function ResourceItemRow({ resource }) {
   const conf = TYPE_CONFIG[resource.type] || TYPE_CONFIG.pdf;
   const Icon = conf.icon;
   const itemAuthorized = Boolean(resource.resourcePath) && !resource.restricted;
   const maskedPath = itemAuthorized ? resource.resourcePath : null;
-  const badgeLabel = getDisplayFormatBadge(resource);
+  const isColabDirect = Boolean(itemAuthorized && resource.openInColab && resource.colabLaunchPath);
+  const [colabLaunching, setColabLaunching] = useState(false);
+  const [colabFeedback, setColabFeedback] = useState(null);
+
+  const handleOpenColab = async () => {
+    if (colabLaunching || !resource.colabLaunchPath) return;
+    setColabLaunching(true);
+    setColabFeedback(null);
+    try {
+      const result = await openProtectedColabNotebook({ colabPath: resource.colabLaunchPath });
+      if (result.popupBlocked && result.colabUrl) {
+        setColabFeedback({ type: 'popup', url: result.colabUrl, message: result.message });
+      }
+    } catch (err) {
+      setColabFeedback({ type: 'error', message: err.message });
+    } finally {
+      setColabLaunching(false);
+    }
+  };
 
   return (
     <div
@@ -91,7 +99,7 @@ function ResourceItemRow({ resource }) {
       }`}
     >
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
-        {/* Left: Type Icon, Title, Description, Format badge */}
+        {/* Left: Type Icon, Title, Description, Type badge */}
         <div className="flex items-start gap-3.5 min-w-0 flex-1">
           <span className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl font-bold ${conf.iconBg}`}>
             <Icon className="h-5 w-5" />
@@ -102,7 +110,7 @@ function ResourceItemRow({ resource }) {
               <span
                 className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${conf.badgeClass}`}
               >
-                {badgeLabel}
+                {isColabDirect ? 'Google Colab' : conf.label}
               </span>
             </div>
             {resource.description && (
@@ -111,22 +119,36 @@ function ResourceItemRow({ resource }) {
           </div>
         </div>
 
-        {/* Right: View button (Authorized) or Locked status */}
+        {/* Right: Open in Colab (for Colab resources), Open Document Link Button (Authorized), or Locked Status */}
         <div className="flex items-center gap-2 shrink-0 sm:self-center">
-          {itemAuthorized && maskedPath ? (
+          {isColabDirect ? (
+            <button
+              type="button"
+              onClick={handleOpenColab}
+              disabled={colabLaunching}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700 active:bg-primary-800 disabled:opacity-60"
+            >
+              {colabLaunching ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{colabLaunching ? 'Opening Colab…' : 'Open in Colab'}</span>
+            </button>
+          ) : itemAuthorized && maskedPath ? (
             <Link
               to={maskedPath}
               className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700 active:bg-primary-800"
             >
-              <span>View {badgeLabel}</span>
+              <span>Open {conf.label}</span>
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </Link>
           ) : itemAuthorized ? (
-            <span className="text-xs text-ink-400 italic">Unavailable</span>
+            <span className="text-xs text-ink-400 italic">No link available</span>
           ) : (
             <span
               className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-ink-50 px-3 py-1.5 text-xs font-medium text-ink-600"
-              title="Course access required to view this resource"
+              title="Course access required to open this resource"
             >
               <Lock className="h-3.5 w-3.5 text-ink-400" />
               <span>Locked</span>
@@ -134,6 +156,28 @@ function ResourceItemRow({ resource }) {
           )}
         </div>
       </div>
+
+      {colabFeedback && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+            colabFeedback.type === 'error'
+              ? 'border-rose-200 bg-rose-50 text-rose-700'
+              : 'border-primary-200 bg-primary-50 text-primary-800'
+          }`}
+        >
+          <span>{colabFeedback.message}</span>
+          {colabFeedback.url && (
+            <a
+              href={colabFeedback.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-md bg-primary-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-primary-700"
+            >
+              Launch Colab <ExternalLink className="h-3 w-3" />
+            </a>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -145,9 +189,7 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
   const [open, setOpen] = useState(defaultOpen);
   // Folders start closed by default; clicking one opens only that topic's files
   const [openTopicKey, setOpenTopicKey] = useState(null);
-  const { course, pinnedFolders = [], resources, isAuthorized, restriction } = group;
-
-  const isFiltering = Boolean(searchQuery?.trim() || (typeFilter && typeFilter !== 'all'));
+  const { course, lessons = [], resources, isAuthorized, restriction } = group;
 
   // Filter resources by type and search query
   const filteredResources = useMemo(() => {
@@ -170,11 +212,8 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
   }, [resources, typeFilter, searchQuery, course.title]);
 
   const topicFolders = useMemo(
-    () =>
-      groupCourseResourcesByTopic(filteredResources, pinnedFolders, {
-        includeEmptyPinned: !isFiltering,
-      }),
-    [filteredResources, pinnedFolders, isFiltering]
+    () => groupCourseResourcesByTopic(filteredResources),
+    [filteredResources]
   );
 
   // In search/filter mode, hide course if neither course title nor any resource matches
@@ -194,15 +233,13 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
         : 'Free'
       : '';
 
-  // Combined DB-computed total (study materials + general materials + Mentor Live Session Contents)
-  const dbCombinedTotal = useMemo(() => {
-    if (course.actualResourceCount !== undefined && course.actualResourceCount !== null) {
-      return Math.max(0, Math.floor(Number(course.actualResourceCount) || 0));
-    }
-    return (resources || []).filter((r) => r.isActive !== false && r.visibility !== 'admin_only').length;
-  }, [course.actualResourceCount, resources]);
-
-  const visibleMaterialsCount = isFiltering ? filteredResources.length : dbCombinedTotal;
+  // Show admin-configured count when unfiltered; reflect matching filter results when searching/filtering.
+  const isFiltering = Boolean(searchQuery?.trim() || (typeFilter && typeFilter !== 'all'));
+  const configuredMaterialsCount =
+    course.studyMaterialCount !== undefined && course.studyMaterialCount !== null
+      ? Math.max(0, Math.floor(Number(course.studyMaterialCount) || 0))
+      : filteredResources.length;
+  const visibleMaterialsCount = isFiltering ? filteredResources.length : configuredMaterialsCount;
 
   return (
     <div className="card overflow-hidden border border-ink-100 shadow-xs transition hover:border-ink-200">
@@ -263,7 +300,7 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
               )}
               {coursePriceText && <span>{coursePriceText}</span>}
               {!isAuthorized && (
-                <span className="text-amber-700 font-medium">Enrollment required to view files</span>
+                <span className="text-amber-700 font-medium">Enrollment required to open files</span>
               )}
             </div>
 
@@ -312,7 +349,42 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
             </div>
           )}
 
-          {/* Topic Folders List (Mentor Live Session Contents appears FIRST in Data Science & ML) */}
+          {/* Lesson Study Material Counts (when configured by admin) */}
+          {course.hasConfiguredStudyMaterialCounts && lessons.length > 0 && !isFiltering && (
+            <div className="rounded-xl border border-ink-200/80 bg-white p-4">
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-ink-600">
+                  Interview Activities by Lesson
+                </h4>
+                <span className="text-xs font-semibold text-primary-700 tabular-nums">
+                  {configuredMaterialsCount} {configuredMaterialsCount === 1 ? 'interview activity' : 'interview activities'} total
+                </span>
+              </div>
+              <ul className="divide-y divide-ink-100">
+                {lessons.map((lesson) => {
+                  const count = Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0));
+                  return (
+                    <li
+                      key={lesson._id}
+                      className="flex items-center justify-between gap-3 py-2 text-xs"
+                    >
+                      <span className="min-w-0 truncate font-medium text-ink-800">
+                        <span className="mr-1.5 tabular-nums text-ink-400">
+                          {String(lesson.order || 0).padStart(2, '0')}
+                        </span>
+                        {lesson.title}
+                      </span>
+                      <span className="shrink-0 rounded-md bg-primary-50 px-2 py-0.5 text-[11px] font-semibold text-primary-700 tabular-nums">
+                        {count} {count === 1 ? 'interview activity' : 'interview activities'}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          {/* Topic Folders List */}
           {topicFolders.length === 0 ? (
             <p className="text-xs text-ink-500 italic py-2">
               No interview activities have been uploaded for this course yet.
@@ -373,44 +445,36 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
 
                     {isFolderOpen && (
                       <div className="border-t border-ink-100 bg-ink-50/35 p-4 space-y-4">
-                        {folder.totalCount === 0 ? (
-                          <p className="text-xs text-ink-500 italic">
-                            No files have been uploaded to {folder.topicTitle} yet.
-                          </p>
-                        ) : (
-                          <>
-                            {folder.notes.length > 0 && (
-                              <div className="space-y-2">
-                                <h5 className="text-xs font-bold uppercase tracking-wider text-ink-600">
-                                  Notes ({folder.notes.length})
-                                </h5>
-                                <div className="space-y-2">
-                                  {folder.notes.map((resource) => (
-                                    <ResourceItemRow
-                                      key={resource.id || resource._id}
-                                      resource={resource}
-                                    />
-                                  ))}
-                                </div>
-                              </div>
-                            )}
+                        {folder.notes.length > 0 && (
+                          <div className="space-y-2">
+                            <h5 className="text-xs font-bold uppercase tracking-wider text-ink-600">
+                              Notes ({folder.notes.length})
+                            </h5>
+                            <div className="space-y-2">
+                              {folder.notes.map((resource) => (
+                                <ResourceItemRow
+                                  key={resource.id || resource._id}
+                                  resource={resource}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
 
-                            {folder.materials.length > 0 && (
-                              <div className="space-y-2">
-                                <h5 className="text-xs font-bold uppercase tracking-wider text-ink-600">
-                                  Materials ({folder.materials.length})
-                                </h5>
-                                <div className="space-y-2">
-                                  {folder.materials.map((resource) => (
-                                    <ResourceItemRow
-                                      key={resource.id || resource._id}
-                                      resource={resource}
-                                    />
-                                  ))}
-                                </div>
-                              </div>
-                            )}
-                          </>
+                        {folder.materials.length > 0 && (
+                          <div className="space-y-2">
+                            <h5 className="text-xs font-bold uppercase tracking-wider text-ink-600">
+                              Materials ({folder.materials.length})
+                            </h5>
+                            <div className="space-y-2">
+                              {folder.materials.map((resource) => (
+                                <ResourceItemRow
+                                  key={resource.id || resource._id}
+                                  resource={resource}
+                                />
+                              ))}
+                            </div>
+                          </div>
                         )}
                       </div>
                     )}
@@ -432,7 +496,7 @@ export default function Resources() {
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
 
-  usePageMeta('Course Resources', 'Interview activities, exercises, slides, and documents across all LMS courses.');
+  usePageMeta('Course Resources', 'Interview activities, exercises, slides, and links across all LMS courses.');
 
   useEffect(() => {
     getMyResources()
@@ -448,11 +512,11 @@ export default function Resources() {
       .catch((err) => setError(toErrorMessage(err)));
   }, []);
 
-  // Combined DB-computed total across courses
+  // Compute total counts across courses using admin-configured totals when set
   const totalResourcesCount = useMemo(() => {
     if (!courses) return 0;
     return courses.reduce(
-      (sum, g) => sum + (g.course?.actualResourceCount ?? g.course?.studyMaterialCount ?? g.resources?.length ?? 0),
+      (sum, g) => sum + (g.course?.studyMaterialCount ?? g.resources?.length ?? 0),
       0
     );
   }, [courses]);
@@ -590,7 +654,7 @@ export default function Resources() {
             No course interview activities available yet
           </h3>
           <p className="mt-2 text-xs text-ink-500 max-w-md mx-auto leading-relaxed">
-            Course interview activities, PDFs, documents, and reference materials will appear here once published.
+            Course interview activities, PDFs, documents, and reference links will appear here once published.
           </p>
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             <Link

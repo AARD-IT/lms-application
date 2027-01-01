@@ -1,48 +1,10 @@
-const MENTOR_LIVE_ORDER = -100;
-const MENTOR_LIVE_TITLE = 'Mentor Live Session Contents';
-
-function isMentorLive(title) {
-  return String(title || '').trim().toLowerCase() === MENTOR_LIVE_TITLE.toLowerCase();
-}
-
 /**
  * Groups a course's learner-visible resources into ordered topic folders
  * using `topicId` and `topicTitle`, placing untopicked items into
- * "General Materials".
- *
- * Pinned folders (e.g. "Mentor Live Session Contents" in Data Science and Machine Learning)
- * stay visible above other topics even when empty (0 files) while unfiltered.
+ * "General Materials" and hiding empty folders and empty groups.
  */
-export function groupCourseResourcesByTopic(resources = [], pinnedFolders = [], { includeEmptyPinned = true } = {}) {
+export function groupCourseResourcesByTopic(resources = []) {
   const folderMap = new Map();
-
-  // Seed pinned folders first so they remain present even with 0 files
-  if (includeEmptyPinned && Array.isArray(pinnedFolders)) {
-    for (let i = 0; i < pinnedFolders.length; i++) {
-      const pf = pinnedFolders[i];
-      if (!pf?.topicTitle) continue;
-      const rawId = String(pf.topicId || '').trim();
-      const rawTitle = String(pf.topicTitle).trim();
-      const key = rawId ? `id:${rawId}` : `title:${rawTitle.toLowerCase()}`;
-      if (!folderMap.has(key)) {
-        folderMap.set(key, {
-          topicKey: key,
-          topicId: rawId,
-          topicTitle: rawTitle,
-          topicOrder: Number.isFinite(Number(pf.topicOrder))
-            ? Number(pf.topicOrder)
-            : isMentorLive(rawTitle)
-            ? MENTOR_LIVE_ORDER
-            : -50 + i,
-          isMentorLiveSession: Boolean(pf.isMentorLiveSession || isMentorLive(rawTitle)),
-          isPinned: true,
-          firstSeen: -100 + i,
-          notes: [],
-          materials: [],
-        });
-      }
-    }
-  }
 
   for (let i = 0; i < resources.length; i++) {
     const res = resources[i];
@@ -51,36 +13,15 @@ export function groupCourseResourcesByTopic(resources = [], pinnedFolders = [], 
     const rawTopicId = String(res.topicId || '').trim();
     const rawTopicTitle = String(res.topicTitle || '').trim();
     const hasTopic = Boolean(rawTopicId || rawTopicTitle);
-    const mentorLive = Boolean(res.isMentorLiveSession || isMentorLive(rawTopicTitle));
 
-    // Merge Mentor Live Session items into the pinned Mentor Live Session folder if present
-    let key;
-    if (mentorLive) {
-      const existingPinned = Array.from(folderMap.values()).find(
-        (f) => f.isMentorLiveSession || isMentorLive(f.topicTitle)
-      );
-      key = existingPinned
-        ? existingPinned.topicKey
-        : rawTopicId
+    const key = hasTopic
+      ? rawTopicId
         ? `id:${rawTopicId}`
-        : `title:${MENTOR_LIVE_TITLE.toLowerCase()}`;
-    } else {
-      key = hasTopic
-        ? rawTopicId
-          ? `id:${rawTopicId}`
-          : `title:${rawTopicTitle.toLowerCase()}`
-        : '__general_materials__';
-    }
+        : `title:${rawTopicTitle.toLowerCase()}`
+      : '__general_materials__';
 
-    const title = mentorLive
-      ? MENTOR_LIVE_TITLE
-      : hasTopic
-      ? rawTopicTitle || 'General Materials'
-      : 'General Materials';
-
-    const order = mentorLive
-      ? MENTOR_LIVE_ORDER
-      : hasTopic
+    const title = hasTopic ? rawTopicTitle || 'General Materials' : 'General Materials';
+    const order = hasTopic
       ? Number.isFinite(Number(res.topicOrder))
         ? Number(res.topicOrder)
         : 0
@@ -92,8 +33,6 @@ export function groupCourseResourcesByTopic(resources = [], pinnedFolders = [], 
         topicId: rawTopicId,
         topicTitle: title,
         topicOrder: order,
-        isMentorLiveSession: mentorLive,
-        isPinned: false,
         firstSeen: i,
         notes: [],
         materials: [],
@@ -101,12 +40,7 @@ export function groupCourseResourcesByTopic(resources = [], pinnedFolders = [], 
     }
 
     const folder = folderMap.get(key);
-    if (
-      hasTopic &&
-      !mentorLive &&
-      Number.isFinite(Number(res.topicOrder)) &&
-      Number(res.topicOrder) < folder.topicOrder
-    ) {
+    if (hasTopic && Number.isFinite(Number(res.topicOrder)) && Number(res.topicOrder) < folder.topicOrder) {
       folder.topicOrder = Number(res.topicOrder);
     }
 
@@ -132,11 +66,6 @@ export function groupCourseResourcesByTopic(resources = [], pinnedFolders = [], 
         totalCount: notes.length + materials.length,
       };
     })
-    .filter((folder) => folder.totalCount > 0 || (includeEmptyPinned && folder.isPinned))
-    .sort((a, b) => {
-      if (a.isMentorLiveSession !== b.isMentorLiveSession) {
-        return a.isMentorLiveSession ? -1 : 1;
-      }
-      return a.topicOrder - b.topicOrder || a.firstSeen - b.firstSeen;
-    });
+    .filter((folder) => folder.totalCount > 0)
+    .sort((a, b) => a.topicOrder - b.topicOrder || a.firstSeen - b.firstSeen);
 }

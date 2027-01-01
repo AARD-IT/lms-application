@@ -5,7 +5,6 @@ const videoController = require('../controllers/videoController');
 const progressController = require('../controllers/progressController');
 const notificationController = require('../controllers/notificationController');
 const resourceController = require('../controllers/resourceController');
-const adminResourceFileController = require('../controllers/adminResourceFileController');
 const adminController = require('../controllers/adminController');
 const authController = require('../controllers/authController');
 const certificateController = require('../controllers/certificateController');
@@ -33,7 +32,7 @@ const {
   resolveCourseId,
 } = require('../middleware/courseAccess');
 const { uploadThumbnail } = require('../middleware/upload');
-const { uploadDocument, uploadCourseResource } = require('../middleware/fileUpload');
+const { uploadDocument } = require('../middleware/fileUpload');
 const driveService = require('../services/googleDriveService');
 
 const router = express.Router();
@@ -264,14 +263,8 @@ router.get('/resources/mine', requireAuth, resourceController.listMine);
 router.get('/resources/:id/view', requireAuth, resourceController.getResourceViewer);
 router.get('/resources/:id/tree/*', requireAuth, resourceController.getResourceTreeViewer);
 router.post('/resources/:id/playback-session', requireAuth, resourceController.createResourcePlaybackSession);
-router.post('/resources/:id/view-session', requireAuth, resourceController.createResourcePlaybackSession);
 router.post(
   '/resources/:id/files/:fileUuid/playback-session',
-  requireAuth,
-  resourceController.createResourcePlaybackSession
-);
-router.post(
-  '/resources/:id/files/:fileUuid/view-session',
   requireAuth,
   resourceController.createResourcePlaybackSession
 );
@@ -319,21 +312,6 @@ router.post('/consultations', optionalAuth, enquiryController.createConsultation
 // --- admin resources ---
 router.get('/admin/courses/:courseId/resources/topics', ...staff, adminController.getCourseResourceTopics);
 router.put('/admin/courses/:courseId/resources/topics', ...superAdmin, adminController.saveCourseResourceTopics);
-router.post(
-  '/admin/courses/:courseId/resources/upload',
-  ...superAdmin,
-  uploadCourseResource,
-  adminResourceFileController.uploadCourseResourceFile
-);
-router.post('/admin/resources/repair-metadata', ...superAdmin, adminResourceFileController.repairMetadataEndpoint);
-router.put('/admin/resources/:id/rename', ...superAdmin, adminResourceFileController.renameCourseResource);
-router.patch('/admin/resources/:id/rename', ...superAdmin, adminResourceFileController.renameCourseResource);
-router.put(
-  '/admin/resources/:id/replace',
-  ...superAdmin,
-  uploadCourseResource,
-  adminResourceFileController.replaceCourseResourceFile
-);
 router.get('/admin/resources', ...staff, resourceController.listAll);
 router.post('/admin/resources', ...superAdmin, adminController.addResource);
 router.put('/admin/resources/:id', ...superAdmin, adminController.updateResource);

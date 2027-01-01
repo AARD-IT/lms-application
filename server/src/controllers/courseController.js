@@ -10,9 +10,7 @@ const Review = require('../models/Review');
 const { isGrantLive } = require('../services/enrolmentService');
 const { resolveEffectiveStudentAccess } = require('../services/entitlementService');
 const lessonProgress = require('../services/lessonProgressService');
-const {
-  resolveCourseStudyMaterialSummary,
-} = require('../utils/studyMaterialCount');
+const { resolveCourseStudyMaterialSummary } = require('../utils/studyMaterialCount');
 const {
   COURSE_ACCESS_STATUS,
   ACTIVATION_STATUS,
@@ -180,16 +178,15 @@ async function decorateCourses(courses, student) {
     const hasAccess = accessStatus === COURSE_ACCESS_STATUS.ACCESS_GRANTED;
     const reviews = reviewsByCourse.get(key);
     const actualResourceCount = resourceCountByCourse.get(key) || 0;
-    const legacyManualSummary = resolveCourseStudyMaterialSummary(course, actualResourceCount);
+    const materialSummary = resolveCourseStudyMaterialSummary(course, actualResourceCount);
 
     return {
       ...course.toJSON(),
       ...(reviews ? { rating: Math.round(reviews.average * 10) / 10, ratingCount: reviews.count } : {}),
       lessonCount,
-      // Always reflect the live database total (study materials + general materials + Mentor Live Session files)
-      studyMaterialCount: actualResourceCount,
-      manualStudyMaterialCount: legacyManualSummary.manualCount,
-      isManualStudyMaterialCount: false,
+      studyMaterialCount: materialSummary.displayCount,
+      manualStudyMaterialCount: materialSummary.manualCount,
+      isManualStudyMaterialCount: materialSummary.isManualCount,
       actualResourceCount,
       hasConfiguredStudyMaterialCounts: false,
       completedLessons: completed,

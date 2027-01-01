@@ -20,7 +20,6 @@ import {
   deleteResource,
   getAllResources,
   getCourses,
-  repairResourceMetadata,
   toErrorMessage,
 } from '../../api/client';
 import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
@@ -235,43 +234,13 @@ export default function AdminResources() {
     return <Pill tone={opt.tone}>{opt.label}</Pill>;
   };
 
-  const [repairing, setRepairing] = useState(false);
-
-  const handleRepairMetadata = async () => {
-    setRepairing(true);
-    try {
-      const report = await repairResourceMetadata({ inspectDrive: false, dryRun: false });
-      const count = (report?.repairedUploads?.length || 0) + (report?.repairedDrive?.length || 0);
-      flash.success(
-        count > 0
-          ? `Repaired file extension / MIME metadata for ${count} resource(s).`
-          : 'All uploaded resource files already have valid extensions and MIME types.'
-      );
-      loadData();
-    } catch (err) {
-      flash.error(toErrorMessage(err, 'Failed to repair resource metadata.'));
-    } finally {
-      setRepairing(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       <PageHeader
         title="Resource Library"
-        description="Manage study materials, Mentor Live Session Contents, Placement Preparation Checklist, and uploaded view-only documents across all LMS courses."
+        description="Manage study materials, Placement Preparation Checklist, documents, and reference guides across all LMS courses."
         actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleRepairMetadata}
-              disabled={repairing || loading}
-              className="inline-flex items-center gap-1.5"
-            >
-              <RefreshCw className={`h-4 w-4 ${repairing ? 'animate-spin' : ''}`} />
-              {repairing ? 'Repairing…' : 'Repair File Metadata'}
-            </Button>
+          <div className="flex items-center gap-2">
             <Button
               variant="outline"
               size="sm"
@@ -389,7 +358,7 @@ export default function AdminResources() {
       {/* Resource Table */}
       <Panel
         title={`All Resources (${filtered.length})`}
-        description="Comprehensive list of view-only study materials and Mentor Live Session files."
+        description="Comprehensive list of downloadable study materials and reference guides."
         bodyClassName="p-0"
       >
         {loading ? (
@@ -522,11 +491,7 @@ export default function AdminResources() {
                       </td>
 
                       <td className="px-4 py-4 whitespace-nowrap">
-                        {res.storageType === 'upload' ? (
-                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-200">
-                            Uploaded {res.fileExtension ? res.fileExtension.toUpperCase() : 'File'}
-                          </span>
-                        ) : res.url ? (
+                        {res.url ? (
                           <a
                             href={res.url}
                             target="_blank"
@@ -534,7 +499,7 @@ export default function AdminResources() {
                             className="inline-flex items-center gap-1 text-xs font-medium text-primary-600 hover:text-primary-800 hover:underline"
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
-                            Admin Source
+                            Open Link
                           </a>
                         ) : (
                           <span className="text-xs text-ink-400">None</span>
