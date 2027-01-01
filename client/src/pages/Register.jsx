@@ -1,5 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import {
+  Award,
+  BookOpen,
+  Bot,
+  Briefcase,
+  CheckCircle2,
+  Code2,
+  GraduationCap,
+  Laptop,
+  MessageSquare,
+  Sparkles,
+  Target,
+  Users,
+  Zap,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
 import { toErrorMessage } from '../api/client.js';
 import './Register.css';
@@ -17,48 +32,209 @@ const JOURNEY_STEPS = [
 ];
 
 const JOURNEY_BOOSTS = [16, 27, 38, 49, 60, 71, 80, 89, 96];
+const FEATURE_ROTATE_MS = 4500;
 
 const FEATURES = [
   {
+    id: 'videos',
     bg: '#55b6f5',
-    icon: '🎓',
+    Icon: GraduationCap,
     title: 'Videos & Materials',
     desc: 'Industry-oriented videos, learning materials & resources',
+    badge: 'Structured Curriculum',
+    heading: 'Master Data & AI with Bite-Sized Video Modules',
+    copy: 'Learn step-by-step with industry-oriented video lessons, downloadable study guides, and structured skill tracks.',
   },
   {
+    id: 'projects',
     bg: '#3ddc9b',
-    icon: '💻',
+    Icon: Laptop,
     title: 'Hands-on Projects',
     desc: 'Hands-on notebooks, real-time projects & practical assignments',
+    badge: 'Real-World Practice',
+    heading: 'Build Production-Ready Notebooks & Real-Time Projects',
+    copy: 'Work through guided Colab notebooks, clean real business datasets, and deploy practical portfolio projects.',
   },
   {
+    id: 'agentic-ai',
     bg: '#b794f6',
-    icon: '🤖',
+    Icon: Bot,
     title: 'Agentic AI Tools',
     desc: 'AI tools, Agentic AI solutions & intelligent automations',
+    badge: 'Next-Gen Workflows',
+    heading: 'Automate Real Tasks with Agentic AI',
+    copy: 'Harness autonomous AI agents, smart prompt templates, and automated research workflows for modern teams.',
   },
   {
+    id: 'job-portals',
     bg: '#fbbf3c',
-    icon: '🌐',
+    Icon: Briefcase,
     title: 'Smart Job Portals',
     desc: 'AI-powered job portals & smart job search engines',
+    badge: 'AI Job Matching',
+    heading: 'Discover High-Match Roles Faster',
+    copy: 'Match your verified skills directly with curated Data Science, Analytics, and AI openings in top companies.',
   },
   {
+    id: 'mentors',
     bg: '#6aa8f8',
-    icon: '👥',
+    Icon: Users,
     title: 'Expert Mentors',
     desc: 'Direct mentor connections & expert guidance',
+    badge: '1:1 Mentor Guidance',
+    heading: 'Direct Access to 10+ Year Industry Leaders',
+    copy: 'Receive actionable code reviews, domain insights, and career feedback directly from experienced mentors.',
   },
   {
+    id: 'placement',
     bg: '#fb8a5c',
-    icon: '🎯',
+    Icon: Target,
     title: 'Placement Support',
     desc: 'Live sessions, interview preparation & placement support',
+    badge: 'Career Readiness',
+    heading: 'Live Sessions & Interview Readiness',
+    copy: 'Prepare with mock interviews, resume checkpoints, and live placement drives tailored to hiring teams.',
   },
 ];
 
+function FeatureSlideVisual({ slideId }) {
+  if (slideId === 'videos') {
+    return (
+      <div className="aa-reg-flow aa-reg-visual">
+        <div className="aa-reg-vis-head">
+          <span className="aa-reg-vis-label">
+            <BookOpen size={13} aria-hidden="true" />
+            Python &amp; AI Module
+          </span>
+          <span className="aa-reg-y aa-reg-vis-val">78%</span>
+        </div>
+        <div className="aa-reg-vis-track" role="progressbar" aria-valuenow={78} aria-valuemin={0} aria-valuemax={100}>
+          <div className="aa-reg-vis-fill aa-reg-vis-fill-sky" style={{ width: '78%' }} />
+        </div>
+        <div className="aa-reg-vis-foot">
+          <span>14 of 18 lessons completed</span>
+          <span className="aa-reg-g">In Progress</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (slideId === 'projects') {
+    return (
+      <div className="aa-reg-flow aa-reg-visual aa-reg-codebox">
+        <div className="aa-reg-vis-head">
+          <span className="aa-reg-vis-label">
+            <Code2 size={13} aria-hidden="true" />
+            churn_model.ipynb
+          </span>
+          <span className="aa-reg-g aa-reg-vis-tag">Executed</span>
+        </div>
+        <pre className="aa-reg-code">
+          <code>
+            {`model.fit(X_train, y_train)\nauc = roc_auc_score(y_test, preds)\n# Validation AUC: 0.94`}
+          </code>
+        </pre>
+      </div>
+    );
+  }
+
+  if (slideId === 'agentic-ai') {
+    return (
+      <div className="aa-reg-flow aa-reg-visual">
+        <div className="aa-reg-flow-nodes">
+          <u>Data Input</u>
+          <span aria-hidden="true">→</span>
+          <u>
+            <span className="aa-reg-y">AI Agent</span>
+          </u>
+          <span aria-hidden="true">→</span>
+          <u>
+            <span className="aa-reg-g">Insights</span>
+          </u>
+        </div>
+        <div className="aa-reg-vis-foot">
+          <span className="aa-reg-vis-label">
+            <Zap size={12} aria-hidden="true" />
+            Auto-summarizing KPI reports
+          </span>
+          <span className="aa-reg-g">Live</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (slideId === 'job-portals') {
+    return (
+      <div className="aa-reg-flow aa-reg-visual">
+        <div className="aa-reg-vis-head">
+          <div>
+            <div className="aa-reg-vis-title">Data &amp; AI Analyst</div>
+            <div className="aa-reg-vis-sub">Bengaluru · Hybrid · ₹12–18 LPA</div>
+          </div>
+          <span className="aa-reg-match-badge">96% Match</span>
+        </div>
+        <div className="aa-reg-vis-foot">
+          <span className="aa-reg-vis-label">
+            <Sparkles size={12} aria-hidden="true" />
+            Python · SQL · Power BI
+          </span>
+          <span className="aa-reg-g">Apply Ready</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (slideId === 'mentors') {
+    return (
+      <div className="aa-reg-flow aa-reg-visual">
+        <div className="aa-reg-vis-head">
+          <span className="aa-reg-vis-label">
+            <MessageSquare size={13} aria-hidden="true" />
+            Lead Mentor · 11+ Yrs
+          </span>
+          <span className="aa-reg-g">● Online</span>
+        </div>
+        <div className="aa-reg-chat-bubble">
+          &ldquo;Great feature engineering! Let&apos;s tune the threshold before your mock review.&rdquo;
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="aa-reg-flow aa-reg-visual">
+      <div className="aa-reg-vis-head">
+        <span className="aa-reg-vis-label">
+          <Award size={13} aria-hidden="true" />
+          Interview Readiness Score
+        </span>
+        <span className="aa-reg-y aa-reg-vis-val">92/100</span>
+      </div>
+      <div className="aa-reg-vis-track" role="progressbar" aria-valuenow={92} aria-valuemin={0} aria-valuemax={100}>
+        <div className="aa-reg-vis-fill aa-reg-vis-fill-gold" style={{ width: '92%' }} />
+      </div>
+      <div className="aa-reg-vis-foot">
+        <span className="aa-reg-vis-label">
+          <CheckCircle2 size={12} aria-hidden="true" />
+          Resume &amp; Mock Verified
+        </span>
+        <span className="aa-reg-g">Placement Ready</span>
+      </div>
+    </div>
+  );
+}
+
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_ALLOWED_PATTERN = /^[+]?[\d\s()-]+$/;
+const OFFICIAL_FULL_LOGO_SRC = `${import.meta.env.BASE_URL}logos/analytics-avenue-full.png`;
+
+const WORK_STATUS_OPTIONS = [
+  { value: 'Student', label: 'Student', hint: 'Currently pursuing college or university studies' },
+  { value: 'Working', label: 'Working', hint: 'Currently employed in an organization' },
+  { value: 'Professional', label: 'Professional', hint: 'Experienced industry or domain practitioner' },
+  { value: 'Unemployed', label: 'Unemployed', hint: 'Actively looking for career opportunities' },
+  { value: 'Career Gap', label: 'Career Gap', hint: 'Returning after a break or transition period' },
+];
 
 function sanitizeRedirect(raw) {
   return typeof raw === 'string' && raw.startsWith('/') && !raw.startsWith('//') && !/^\/\\/.test(raw)
@@ -114,12 +290,25 @@ export default function Register() {
   const stepsContainerRef = useRef(null);
   const trackRef = useRef(null);
 
+  // Feature Preview Slides state (cycles through all 6 feature cards every 4.5s)
+  const [activeFeature, setActiveFeature] = useState(0);
+  const [featurePaused, setFeaturePaused] = useState(false);
+  const [featureLocked, setFeatureLocked] = useState(false);
+  const featureRemainingMsRef = useRef(FEATURE_ROTATE_MS);
+  const featureCycleStartRef = useRef(Date.now());
+
   // Registration form state
   const [form, setForm] = useState({
     firstName: '',
     lastName: '',
     email: '',
     phone: '',
+    workStatus: '',
+    collegeName: '',
+    department: '',
+    yearOfStudy: '',
+    organizationName: '',
+    designation: '',
     password: '',
     confirmPassword: '',
   });
@@ -128,6 +317,13 @@ export default function Register() {
   const [submitting, setSubmitting] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+
+  // Searchable Work Status dropdown state
+  const [workStatusOpen, setWorkStatusOpen] = useState(false);
+  const [workStatusSearch, setWorkStatusSearch] = useState('');
+  const [workStatusHighlight, setWorkStatusHighlight] = useState(0);
+  const workStatusDropdownRef = useRef(null);
+  const workStatusSearchRef = useRef(null);
 
   const requestedRedirect = params.get('redirect') || params.get('next') || '';
   const fromLocation = location.state?.from
@@ -153,6 +349,20 @@ export default function Register() {
     return () => clearInterval(timer);
   }, [isPlaying]);
 
+  useEffect(() => {
+    if (featurePaused || featureLocked) return undefined;
+    featureCycleStartRef.current = Date.now();
+    const timer = setTimeout(() => {
+      featureRemainingMsRef.current = FEATURE_ROTATE_MS;
+      setActiveFeature((prev) => (prev + 1) % FEATURES.length);
+    }, featureRemainingMsRef.current);
+    return () => {
+      clearTimeout(timer);
+      const elapsed = Date.now() - featureCycleStartRef.current;
+      featureRemainingMsRef.current = Math.max(200, featureRemainingMsRef.current - elapsed);
+    };
+  }, [activeFeature, featurePaused, featureLocked]);
+
   useLayoutEffect(() => {
     updateTrackOffset();
   }, [updateTrackOffset]);
@@ -169,6 +379,24 @@ export default function Register() {
       observer?.disconnect();
     };
   }, [updateTrackOffset]);
+
+  useEffect(() => {
+    if (!workStatusOpen) return undefined;
+    const handleOutside = (event) => {
+      if (workStatusDropdownRef.current && !workStatusDropdownRef.current.contains(event.target)) {
+        setWorkStatusOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    requestAnimationFrame(() => workStatusSearchRef.current?.focus());
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [workStatusOpen]);
+
+  const filteredWorkStatuses = WORK_STATUS_OPTIONS.filter((opt) => {
+    const q = workStatusSearch.trim().toLowerCase();
+    if (!q) return true;
+    return opt.label.toLowerCase().includes(q) || opt.hint.toLowerCase().includes(q);
+  });
 
   if (isAuthenticated) {
     if (student?.role === 'admin' && !safeRedirect) return <Navigate to="/admin" replace />;
@@ -188,6 +416,36 @@ export default function Register() {
       }
       return next;
     });
+    if (submitError) setSubmitError('');
+  };
+
+  const handleSelectWorkStatus = (statusValue) => {
+    setForm((prev) => ({
+      ...prev,
+      workStatus: statusValue,
+      ...(statusValue === 'Student'
+        ? { organizationName: '', designation: '' }
+        : statusValue === 'Working' || statusValue === 'Professional'
+        ? { collegeName: '', department: '', yearOfStudy: '' }
+        : {
+            collegeName: '',
+            department: '',
+            yearOfStudy: '',
+            organizationName: '',
+            designation: '',
+          }),
+    }));
+    setErrors((prev) => ({
+      ...prev,
+      workStatus: undefined,
+      collegeName: undefined,
+      department: undefined,
+      yearOfStudy: undefined,
+      organizationName: undefined,
+      designation: undefined,
+    }));
+    setWorkStatusOpen(false);
+    setWorkStatusSearch('');
     if (submitError) setSubmitError('');
   };
 
@@ -219,6 +477,17 @@ export default function Register() {
       }
     }
 
+    if (!form.workStatus) {
+      next.workStatus = 'Please select your work status';
+    } else if (form.workStatus === 'Student') {
+      if (!form.collegeName.trim()) next.collegeName = 'College name is required';
+      if (!form.department.trim()) next.department = 'Department is required';
+      if (!form.yearOfStudy.trim()) next.yearOfStudy = 'Year of study is required';
+    } else if (form.workStatus === 'Working' || form.workStatus === 'Professional') {
+      if (!form.organizationName.trim()) next.organizationName = 'Organization name is required';
+      if (!form.designation.trim()) next.designation = 'Designation is required';
+    }
+
     if (!form.password) next.password = 'Password is required';
     else if (form.password.length < 8) next.password = 'Password must be at least 8 characters';
 
@@ -238,7 +507,21 @@ export default function Register() {
 
     setSubmitting(true);
     try {
-      await signUp(form);
+      const payload = {
+        ...form,
+        collegeName: form.workStatus === 'Student' ? form.collegeName.trim() : '',
+        department: form.workStatus === 'Student' ? form.department.trim() : '',
+        yearOfStudy: form.workStatus === 'Student' ? form.yearOfStudy.trim() : '',
+        organizationName:
+          form.workStatus === 'Working' || form.workStatus === 'Professional'
+            ? form.organizationName.trim()
+            : '',
+        designation:
+          form.workStatus === 'Working' || form.workStatus === 'Professional'
+            ? form.designation.trim()
+            : '',
+      };
+      await signUp(payload);
       navigate(safeRedirect || '/courses', { replace: true });
     } catch (err) {
       const fieldErrors = err?.response?.data?.errors;
@@ -254,19 +537,25 @@ export default function Register() {
   const passwordLen = form.password.length;
   const strengthWidth = `${Math.min(passwordLen / 12, 1) * 100}%`;
   const strengthBg = passwordLen < 8 ? '#f59e0b' : '#10b981';
-  const topProgressWidth = `${((step + 1) / JOURNEY_STEPS.length) * 100}%`;
+  const currentFeature = FEATURES[activeFeature] || FEATURES[0];
+
+  const handleFeatureCardClick = (idx) => {
+    featureRemainingMsRef.current = FEATURE_ROTATE_MS;
+    setActiveFeature(idx);
+    setFeatureLocked(true);
+  };
 
   return (
     <div className="aa-reg-page">
       <aside className="aa-reg-aside">
         <div className="aa-reg-row">
-          <div className="aa-reg-logo">
-            <i aria-hidden="true">≋</i>
-            <div>
-              Analytics <b className="aa-reg-bl">Avenue</b>
-              <small>Building Smarter Teams with AI and L&amp;D</small>
-            </div>
-          </div>
+          <Link to="/" className="aa-reg-logo" aria-label="Analytics Avenue — Home">
+            <img
+              src={OFFICIAL_FULL_LOGO_SRC}
+              alt="Analytics Avenue — Building Smarter Teams with AI and L&D"
+              className="aa-reg-logo-img"
+            />
+          </Link>
           <div className="aa-reg-pill">
             <span className="aa-reg-g">●</span> Live • 2,400+ Active Learners
           </div>
@@ -286,42 +575,50 @@ export default function Register() {
           expert mentors, placement connects and live sessions.
         </p>
 
-        <div className="aa-reg-grid">
-          {FEATURES.map((item) => (
-            <div className="aa-reg-c" key={item.title}>
-              <i style={{ background: item.bg }} aria-hidden="true">
-                {item.icon}
-              </i>
-              <div>
-                <b>{item.title}</b>
-                <span>{item.desc}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        <div className="aa-reg-box aa-reg-ai">
-          <i className="aa-reg-top" style={{ width: topProgressWidth }} aria-hidden="true" />
-          <div>
-            <small className="aa-reg-t">Next-Gen Workflows</small>
-            <h3>Automate Real Tasks with Agentic AI</h3>
-            <p>
-              Harness autonomous AI agents, smart prompt templates, and automated research workflows
-              for modern teams.
-            </p>
+        <div
+          onMouseEnter={() => setFeaturePaused(true)}
+          onMouseLeave={() => setFeaturePaused(false)}
+        >
+          <div className="aa-reg-grid" role="tablist" aria-label="LMS Platform Features">
+            {FEATURES.map((item, idx) => {
+              const Icon = item.Icon;
+              const isActive = idx === activeFeature;
+              return (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  key={item.id}
+                  onClick={() => handleFeatureCardClick(idx)}
+                  className={`aa-reg-c ${isActive ? 'is-active' : ''}`}
+                >
+                  <i style={{ background: item.bg }} aria-hidden="true">
+                    <Icon size={15} strokeWidth={2.2} />
+                  </i>
+                  <div>
+                    <b>{item.title}</b>
+                    <span>{item.desc}</span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
-          <div className="aa-reg-flow">
-            <u>Data Input</u>→
-            <u>
-              <span className="aa-reg-y">AI Agent</span>
-            </u>
-            →
-            <u>
-              <span className="aa-reg-g">Insights</span>
-            </u>
-            <div className="aa-reg-row">
-              <span>⚡ Auto-summarizing KPI reports</span>
-              <span className="aa-reg-g">Live</span>
+
+          <div className="aa-reg-box aa-reg-ai" role="tabpanel" aria-label={currentFeature.title}>
+            <i
+              key={`bar-${activeFeature}-${featureLocked ? 'locked' : 'auto'}`}
+              className={`aa-reg-top ${featureLocked ? 'is-locked' : 'is-animating'} ${
+                featurePaused ? 'is-paused' : ''
+              }`}
+              aria-hidden="true"
+            />
+            <div key={currentFeature.id} className="aa-reg-slide">
+              <div className="aa-reg-slide-copy">
+                <small className="aa-reg-t">{currentFeature.badge}</small>
+                <h3>{currentFeature.heading}</h3>
+                <p>{currentFeature.copy}</p>
+              </div>
+              <FeatureSlideVisual slideId={currentFeature.id} />
             </div>
           </div>
         </div>
@@ -385,9 +682,18 @@ export default function Register() {
       </aside>
 
       <main className="aa-reg-main">
-        <Link className="aa-reg-back" to="/">
-          ← &nbsp;Back to home
-        </Link>
+        <div className="aa-reg-main-top">
+          <Link to="/" className="aa-reg-main-brand" aria-label="Analytics Avenue — Home">
+            <img
+              src={OFFICIAL_FULL_LOGO_SRC}
+              alt="Analytics Avenue — Building Smarter Teams with AI and L&D"
+              className="aa-reg-main-logo"
+            />
+          </Link>
+          <Link className="aa-reg-back" to="/">
+            ← &nbsp;Back to home
+          </Link>
+        </div>
 
         <form className="aa-reg-form" onSubmit={onSubmit} noValidate>
           <h2>Create your account</h2>
@@ -515,6 +821,262 @@ export default function Register() {
             {errors.phone && <p className="aa-reg-err">{errors.phone}</p>}
           </div>
           <p className="aa-reg-hint">So our team can reach you about your enrolment.</p>
+
+          {/* Searchable Work Status Dropdown */}
+          <div className="aa-reg-f" ref={workStatusDropdownRef}>
+            <label htmlFor="reg-workStatus-btn">Work Status</label>
+            <div className="aa-reg-select-wrap">
+              <button
+                id="reg-workStatus-btn"
+                type="button"
+                aria-haspopup="listbox"
+                aria-expanded={workStatusOpen}
+                aria-invalid={Boolean(errors.workStatus)}
+                onClick={() => {
+                  setWorkStatusOpen((prev) => !prev);
+                  setWorkStatusHighlight(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setWorkStatusOpen(true);
+                  } else if (e.key === 'Escape') {
+                    setWorkStatusOpen(false);
+                  }
+                }}
+                className={`aa-reg-select-trigger ${errors.workStatus ? 'is-error' : ''} ${
+                  form.workStatus ? 'has-value' : ''
+                }`}
+              >
+                <span className="aa-reg-select-left">
+                  <svg
+                    width="17"
+                    height="17"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <rect x="2" y="7" width="20" height="14" rx="2" />
+                    <path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16" />
+                  </svg>
+                  <span className="aa-reg-select-text">
+                    {form.workStatus || 'Select work status (Student, Working, Professional...)'}
+                  </span>
+                </span>
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className={`aa-reg-select-chevron ${workStatusOpen ? 'is-open' : ''}`}
+                  aria-hidden="true"
+                >
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+
+              {workStatusOpen && (
+                <div className="aa-reg-dropdown" role="dialog" aria-label="Search work status">
+                  <div className="aa-reg-dropdown-search">
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="11" cy="11" r="8" />
+                      <path d="m21 21-4.3-4.3" />
+                    </svg>
+                    <input
+                      ref={workStatusSearchRef}
+                      type="text"
+                      value={workStatusSearch}
+                      onChange={(e) => {
+                        setWorkStatusSearch(e.target.value);
+                        setWorkStatusHighlight(0);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setWorkStatusHighlight((i) =>
+                            Math.min(Math.max(0, filteredWorkStatuses.length - 1), i + 1)
+                          );
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setWorkStatusHighlight((i) => Math.max(0, i - 1));
+                        } else if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const picked = filteredWorkStatuses[workStatusHighlight];
+                          if (picked) handleSelectWorkStatus(picked.value);
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setWorkStatusOpen(false);
+                        }
+                      }}
+                      placeholder="Search status..."
+                      aria-label="Search work status options"
+                    />
+                    {workStatusSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setWorkStatusSearch('')}
+                        aria-label="Clear search"
+                        className="aa-reg-dropdown-clear"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+
+                  <ul role="listbox" aria-label="Work Status options" className="aa-reg-dropdown-list">
+                    {filteredWorkStatuses.length === 0 ? (
+                      <li className="aa-reg-dropdown-empty">No matching status</li>
+                    ) : (
+                      filteredWorkStatuses.map((opt, idx) => {
+                        const selected = form.workStatus === opt.value;
+                        const active = idx === workStatusHighlight;
+                        return (
+                          <li key={opt.value} role="option" aria-selected={selected}>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectWorkStatus(opt.value)}
+                              onMouseEnter={() => setWorkStatusHighlight(idx)}
+                              className={`aa-reg-dropdown-item ${selected ? 'is-selected' : ''} ${
+                                active ? 'is-active' : ''
+                              }`}
+                            >
+                              <div>
+                                <div className="aa-reg-dropdown-title">{opt.label}</div>
+                                <div className="aa-reg-dropdown-hint">{opt.hint}</div>
+                              </div>
+                              {selected && (
+                                <span className="aa-reg-dropdown-check" aria-hidden="true">
+                                  ✓
+                                </span>
+                              )}
+                            </button>
+                          </li>
+                        );
+                      })
+                    )}
+                  </ul>
+                </div>
+              )}
+            </div>
+            {errors.workStatus && <p className="aa-reg-err">{errors.workStatus}</p>}
+          </div>
+
+          {/* Conditional Fields: Student */}
+          {form.workStatus === 'Student' && (
+            <div className="aa-reg-conditional">
+              <div className="aa-reg-f">
+                <label htmlFor="reg-collegeName">College Name</label>
+                <div className={`aa-reg-in ${errors.collegeName ? 'is-error' : ''}`}>
+                  <input
+                    id="reg-collegeName"
+                    name="collegeName"
+                    type="text"
+                    placeholder="Enter your college or university name"
+                    value={form.collegeName}
+                    onChange={handleFieldChange('collegeName')}
+                    aria-invalid={Boolean(errors.collegeName)}
+                    required
+                  />
+                </div>
+                {errors.collegeName && <p className="aa-reg-err">{errors.collegeName}</p>}
+              </div>
+
+              <div className="aa-reg-two">
+                <div className="aa-reg-f">
+                  <label htmlFor="reg-department">Department</label>
+                  <div className={`aa-reg-in ${errors.department ? 'is-error' : ''}`}>
+                    <input
+                      id="reg-department"
+                      name="department"
+                      type="text"
+                      placeholder="e.g. CSE, IT, Commerce"
+                      value={form.department}
+                      onChange={handleFieldChange('department')}
+                      aria-invalid={Boolean(errors.department)}
+                      required
+                    />
+                  </div>
+                  {errors.department && <p className="aa-reg-err">{errors.department}</p>}
+                </div>
+
+                <div className="aa-reg-f">
+                  <label htmlFor="reg-yearOfStudy">Year of Study</label>
+                  <div className={`aa-reg-in ${errors.yearOfStudy ? 'is-error' : ''}`}>
+                    <input
+                      id="reg-yearOfStudy"
+                      name="yearOfStudy"
+                      type="text"
+                      placeholder="e.g. 3rd Year / Final Year"
+                      value={form.yearOfStudy}
+                      onChange={handleFieldChange('yearOfStudy')}
+                      aria-invalid={Boolean(errors.yearOfStudy)}
+                      required
+                    />
+                  </div>
+                  {errors.yearOfStudy && <p className="aa-reg-err">{errors.yearOfStudy}</p>}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Conditional Fields: Working or Professional */}
+          {(form.workStatus === 'Working' || form.workStatus === 'Professional') && (
+            <div className="aa-reg-conditional">
+              <div className="aa-reg-two">
+                <div className="aa-reg-f">
+                  <label htmlFor="reg-organizationName">Organization Name</label>
+                  <div className={`aa-reg-in ${errors.organizationName ? 'is-error' : ''}`}>
+                    <input
+                      id="reg-organizationName"
+                      name="organizationName"
+                      type="text"
+                      placeholder="Enter company or organization"
+                      value={form.organizationName}
+                      onChange={handleFieldChange('organizationName')}
+                      aria-invalid={Boolean(errors.organizationName)}
+                      required
+                    />
+                  </div>
+                  {errors.organizationName && <p className="aa-reg-err">{errors.organizationName}</p>}
+                </div>
+
+                <div className="aa-reg-f">
+                  <label htmlFor="reg-designation">Designation</label>
+                  <div className={`aa-reg-in ${errors.designation ? 'is-error' : ''}`}>
+                    <input
+                      id="reg-designation"
+                      name="designation"
+                      type="text"
+                      placeholder="e.g. Data Analyst, Engineer"
+                      value={form.designation}
+                      onChange={handleFieldChange('designation')}
+                      aria-invalid={Boolean(errors.designation)}
+                      required
+                    />
+                  </div>
+                  {errors.designation && <p className="aa-reg-err">{errors.designation}</p>}
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="aa-reg-f">
             <label htmlFor="reg-password">

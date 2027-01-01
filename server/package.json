@@ -20,9 +20,11 @@
     "drive:link": "node src/scripts/driveLink.js",
     "drive:import": "node src/scripts/driveImport.js",
     "restore:courses": "node src/scripts/restoreCourses.js",
+    "update:courses": "node src/scripts/updateCourseCatalogContent.js",
     "delete:course": "node src/scripts/deleteCourse.js",
     "backup:resources": "node src/scripts/backupResources.js",
-    "test:resources": "node --test tests/courseResourceTopics.test.js"
+    "test:resources": "node --test tests/courseResourceTopics.test.js",
+    "test:coupons": "node --test tests/newYearCoupon.test.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

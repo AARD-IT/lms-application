@@ -41,12 +41,34 @@ function parseEligibleEmails(input) {
 
 function decorateCoupon(doc) {
   const json = typeof doc.toJSON === 'function' ? doc.toJSON() : { ...doc };
-  json.computedStatus = couponService.computeCouponStatus(doc);
+  const now = new Date();
+  json.computedStatus = couponService.computeCouponStatus(doc, now);
   json.isPriceConfigured =
     !(json.pricingMode === 'fixed_price' && json.fixedFinalPrice == null) &&
     !(json.pricingMode === 'access_grant' && json.couponTier === 'full_lms' && json.externalPaymentAmount == null);
   json.redemptionCount = Array.isArray(json.redemptions) ? json.redemptions.length : json.usedCount || 0;
+  const activeResCount = couponService.getActiveReservations(doc, now).length;
+  json.activeReservations = activeResCount;
+  json.spotsLeft =
+    json.maxUses != null ? Math.max(0, Number(json.maxUses) - (Number(json.usedCount || 0) + activeResCount)) : null;
   return json;
+}
+
+/**
+ * GET /api/coupons/offer/:code
+ * Public server-time offer summary (banner state, spots left, DB price & countdown).
+ */
+async function getOfferStatus(req, res, next) {
+  try {
+    const code = String(req.params.code || couponService.NEWYEAR_COUPON_CODE).replace(/\s+/g, '').toUpperCase();
+    if (code === couponService.NEWYEAR_COUPON_CODE) {
+      await couponService.ensureNewYearCoupon();
+    }
+    const summary = await couponService.getOfferSummary(code);
+    res.json(summary);
+  } catch (err) {
+    next(err);
+  }
 }
 
 /**
@@ -86,6 +108,17 @@ async function validateCoupon(req, res, next) {
       resolvedPkgIdentifier = pkg.identifier;
     }
 
+    let existingPendingEnrollmentId = null;
+    if (req.user?._id && !courseId && resolvedPkgIdentifier) {
+      const pendingEnr = await Enrollment.findOne({
+        studentId: req.user._id,
+        courseId: null,
+        packageIdentifier: resolvedPkgIdentifier,
+        status: 'pending',
+      }).select('_id');
+      existingPendingEnrollmentId = pendingEnr?._id || null;
+    }
+
     const result = await couponService.validateAndCalculateDiscount({
       code,
       baseAmount,
@@ -93,6 +126,7 @@ async function validateCoupon(req, res, next) {
       packageIdentifier: resolvedPkgIdentifier,
       courseId,
       user: req.user || null,
+      enrollmentId: existingPendingEnrollmentId,
     });
 
     const isAccessCode = result.pricingMode === 'access_grant' || Boolean(result.coupon?.isAccessCoupon);
@@ -127,7 +161,12 @@ async function validateCoupon(req, res, next) {
           .then(() => syncStudentSignupToSheets(req.user).catch(() => {}))
           .catch(() => {});
       }
-      return res.status(400).json({ error: err.message, code: err.code || 'INVALID_COUPON' });
+      return res.status(400).json({
+        error: err.message,
+        code: err.code || 'INVALID_COUPON',
+        offerEnded: Boolean(err.offerEnded),
+        reasonKind: err.reasonKind || null,
+      });
     }
     next(err);
   }
@@ -207,7 +246,12 @@ async function activateWithCoupon(req, res, next) {
     res.json(result);
   } catch (err) {
     if (err.status === 400) {
-      return res.status(400).json({ error: err.message, code: err.code || 'INVALID_COUPON' });
+      return res.status(400).json({
+        error: err.message,
+        code: err.code || 'INVALID_COUPON',
+        offerEnded: Boolean(err.offerEnded),
+        reasonKind: err.reasonKind || null,
+      });
     }
     next(err);
   }
@@ -548,10 +592,15 @@ async function createCoupon(req, res, next) {
       return res.status(409).json({ error: `Coupon "${payload.code}" already exists` });
     }
 
-    const created = await Coupon.create({
+    const docData = {
       ...payload,
       createdBy: req.user._id,
-    });
+    };
+    if (docData.active) {
+      couponService.applyAdminActivationTiming(docData, true, { now: new Date() });
+    }
+
+    const created = await Coupon.create(docData);
     const coupon = await Coupon.findById(created._id)
       .populate('courseIds', 'title slug price')
       .populate('grantCourseIds', 'title slug price')
@@ -615,7 +664,15 @@ async function updateCoupon(req, res, next) {
       const tierCourses = await packageService.resolveCoursesForCouponTier(rest.couponTier);
       rest.grantCourseIds = tierCourses.map((c) => c._id);
     }
+    if (coupon.firstActivatedAt && Number(coupon.activationDurationHours) > 0) {
+      // Preserve the original first-activation window across off/on edits unless explicitly reset
+      if (!rest.startsAt && coupon.startsAt) rest.startsAt = coupon.startsAt;
+      if (!rest.expiresAt && coupon.expiresAt) rest.expiresAt = coupon.expiresAt;
+    }
     Object.assign(coupon, rest);
+    if (coupon.active) {
+      couponService.applyAdminActivationTiming(coupon, true, { now: new Date() });
+    }
     coupon.updatedBy = req.user._id;
 
     await coupon.save();
@@ -667,6 +724,9 @@ async function toggleCoupon(req, res, next) {
       }
     }
     coupon.active = desiredActive;
+    if (desiredActive) {
+      couponService.applyAdminActivationTiming(coupon, true, { now: new Date() });
+    }
     coupon.updatedBy = req.user._id;
     await coupon.save();
 
@@ -1390,6 +1450,7 @@ async function assignCouponToExternalPayment(req, res, next) {
 }
 
 module.exports = {
+  getOfferStatus,
   validateCoupon,
   activateWithCoupon,
   getEligibleCoupons,

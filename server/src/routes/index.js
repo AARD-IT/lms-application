@@ -74,6 +74,7 @@ router.get('/packages', packageController.listPackages);
 router.get('/packages/:id', packageController.getPackage);
 
 // --- coupons ---
+router.get('/coupons/offer/:code', couponController.getOfferStatus);
 router.post('/coupons/validate', optionalAuth, couponController.validateCoupon);
 router.post('/coupons/activate', requireAuth, couponController.activateWithCoupon);
 router.get('/coupons/eligible', requireAuth, couponController.getEligibleCoupons);
@@ -268,6 +269,11 @@ router.post(
 );
 router.post('/resources/:id/colab', requireAuth, resourceController.launchResourceColab);
 router.post('/resources/:id/files/:fileUuid/colab', requireAuth, resourceController.launchResourceColab);
+router.patch(
+  '/resources/:id/checklist-progress',
+  requireAuth,
+  resourceController.togglePlacementChecklistProgress
+);
 router.get(
   '/resources/:id/files/:fileUuid/content',
   resourceController.requireResourceStreamAuth,
@@ -413,6 +419,7 @@ router.get('/payments/my-summary', requireAuth, paymentController.getMyPaymentSu
 router.post('/payments/razorpay/order', requireAuth, paymentController.createRazorpayOrder);
 router.post('/payments/razorpay/verify', requireAuth, paymentController.verifyRazorpayPayment);
 router.post('/payments/razorpay/failed', requireAuth, paymentController.reportRazorpayFailure);
+router.post('/payments/razorpay/abandon', requireAuth, paymentController.abandonRazorpayOrder);
 // Public: authenticated by the X-Razorpay-Signature HMAC over the raw body.
 router.post('/payments/webhook/razorpay', paymentController.razorpayWebhook);
 // External cron hook authenticated by CRON_SECRET / settings cronSecret.

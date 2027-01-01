@@ -7,6 +7,7 @@ const Enrollment = require('../models/Enrollment');
 const User = require('../models/User');
 const UserEntitlement = require('../models/UserEntitlement');
 const settingsService = require('./settingsService');
+const razorpay = require('./razorpayService');
 const packageService = require('./packageService');
 const couponService = require('./couponService');
 const entitlementService = require('./entitlementService');
@@ -550,139 +551,346 @@ async function grantPackageAccess(student, pkgOrIdentifier, { by, enrollment, so
  *
  * Returns { enrollment, granted }.
  */
-async function markPaymentSuccessful(enrollment, { reference = '', by, note = '', paymentSource = '' } = {}) {
-  const { course, student } = await loadParties(enrollment);
-  const wasSuccessful = enrollment.status === 'completed';
+async function waitForSettledEnrollment(enrollmentId) {
+  for (let i = 0; i < 12; i += 1) {
+    const latest = await Enrollment.findById(enrollmentId);
+    if (!latest || !latest.settlementInProgress) return latest;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  return Enrollment.findById(enrollmentId);
+}
 
-  if (!wasSuccessful) {
-    const now = new Date();
-    enrollment.status = 'completed';
-    enrollment.paidAmount = Math.max(Number(enrollment.paidAmount || 0), Number(enrollment.amount || 0));
-    if (!enrollment.paymentSource) {
-      if (Number(enrollment.amount || 0) <= 0 || enrollment.method === 'free') {
-        enrollment.paymentSource = 'free_or_coupon';
-      } else if (paymentSource) {
-        enrollment.paymentSource = paymentSource;
-      } else if (by) {
-        enrollment.paymentSource = 'manual_admin';
-      } else if (enrollment.gateway === 'razorpay') {
-        enrollment.paymentSource = 'lms_razorpay';
-      } else {
-        enrollment.paymentSource = 'manual_admin';
+function buildAlreadySettledResult(enrollment) {
+  if (enrollment.adminReviewRequired && enrollment.adminReviewStatus === 'auto_refunded') {
+    return {
+      enrollment,
+      granted: false,
+      alreadyProcessed: true,
+      reservationLost: true,
+      refundInitiated: true,
+      refundReference: enrollment.refundReference || '',
+      flaggedForAdmin: true,
+      adminReviewStatus: 'auto_refunded',
+      message: `The ${enrollment.couponCode || 'offer'} reservation expired before payment finished. A full refund of ${rupees(
+        enrollment.amount
+      )} has already been initiated${
+        enrollment.refundReference ? ` (Refund ID: ${enrollment.refundReference})` : ''
+      } and typically settles within 5–7 business days. You can complete enrolment anytime at the full price.`,
+    };
+  }
+  if (enrollment.adminReviewRequired && enrollment.adminReviewStatus === 'pending_refund') {
+    return {
+      enrollment,
+      granted: false,
+      alreadyProcessed: true,
+      reservationLost: true,
+      refundInitiated: false,
+      refundReference: '',
+      flaggedForAdmin: true,
+      adminReviewStatus: 'pending_refund',
+      message: `The ${enrollment.couponCode || 'offer'} reservation expired before payment finished. Your payment (${
+        enrollment.reference || enrollment.transactionId
+      }) is flagged for priority admin review and full refund. Our team will update you once the refund is processed, or you can enrol anytime at the full price.`,
+    };
+  }
+  return {
+    enrollment,
+    granted: enrollment.status === 'completed',
+    alreadyProcessed: true,
+  };
+}
+
+/**
+ * Marks a payment successful and, per Settings, enrols the learner.
+ * Handles idempotency across verify + webhook and recovers cleanly (auto-refund or admin flag)
+ * if a late payment completes after a limited-offer reservation expired.
+ */
+async function markPaymentSuccessful(
+  enrollment,
+  { reference = '', by, note = '', paymentSource = '', paymentId = '', now = new Date(), razorpayClient = razorpay } = {}
+) {
+  const effectiveRef = String(paymentId || reference || '').trim();
+  const ts = now instanceof Date ? now : new Date(now);
+
+  // Fast idempotency check before acquiring settlement lock
+  if (
+    enrollment.status === 'completed' ||
+    enrollment.adminReviewStatus === 'auto_refunded' ||
+    enrollment.adminReviewStatus === 'pending_refund' ||
+    (effectiveRef && Array.isArray(enrollment.settledPaymentIds) && enrollment.settledPaymentIds.includes(effectiveRef))
+  ) {
+    if (enrollment.status === 'completed') {
+      return { enrollment, granted: true, alreadyProcessed: true };
+    }
+    return buildAlreadySettledResult(enrollment);
+  }
+
+  // Atomic settlement lock prevents duplicate verify + webhook calls from racing
+  const claimed = await Enrollment.findOneAndUpdate(
+    {
+      _id: enrollment._id,
+      status: { $nin: ['completed', 'refunded'] },
+      adminReviewStatus: { $in: ['', null] },
+      settlementInProgress: { $ne: true },
+      ...(effectiveRef ? { settledPaymentIds: { $ne: effectiveRef } } : {}),
+    },
+    { $set: { settlementInProgress: true } },
+    { new: true }
+  );
+
+  if (!claimed) {
+    const latest = await waitForSettledEnrollment(enrollment._id);
+    if (latest) return buildAlreadySettledResult(latest);
+    return { enrollment, granted: false, alreadyProcessed: true };
+  }
+
+  const target = claimed;
+  const { course, student } = await loadParties(target);
+
+  try {
+    // Redeem reserved or available coupon BEFORE granting access / marking completed
+    if (target.couponCode && !target.couponRedeemed) {
+      const redeemResult = await couponService.redeemCouponForEnrollment({
+        couponCode: target.couponCode,
+        enrollment: target,
+        user: student,
+        paymentId: effectiveRef,
+        now: ts,
+      });
+
+      if (!redeemResult?.redeemed) {
+        const { payments } = await settingsService.get();
+        let refundRes = null;
+        if (effectiveRef && payments && razorpayClient?.isReady?.(payments) && typeof razorpayClient.refundPayment === 'function') {
+          try {
+            refundRes = await razorpayClient.refundPayment(payments, effectiveRef, {
+              amountRupees: target.amount,
+              notes: {
+                reason: 'Offer reservation expired before payment completed',
+                transactionId: target.transactionId,
+                couponCode: target.couponCode,
+              },
+            });
+          } catch (refundErr) {
+            console.error('[payments] automatic late-payment refund failed:', refundErr?.message || refundErr);
+          }
+        }
+
+        const refundInitiated = Boolean(refundRes);
+        const refundId = refundRes?.id || refundRes?.refundId || '';
+        const paidAmt = Number(target.amount || 0);
+        const itemTitle = course?.title || target.packageName || 'Full LMS Package';
+        const buyerMessage = refundInitiated
+          ? `The ${target.couponCode} offer ended after your checkout hold expired, so the discounted seat could not be locked. We automatically initiated a full refund of ${rupees(
+              paidAmt
+            )}${refundId ? ` (Refund ID: ${refundId})` : ''}, which typically settles within 5–7 business days. You can enrol anytime at the full price.`
+          : `The ${target.couponCode} offer ended after your checkout hold expired, so the discounted seat could not be locked. Your payment (${
+              effectiveRef || target.transactionId
+            }) of ${rupees(paidAmt)} has been flagged for priority admin review and full refund — our team will notify you once processed. You can enrol anytime at the full price.`;
+
+        target.status = refundInitiated ? 'refunded' : 'failed';
+        target.paidAmount = paidAmt;
+        if (effectiveRef) target.reference = effectiveRef.slice(0, 120);
+        if (effectiveRef && !target.settledPaymentIds.includes(effectiveRef)) {
+          target.settledPaymentIds.push(effectiveRef);
+        }
+        target.refundAmount = refundInitiated ? paidAmt : 0;
+        target.refundedAt = refundInitiated ? ts : null;
+        target.refundReference = refundId;
+        target.adminReviewRequired = true;
+        target.adminReviewStatus = refundInitiated ? 'auto_refunded' : 'pending_refund';
+        target.adminReviewReason = refundInitiated
+          ? `Payment captured after ${target.couponCode} reservation expired; automatic refund initiated.`
+          : `Payment captured after ${target.couponCode} reservation expired — manual admin refund required.`;
+        target.failureReason = target.adminReviewReason;
+        target.settlementInProgress = false;
+        target.history.push({
+          status: target.status,
+          note: target.adminReviewReason,
+          by,
+          at: ts,
+        });
+        await target.save();
+
+        await couponService.releaseCouponReservation({
+          code: target.couponCode,
+          enrollmentId: target._id,
+          orderId: target.gatewayOrderId,
+        }).catch(() => {});
+
+        if (student) {
+          await couponService
+            .recordCouponAttempt({
+              student,
+              coupon: redeemResult?.coupon || null,
+              code: target.couponCode,
+              status: 'failed',
+              originalAmount: target.originalAmount || paidAmt,
+              discountApplied: target.discountAmount || 0,
+              finalAmount: paidAmt,
+              paymentReference: effectiveRef || target.transactionId || '',
+              enrollmentId: target._id,
+              reason: target.adminReviewReason,
+            })
+            .catch(() => {});
+
+          await notifyUser(student._id, {
+            type: 'payment',
+            title: refundInitiated ? `Automatic Refund Initiated – ${itemTitle}` : `Payment Flagged for Refund – ${itemTitle}`,
+            message: buyerMessage,
+            link: target.packageIdentifier ? `/enrol/package/${target.packageIdentifier}` : '/courses',
+          }).catch(() => {});
+
+          await notifyAdmins(
+            {
+              type: 'payment',
+              title: refundInitiated
+                ? `Auto-refunded late ${target.couponCode} payment`
+                : `Action Required: Refund late ${target.couponCode} payment`,
+              message: `${student.name} (${student.email}) paid ${rupees(paidAmt)} after their ${target.couponCode} reservation expired. ${
+                refundInitiated ? `Auto-refunded (${refundId}).` : 'Automatic refund unavailable — process manual refund in Payments.'
+              }`,
+              link: '/admin/payments',
+            },
+            { setting: 'admin.paymentFailed', exclude: by }
+          ).catch(() => {});
+        }
+
+        return {
+          enrollment: target,
+          granted: false,
+          alreadyProcessed: false,
+          reservationLost: true,
+          refundInitiated,
+          refundReference: refundId,
+          flaggedForAdmin: true,
+          adminReviewStatus: target.adminReviewStatus,
+          message: buyerMessage,
+        };
       }
     }
-    if (reference) enrollment.reference = String(reference).slice(0, 120);
-    enrollment.failureReason = '';
-    enrollment.confirmedBy = by || undefined;
-    enrollment.confirmedAt = now;
-    enrollment.history.push({ status: 'completed', note: note || (by ? 'Marked paid by admin' : 'Payment verified'), by });
-    await enrollment.save();
 
-    await reconcileVerifiedEnrollmentPayment(enrollment, { reference, by, note }).catch((err) => {
+    target.status = 'completed';
+    target.paidAmount = Math.max(Number(target.paidAmount || 0), Number(target.amount || 0));
+    if (!target.paymentSource) {
+      if (Number(target.amount || 0) <= 0 || target.method === 'free') {
+        target.paymentSource = 'free_or_coupon';
+      } else if (paymentSource) {
+        target.paymentSource = paymentSource;
+      } else if (by) {
+        target.paymentSource = 'manual_admin';
+      } else if (target.gateway === 'razorpay') {
+        target.paymentSource = 'lms_razorpay';
+      } else {
+        target.paymentSource = 'manual_admin';
+      }
+    }
+    if (effectiveRef) {
+      target.reference = effectiveRef.slice(0, 120);
+      if (!target.settledPaymentIds.includes(effectiveRef)) {
+        target.settledPaymentIds.push(effectiveRef);
+      }
+    }
+    target.failureReason = '';
+    target.confirmedBy = by || undefined;
+    target.confirmedAt = ts;
+    target.settlementInProgress = false;
+    target.history.push({ status: 'completed', note: note || (by ? 'Marked paid by admin' : 'Payment verified'), by });
+    await target.save();
+
+    await reconcileVerifiedEnrollmentPayment(target, { reference: effectiveRef, by, note }).catch((err) => {
       console.error('[payment-reminders] reconcile error:', err?.message || err);
     });
 
-    if (enrollment.couponCode && !enrollment.couponRedeemed) {
-      await couponService
-        .redeemCouponForEnrollment({
-          couponCode: enrollment.couponCode,
-          enrollment,
-          user: student,
-        })
-        .catch(() => {});
-    }
-
     // If this payment was confirmed now, ensure createdAt is synced if it was created significantly earlier
-    if (enrollment.createdAt && (now - new Date(enrollment.createdAt) > 24 * 60 * 60 * 1000)) {
-      await enrollment.constructor.collection.updateOne(
-        { _id: enrollment._id },
-        { $set: { createdAt: now } }
+    if (target.createdAt && (ts - new Date(target.createdAt) > 24 * 60 * 60 * 1000)) {
+      await target.constructor.collection.updateOne(
+        { _id: target._id },
+        { $set: { createdAt: ts } }
       );
-      enrollment.createdAt = now;
+      target.createdAt = ts;
     }
-  }
 
-  if (!student || (!course && !enrollment.packageIdentifier)) return { enrollment, granted: false };
+    if (!student || (!course && !target.packageIdentifier)) {
+      return { enrollment: target, granted: false, alreadyProcessed: false };
+    }
 
-  const { payments } = await settingsService.get();
-  const shouldEnrol = Boolean(by) || payments.autoEnrolOnSuccess;
+    const { payments } = await settingsService.get();
+    const shouldEnrol = Boolean(by) || payments.autoEnrolOnSuccess;
 
-  if (!course && enrollment.packageIdentifier) {
-    let granted = false;
-    const hasScopedProgramCoupon = Boolean(
-      enrollment.couponCode ||
-        enrollment.programSnapshot?.couponTier ||
-        enrollment.programSnapshot?.grantCourseIds?.length
-    );
-    if (shouldEnrol) {
-      granted = hasScopedProgramCoupon
-        ? await grantCustomProgramAccess(student, enrollment, {
-            by,
-            source: enrollment.gateway === 'razorpay' ? 'razorpay' : 'payment',
-          })
-        : await grantPackageAccess(student, enrollment.packageIdentifier, {
-            by,
-            enrollment,
-            source: enrollment.gateway === 'razorpay' ? 'razorpay' : 'payment',
-          });
-      if (granted) {
-        const isFull =
-          Boolean(enrollment.programSnapshot?.grantsFullAccess) ||
-          (!hasScopedProgramCoupon && enrollment.packageIdentifier === 'full-lms');
-        const displayName =
-          enrollment.programSnapshot?.programName || enrollment.packageName || 'Full LMS Package';
-        await notifyUser(
-          student._id,
-          {
-            type: 'access_granted',
-            title: isFull ? 'Full LMS Access Unlocked' : `${displayName} Unlocked`,
-            message: `Your payment of ${rupees(enrollment.amount)} is confirmed and "${displayName}" is now unlocked!`,
-            link: '/my-courses',
-          },
-          { setting: 'learner.paymentConfirmed' }
-        );
+    if (!course && target.packageIdentifier) {
+      let granted = false;
+      const hasScopedProgramCoupon = Boolean(
+        target.couponCode ||
+          target.programSnapshot?.couponTier ||
+          target.programSnapshot?.grantCourseIds?.length
+      );
+      if (shouldEnrol) {
+        granted = hasScopedProgramCoupon
+          ? await grantCustomProgramAccess(student, target, {
+              by,
+              source: target.gateway === 'razorpay' ? 'razorpay' : 'payment',
+            })
+          : await grantPackageAccess(student, target.packageIdentifier, {
+              by,
+              enrollment: target,
+              source: target.gateway === 'razorpay' ? 'razorpay' : 'payment',
+            });
+        if (granted) {
+          const isFull =
+            Boolean(target.programSnapshot?.grantsFullAccess) ||
+            (!hasScopedProgramCoupon && target.packageIdentifier === 'full-lms');
+          const displayName =
+            target.programSnapshot?.programName || target.packageName || 'Full LMS Package';
+          await notifyUser(
+            student._id,
+            {
+              type: 'access_granted',
+              title: isFull ? 'Full LMS Access Unlocked' : `${displayName} Unlocked`,
+              message: `Your payment of ${rupees(target.amount)} is confirmed and "${displayName}" is now unlocked!`,
+              link: '/my-courses',
+            },
+            { setting: 'learner.paymentConfirmed' }
+          );
+        }
       }
-    }
 
-    if (!wasSuccessful) {
       await notifyAdmins(
         {
           type: 'payment',
           title: 'Package payment received',
-          message: `${rupees(enrollment.amount)} from ${student.name} for "${enrollment.packageName || enrollment.packageIdentifier}"${
+          message: `${rupees(target.amount)} from ${student.name} for "${target.packageName || target.packageIdentifier}"${
             shouldEnrol ? ' — access unlocked.' : ' — confirm activation from Learners.'
           }`,
           link: '/admin/payments',
         },
         { setting: 'admin.paymentReceived', exclude: by }
       );
+
+      return { enrollment: target, granted, alreadyProcessed: false };
     }
 
-    return { enrollment, granted };
-  }
+    let granted = false;
+    if (shouldEnrol) {
+      const result = await grantCourseAccess(student._id, course, {
+        by,
+        source: target.gateway === 'razorpay' ? 'razorpay' : 'payment',
+        learnerNotice: {
+          title: 'Payment successful',
+          message: `Your payment of ${rupees(target.amount)} is confirmed and "${course.title}" is now unlocked.`,
+          setting: 'learner.paymentConfirmed',
+        },
+        // The "payment received" notice below already says the learner was enrolled.
+        notifyStaff: false,
+      });
+      granted = !result.alreadyActive;
+    }
 
-  let granted = false;
-  if (shouldEnrol) {
-    const result = await grantCourseAccess(student._id, course, {
-      by,
-      source: enrollment.gateway === 'razorpay' ? 'razorpay' : 'payment',
-      learnerNotice: {
-        title: 'Payment successful',
-        message: `Your payment of ${rupees(enrollment.amount)} is confirmed and "${course.title}" is now unlocked.`,
-        setting: 'learner.paymentConfirmed',
-      },
-      // The "payment received" notice below already says the learner was enrolled.
-      notifyStaff: false,
-    });
-    granted = !result.alreadyActive || wasSuccessful;
-  }
-
-  if (!wasSuccessful) {
     await notifyAdmins(
       {
         type: 'payment',
         title: 'Payment received',
-        message: `${rupees(enrollment.amount)} from ${student.name} for "${course.title}"${
+        message: `${rupees(target.amount)} from ${student.name} for "${course.title}"${
           shouldEnrol ? ' — learner enrolled.' : ' — enrol the learner from the Payments page.'
         }`,
         courseId: course._id,
@@ -690,9 +898,12 @@ async function markPaymentSuccessful(enrollment, { reference = '', by, note = ''
       },
       { setting: 'admin.paymentReceived', exclude: by }
     );
-  }
 
-  return { enrollment, granted };
+    return { enrollment: target, granted, alreadyProcessed: false };
+  } catch (err) {
+    await Enrollment.updateOne({ _id: target._id }, { $set: { settlementInProgress: false } }).catch(() => {});
+    throw err;
+  }
 }
 
 /** Marks a payment failed and tells the learner how to try again. */
@@ -703,6 +914,16 @@ async function markPaymentFailed(enrollment, { reason = '', by } = {}) {
   enrollment.failureReason = String(reason || '').slice(0, 300);
   enrollment.history.push({ status: 'failed', note: enrollment.failureReason, by });
   await enrollment.save();
+
+  if (enrollment.couponCode) {
+    await couponService
+      .releaseCouponReservation({
+        code: enrollment.couponCode,
+        enrollmentId: enrollment._id,
+        orderId: enrollment.gatewayOrderId,
+      })
+      .catch(() => {});
+  }
 
   if (enrollment.couponCode && student) {
     const couponDoc = await Coupon.findOne({ code: String(enrollment.couponCode).trim().toUpperCase() }).lean();

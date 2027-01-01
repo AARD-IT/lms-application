@@ -239,11 +239,11 @@ export default function CourseContentEditor({ course, onSave, onSaved }) {
                 className="field-input min-h-[60px] resize-y"
                 value={form.summary}
                 onChange={set('summary')}
-                maxLength={240}
-                placeholder="One line that sells the course — shown on the package header."
+                maxLength={500}
+                placeholder="Optional short pitch shown above description when filled."
               />
               <p className="mt-1.5 text-xs text-ink-500">
-                {form.summary.length}/240 characters.
+                {form.summary.length}/500 characters. Leave blank to display the full course description on cards.
               </p>
             </div>
 

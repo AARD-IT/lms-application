@@ -1,9 +1,11 @@
+const mongoose = require('mongoose');
 const Coupon = require('../models/Coupon');
 const CouponRedemption = require('../models/CouponRedemption');
 const Course = require('../models/Course');
 const Enrollment = require('../models/Enrollment');
 const ExternalPaymentVerification = require('../models/ExternalPaymentVerification');
 const Notification = require('../models/Notification');
+const Package = require('../models/Package');
 const User = require('../models/User');
 const { resolveCouponTierByInput } = require('../constants');
 const { resolveCoursesForCouponTier } = require('./packageService');
@@ -13,6 +15,148 @@ const {
   syncStudentSignupToSheets,
   syncLearnerProfileToSheets,
 } = require('./learnerSheetsSyncService');
+
+const NEWYEAR_COUPON_CODE = 'NEWYEAR50';
+const NEWYEAR_DURATION_HOURS = 48;
+const NEWYEAR_MAX_USES = 50;
+const DEFAULT_RESERVATION_TTL_MS = Number(process.env.COUPON_RESERVATION_TTL_MS) || 15 * 60 * 1000;
+
+function normalizeCouponCode(rawCode) {
+  return String(rawCode || '').replace(/\s+/g, '').toUpperCase();
+}
+
+function formatIstDateTime(dateVal) {
+  if (!dateVal) return '';
+  const d = new Date(dateVal);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  })} IST`;
+}
+
+function asObjectId(val) {
+  if (!val) return val;
+  if (val instanceof mongoose.Types.ObjectId) return val;
+  if (mongoose.isValidObjectId(val)) return new mongoose.Types.ObjectId(String(val));
+  return val;
+}
+
+function isOfferEndedStyleCoupon(coupon) {
+  if (!coupon) return false;
+  return (
+    String(coupon.code || '').toUpperCase() === NEWYEAR_COUPON_CODE ||
+    Number(coupon.activationDurationHours) > 0
+  );
+}
+
+function getActiveReservations(coupon, now = new Date()) {
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  return (coupon?.reservations || []).filter(
+    (r) => r && r.expiresAt && new Date(r.expiresAt).getTime() > nowMs
+  );
+}
+
+function findActiveUserReservation(coupon, { studentId = null, enrollmentId = null, now = new Date() } = {}) {
+  const active = getActiveReservations(coupon, now);
+  return (
+    active.find((r) => {
+      if (enrollmentId && String(r.enrollmentId) === String(enrollmentId)) return true;
+      if (studentId && String(r.studentId) === String(studentId)) return true;
+      return false;
+    }) || null
+  );
+}
+
+function getClaimedCount(coupon, now = new Date(), { excludeStudentId = null, excludeEnrollmentId = null } = {}) {
+  const active = getActiveReservations(coupon, now).filter((r) => {
+    if (excludeEnrollmentId && String(r.enrollmentId) === String(excludeEnrollmentId)) return false;
+    if (excludeStudentId && String(r.studentId) === String(excludeStudentId)) return false;
+    return true;
+  });
+  return Number(coupon?.usedCount || 0) + active.length;
+}
+
+/**
+ * Ensures the timed promo coupon NEWYEAR50 exists in MongoDB (initially inactive
+ * until an admin activates it, triggering its single 48-hour countdown).
+ */
+async function ensureNewYearCoupon({ CouponModel = Coupon } = {}) {
+  try {
+    const existing = await CouponModel.findOne({ code: NEWYEAR_COUPON_CODE });
+    if (existing) {
+      let dirty = false;
+      if (existing.activationDurationHours == null) {
+        existing.activationDurationHours = NEWYEAR_DURATION_HOURS;
+        dirty = true;
+      }
+      if (existing.maxUses == null) {
+        existing.maxUses = NEWYEAR_MAX_USES;
+        dirty = true;
+      }
+      if (existing.perUserLimit == null) {
+        existing.perUserLimit = 1;
+        dirty = true;
+      }
+      if (!existing.applicableTo || existing.applicableTo === 'all') {
+        existing.applicableTo = 'full_lms';
+        existing.packageIdentifiers = ['full-lms'];
+        dirty = true;
+      }
+      if (dirty) await existing.save();
+      return existing;
+    }
+
+    return await CouponModel.create({
+      code: NEWYEAR_COUPON_CODE,
+      description:
+        'New Year Offer: 50% off the Full LMS System. Valid for 48 hours from activation, first 50 subscribers only (one per user).',
+      pricingMode: 'discount',
+      isAccessCoupon: false,
+      discountType: 'percent',
+      discountValue: 50,
+      applicableTo: 'full_lms',
+      packageIdentifiers: ['full-lms'],
+      eligibleCategory: 'all',
+      activationDurationHours: NEWYEAR_DURATION_HOURS,
+      maxUses: NEWYEAR_MAX_USES,
+      perUserLimit: 1,
+      active: false,
+      firstActivatedAt: null,
+      startsAt: null,
+      expiresAt: null,
+    });
+  } catch (err) {
+    console.error('[coupon] Failed to ensure NEWYEAR50 coupon:', err?.message || err);
+    return null;
+  }
+}
+
+/**
+ * Starts the fixed duration countdown ONLY on the very first activation.
+ * Turning the coupon off and on again preserves the original startsAt/expiresAt window.
+ */
+function applyAdminActivationTiming(coupon, nextActive, { now = new Date() } = {}) {
+  if (!coupon || !nextActive) return coupon;
+  const ts = now instanceof Date ? now : new Date(now);
+  const hours = Number(coupon.activationDurationHours || 0);
+
+  if (!coupon.firstActivatedAt) {
+    coupon.firstActivatedAt = ts;
+    if (hours > 0) {
+      if (!coupon.startsAt) coupon.startsAt = ts;
+      if (!coupon.expiresAt) {
+        coupon.expiresAt = new Date(ts.getTime() + hours * 60 * 60 * 1000);
+      }
+    }
+  }
+  return coupon;
+}
 
 function isCouponPriceUnconfigured(coupon) {
   if (!coupon) return false;
@@ -281,10 +425,110 @@ function computeCouponStatus(coupon, now = new Date()) {
   if (!coupon.active) return 'inactive';
   if (coupon.expiresAt && new Date(coupon.expiresAt) <= now) return 'expired';
   if (coupon.startsAt && new Date(coupon.startsAt) > now) return 'upcoming';
-  if (coupon.maxUses != null && Number(coupon.usedCount || 0) >= Number(coupon.maxUses)) {
+  const claimed = getClaimedCount(coupon, now);
+  if (coupon.maxUses != null && claimed >= Number(coupon.maxUses)) {
     return 'exhausted';
   }
   return 'active';
+}
+
+/**
+ * Computes authoritative database-backed promo offer status for a coupon (default: NEWYEAR50).
+ * Hidden until first admin activation (`showBanner: false`). Counts active reservations + redemptions.
+ */
+async function getOfferSummary(
+  code = NEWYEAR_COUPON_CODE,
+  { CouponModel = Coupon, PackageModel = Package, now = new Date() } = {}
+) {
+  const cleanCode = normalizeCouponCode(code) || NEWYEAR_COUPON_CODE;
+  const [coupon, pkg] = await Promise.all([
+    CouponModel.findOne({ code: cleanCode }),
+    PackageModel.findOne({ identifier: 'full-lms' }),
+  ]);
+
+  const originalPrice = Math.max(0, Number(pkg?.price || 0));
+  const discountPercent =
+    coupon?.discountType === 'percent' ? Math.min(100, Math.max(0, Number(coupon.discountValue || 0))) : 50;
+  const maxUses = coupon?.maxUses != null ? Number(coupon.maxUses) : NEWYEAR_MAX_USES;
+  const usedCount = Number(coupon?.usedCount || 0);
+  const activeReservations = getActiveReservations(coupon, now);
+  const claimedCount = usedCount + activeReservations.length;
+  const spotsLeft = Math.max(0, maxUses - claimedCount);
+
+  const hasEverStarted = Boolean(
+    coupon && (coupon.active || coupon.firstActivatedAt || coupon.startsAt || coupon.expiresAt || usedCount > 0)
+  );
+
+  if (!coupon || !hasEverStarted) {
+    return {
+      code: cleanCode,
+      showBanner: false,
+      offerPhase: 'unactivated',
+      active: false,
+      offerEnded: false,
+      endReason: 'not_started',
+      serverNow: now.toISOString(),
+      firstActivatedAt: null,
+      startsAt: null,
+      startsAtIst: '',
+      expiresAt: null,
+      expiresAtIst: '',
+      durationHours: Number(coupon?.activationDurationHours || NEWYEAR_DURATION_HOURS),
+      maxUses,
+      usedCount,
+      activeReservations: activeReservations.length,
+      spotsLeft,
+      originalPrice,
+      discountPercent,
+      discountAmount: Math.round((originalPrice * discountPercent) / 100),
+      finalPrice: Math.max(0, originalPrice - Math.round((originalPrice * discountPercent) / 100)),
+    };
+  }
+
+  const isExpired = Boolean(coupon.expiresAt && new Date(coupon.expiresAt) <= now);
+  const isUpcoming = Boolean(coupon.startsAt && new Date(coupon.startsAt) > now);
+  const isDeactivated = !coupon.active;
+  const isSoldOut = spotsLeft <= 0;
+  const offerEnded = isDeactivated || isExpired || isSoldOut;
+  const offerPhase = offerEnded ? 'ended' : isUpcoming ? 'upcoming' : 'active';
+  const endReason = isSoldOut
+    ? 'sold_out'
+    : isExpired || isDeactivated
+    ? 'expired'
+    : isUpcoming
+    ? 'not_started'
+    : null;
+
+  const discountAmount = offerEnded
+    ? 0
+    : coupon.discountType === 'flat'
+    ? Math.min(originalPrice, Math.max(0, Math.round(Number(coupon.discountValue || 0))))
+    : Math.min(originalPrice, Math.round((originalPrice * discountPercent) / 100));
+  const finalPrice = Math.max(0, originalPrice - discountAmount);
+
+  return {
+    code: coupon.code,
+    showBanner: true,
+    offerPhase,
+    active: Boolean(coupon.active) && !offerEnded,
+    offerEnded,
+    endReason,
+    serverNow: now.toISOString(),
+    firstActivatedAt: coupon.firstActivatedAt ? new Date(coupon.firstActivatedAt).toISOString() : null,
+    startsAt: coupon.startsAt ? new Date(coupon.startsAt).toISOString() : null,
+    startsAtIst: coupon.startsAt ? formatIstDateTime(coupon.startsAt) : '',
+    expiresAt: coupon.expiresAt ? new Date(coupon.expiresAt).toISOString() : null,
+    expiresAtIst: coupon.expiresAt ? formatIstDateTime(coupon.expiresAt) : '',
+    durationHours: Number(coupon.activationDurationHours || NEWYEAR_DURATION_HOURS),
+    maxUses,
+    usedCount,
+    activeReservations: activeReservations.length,
+    spotsLeft,
+    originalPrice,
+    discountPercent: offerEnded ? 0 : discountPercent,
+    discountAmount,
+    finalPrice,
+  };
 }
 
 function hasProgramConfiguration(coupon) {
@@ -396,25 +640,47 @@ async function validateAndCalculateDiscount({
   packageIdentifier = null,
   courseId = null,
   user = null,
+  enrollmentId = null,
+  now = new Date(),
+  CouponModel = Coupon,
+  EnrollmentModel = Enrollment,
   vendorSheetsClient = null,
   vendorSnapshot = null,
 }) {
-  const normalizedCode = String(code || '').trim().toUpperCase();
+  const normalizedCode = normalizeCouponCode(code);
   if (!normalizedCode) {
     throw badRequest('Please enter a coupon code.');
   }
 
-  const coupon = await Coupon.findOne({ code: normalizedCode }).populate(
-    'grantCourseIds',
-    'title slug price published'
-  );
+  let couponQuery = CouponModel.findOne({ code: normalizedCode });
+  if (typeof couponQuery?.populate === 'function') {
+    couponQuery = couponQuery.populate('grantCourseIds', 'title slug price published');
+  }
+  let coupon = await couponQuery;
+  if (!coupon && normalizedCode === NEWYEAR_COUPON_CODE) {
+    await ensureNewYearCoupon({ CouponModel });
+    let retryQuery = CouponModel.findOne({ code: normalizedCode });
+    if (typeof retryQuery?.populate === 'function') {
+      retryQuery = retryQuery.populate('grantCourseIds', 'title slug price published');
+    }
+    coupon = await retryQuery;
+  }
   if (!coupon) {
     const err = badRequest('Invalid coupon code. Please check and try again.');
     err.auditStatus = 'invalid';
     throw err;
   }
 
-  const now = new Date();
+  const offerEndedStyle = isOfferEndedStyleCoupon(coupon);
+  const existingHold =
+    user?._id || enrollmentId
+      ? findActiveUserReservation(coupon, {
+          studentId: user?._id || null,
+          enrollmentId: enrollmentId || null,
+          now,
+        })
+      : null;
+
   if (isCouponPriceUnconfigured(coupon)) {
     const err = badRequest(
       'Pricing or external payment configuration for this coupon is incomplete. Please contact an administrator.',
@@ -425,35 +691,66 @@ async function validateAndCalculateDiscount({
     throw err;
   }
 
-  if (!coupon.active) {
-    const err = badRequest('This coupon code is currently inactive.', 'COUPON_INACTIVE');
+  if (!coupon.active && !existingHold) {
+    const endedAfterStart = Boolean(
+      offerEndedStyle && (coupon.firstActivatedAt || coupon.expiresAt || Number(coupon.usedCount || 0) > 0)
+    );
+    const msg = endedAfterStart
+      ? 'Offer ended — this coupon has expired.'
+      : offerEndedStyle
+      ? 'Offer has not started yet.'
+      : 'This coupon code is currently inactive.';
+    const err = badRequest(
+      msg,
+      endedAfterStart ? 'OFFER_ENDED' : offerEndedStyle ? 'COUPON_NOT_STARTED' : 'COUPON_INACTIVE'
+    );
     err.auditStatus = 'invalid';
     err.coupon = coupon;
+    err.offerEnded = endedAfterStart;
+    err.reasonKind = endedAfterStart ? 'expired' : 'not_started';
     throw err;
   }
 
-  if (coupon.startsAt && new Date(coupon.startsAt) > now) {
-    const formattedStart = new Date(coupon.startsAt).toLocaleString('en-IN', {
-      dateStyle: 'medium',
-      timeStyle: 'short',
-    });
-    const err = badRequest(`This coupon is not active yet. Valid from ${formattedStart}.`, 'COUPON_NOT_STARTED');
+  if (coupon.startsAt && new Date(coupon.startsAt) > now && !existingHold) {
+    const formattedStart = formatIstDateTime(coupon.startsAt);
+    const err = badRequest(
+      `Offer has not started yet. Valid from ${formattedStart}.`,
+      'COUPON_NOT_STARTED'
+    );
     err.auditStatus = 'invalid';
     err.coupon = coupon;
+    err.reasonKind = 'not_started';
     throw err;
   }
 
-  if (coupon.expiresAt && new Date(coupon.expiresAt) <= now) {
-    const err = badRequest('This coupon code has expired.', 'COUPON_EXPIRED');
+  if (coupon.expiresAt && new Date(coupon.expiresAt) <= now && !existingHold) {
+    const err = badRequest(
+      offerEndedStyle ? 'Offer ended — this coupon has expired.' : 'This coupon code has expired.',
+      offerEndedStyle ? 'OFFER_ENDED' : 'COUPON_EXPIRED'
+    );
     err.auditStatus = 'invalid';
     err.coupon = coupon;
+    err.offerEnded = true;
+    err.reasonKind = 'expired';
     throw err;
   }
 
-  if (coupon.maxUses != null && Number(coupon.usedCount || 0) >= Number(coupon.maxUses)) {
-    const err = badRequest('This coupon has reached its maximum usage limit.', 'COUPON_EXHAUSTED');
+  const claimedWithoutUserHold = getClaimedCount(coupon, now, {
+    excludeStudentId: existingHold ? user?._id : null,
+    excludeEnrollmentId: existingHold ? enrollmentId : null,
+  });
+
+  if (coupon.maxUses != null && claimedWithoutUserHold >= Number(coupon.maxUses) && !existingHold) {
+    const err = badRequest(
+      offerEndedStyle
+        ? `Offer ended — sold out (all ${coupon.maxUses} spots claimed).`
+        : 'This coupon is sold out (maximum usage limit reached).',
+      offerEndedStyle ? 'OFFER_ENDED' : 'COUPON_EXHAUSTED'
+    );
     err.auditStatus = 'invalid';
     err.coupon = coupon;
+    err.offerEnded = true;
+    err.reasonKind = 'sold_out';
     throw err;
   }
 
@@ -473,7 +770,7 @@ async function validateAndCalculateDiscount({
     const redemptionCount = (coupon.redemptions || []).filter(
       (r) => String(r.studentId) === String(user._id)
     ).length;
-    const completedEnrollmentCount = await Enrollment.countDocuments({
+    const completedEnrollmentCount = await EnrollmentModel.countDocuments({
       studentId: user._id,
       couponCode: coupon.code,
       status: 'completed',
@@ -481,12 +778,13 @@ async function validateAndCalculateDiscount({
     const usedByStudent = Math.max(redemptionCount, completedEnrollmentCount);
     if (usedByStudent >= Number(coupon.perUserLimit)) {
       const err = badRequest(
-        'You have already reached the usage limit for this coupon.',
+        'You have already used this coupon.',
         'COUPON_USER_LIMIT'
       );
       err.auditStatus = 'not_eligible';
       err.coupon = coupon;
       err.candidateState = candidateState;
+      err.reasonKind = 'already_used';
       throw err;
     }
   }
@@ -587,88 +885,451 @@ async function validateAndCalculateDiscount({
 }
 
 /**
- * Atomically records coupon redemption when a payment / enrollment completes.
- * Idempotent per enrollmentId so duplicate webhooks or verification callbacks never double-count.
+ * Atomically reserves one coupon spot before creating a payment order so
+ * simultaneous buyers cannot over-subscribe limited offers (e.g. 50 spots).
+ * Holds expire automatically after `ttlMs` if payment is abandoned.
  */
-async function redeemCouponForEnrollment({ couponCode, enrollment, user = null }) {
-  const normalizedCode = String(couponCode || enrollment?.couponCode || '').trim().toUpperCase();
-  if (!normalizedCode || !enrollment?._id || enrollment.couponRedeemed) {
-    return null;
+async function reserveCouponSpot({
+  code,
+  enrollmentId,
+  studentId,
+  orderId = '',
+  transactionId = '',
+  ttlMs = DEFAULT_RESERVATION_TTL_MS,
+  now = new Date(),
+  CouponModel = Coupon,
+  EnrollmentModel = Enrollment,
+}) {
+  const enrollmentObjectId = asObjectId(enrollmentId);
+  const studentObjectId = asObjectId(studentId);
+  const normalizedCode = normalizeCouponCode(code);
+  if (!normalizedCode || !enrollmentObjectId || !studentObjectId) {
+    throw badRequest('Missing coupon reservation details.');
   }
 
-  const coupon = await Coupon.findOne({ code: normalizedCode });
-  if (!coupon) return null;
+  const ts = now instanceof Date ? now : new Date(now);
+  const coupon = await CouponModel.findOne({ code: normalizedCode });
+  if (!coupon) {
+    throw badRequest('Invalid coupon code. Please check and try again.');
+  }
+
+  const offerEndedStyle = isOfferEndedStyleCoupon(coupon);
+
+  // Clean up any expired holds on this coupon before evaluating/reserving.
+  await CouponModel.updateOne(
+    { _id: coupon._id },
+    { $pull: { reservations: { expiresAt: { $lte: ts } } } }
+  );
+
+  // Reject repeat use immediately if user already completed a redemption.
+  if (coupon.perUserLimit != null && Number(coupon.perUserLimit) > 0) {
+    const redeemedByUser = (coupon.redemptions || []).filter(
+      (r) => String(r.studentId) === String(studentId)
+    ).length;
+    const completedEnrollments = await EnrollmentModel.countDocuments({
+      studentId,
+      couponCode: coupon.code,
+      status: 'completed',
+    });
+    if (Math.max(redeemedByUser, completedEnrollments) >= Number(coupon.perUserLimit)) {
+      throw badRequest('You have already reached the usage limit for this coupon.', 'COUPON_USER_LIMIT');
+    }
+  }
+
+  // Condition 5: If this student ALREADY holds a valid unexpired reservation,
+  // refresh/attach this orderId while honoring the remaining or valid window.
+  const existingHold = findActiveUserReservation(coupon, { studentId, enrollmentId, now: ts });
+  if (existingHold) {
+    const couponStillValid =
+      Boolean(coupon.active) &&
+      (!coupon.startsAt || new Date(coupon.startsAt) <= ts) &&
+      (!coupon.expiresAt || new Date(coupon.expiresAt) > ts);
+    const nextHoldExpiry = couponStillValid
+      ? new Date(Math.max(new Date(existingHold.expiresAt).getTime(), ts.getTime() + ttlMs))
+      : new Date(existingHold.expiresAt);
+
+    const refreshed = await CouponModel.findOneAndUpdate(
+      {
+        _id: coupon._id,
+        'redemptions.studentId': { $ne: studentObjectId },
+        reservations: {
+          $elemMatch: {
+            studentId: studentObjectId,
+            expiresAt: { $gt: ts },
+          },
+        },
+      },
+      {
+        $set: {
+          'reservations.$.enrollmentId': enrollmentObjectId,
+          'reservations.$.orderId': orderId,
+          'reservations.$.transactionId': transactionId,
+          'reservations.$.expiresAt': nextHoldExpiry,
+        },
+      },
+      { new: true }
+    );
+    if (refreshed) {
+      return {
+        reserved: true,
+        reusedHold: true,
+        coupon: refreshed,
+        expiresAt: nextHoldExpiry,
+      };
+    }
+  }
+
+  const holdUntil = new Date(ts.getTime() + ttlMs);
+  const exprClauses = [];
+
+  if (coupon.maxUses != null) {
+    exprClauses.push({
+      $lt: [
+        {
+          $add: [
+            { $ifNull: ['$usedCount', 0] },
+            {
+              $size: {
+                $filter: {
+                  input: { $ifNull: ['$reservations', []] },
+                  as: 'r',
+                  cond: { $gt: ['$$r.expiresAt', ts] },
+                },
+              },
+            },
+          ],
+        },
+        Number(coupon.maxUses),
+      ],
+    });
+  }
+
+  if (coupon.perUserLimit != null && Number(coupon.perUserLimit) > 0) {
+    exprClauses.push({
+      $lt: [
+        {
+          $add: [
+            {
+              $size: {
+                $filter: {
+                  input: { $ifNull: ['$redemptions', []] },
+                  as: 'red',
+                  cond: { $eq: ['$$red.studentId', studentObjectId] },
+                },
+              },
+            },
+            {
+              $size: {
+                $filter: {
+                  input: { $ifNull: ['$reservations', []] },
+                  as: 'res',
+                  cond: {
+                    $and: [
+                      { $eq: ['$$res.studentId', studentObjectId] },
+                      { $gt: ['$$res.expiresAt', ts] },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        },
+        Number(coupon.perUserLimit),
+      ],
+    });
+  }
+
+  const reservationEntry = {
+    enrollmentId: enrollmentObjectId,
+    studentId: studentObjectId,
+    orderId,
+    transactionId,
+    reservedAt: ts,
+    expiresAt: holdUntil,
+  };
+
+  const updated = await CouponModel.findOneAndUpdate(
+    {
+      _id: coupon._id,
+      active: true,
+      $and: [
+        { $or: [{ startsAt: null }, { startsAt: { $lte: ts } }] },
+        { $or: [{ expiresAt: null }, { expiresAt: { $gt: ts } }] },
+      ],
+      ...(exprClauses.length ? { $expr: { $and: exprClauses } } : {}),
+    },
+    {
+      $push: { reservations: reservationEntry },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    const latest = await CouponModel.findById(coupon._id);
+    if (
+      latest?.perUserLimit != null &&
+      (latest.redemptions || []).some((r) => String(r.studentId) === String(studentId))
+    ) {
+      throw badRequest('You have already reached the usage limit for this coupon.', 'COUPON_USER_LIMIT');
+    }
+    const err = badRequest(
+      offerEndedStyle ? 'Offer ended' : 'This coupon is no longer available.',
+      offerEndedStyle ? 'OFFER_ENDED' : 'COUPON_EXHAUSTED'
+    );
+    err.offerEnded = true;
+    throw err;
+  }
+
+  return {
+    reserved: true,
+    reusedHold: false,
+    coupon: updated,
+    expiresAt: holdUntil,
+  };
+}
+
+async function attachOrderIdToReservation({
+  code,
+  enrollmentId,
+  orderId,
+  CouponModel = Coupon,
+}) {
+  const normalizedCode = normalizeCouponCode(code);
+  if (!normalizedCode || !enrollmentId || !orderId) return null;
+  return CouponModel.updateOne(
+    { code: normalizedCode, 'reservations.enrollmentId': enrollmentId },
+    { $set: { 'reservations.$.orderId': orderId } }
+  );
+}
+
+/**
+ * Releases any held coupon spot for an enrollment/order on payment failure or abandonment.
+ */
+async function releaseCouponReservation({
+  code = '',
+  enrollmentId = null,
+  orderId = '',
+  studentId = null,
+  CouponModel = Coupon,
+}) {
+  const pullOr = [];
+  if (enrollmentId) pullOr.push({ enrollmentId });
+  if (orderId) pullOr.push({ orderId: String(orderId) });
+  if (studentId && !enrollmentId && !orderId) pullOr.push({ studentId });
+  if (!pullOr.length) return null;
+
+  const filter = code
+    ? { code: normalizeCouponCode(code) }
+    : {
+        reservations: {
+          $elemMatch: pullOr.length === 1 ? pullOr[0] : { $or: pullOr },
+        },
+      };
+
+  const pullCondition = pullOr.length === 1 ? pullOr[0] : { $or: pullOr };
+  return CouponModel.updateMany(filter, { $pull: { reservations: pullCondition } });
+}
+
+/**
+ * Atomically converts a reserved hold (or available slot) into a completed coupon redemption.
+ * Idempotent per enrollmentId and paymentId so verify + webhook both running never double-count.
+ * Honours valid reservations even if the coupon expiry timestamp passed mid-checkout (Condition 5).
+ */
+async function redeemCouponForEnrollment({
+  couponCode,
+  enrollment,
+  user = null,
+  paymentId = '',
+  now = new Date(),
+  CouponModel = Coupon,
+  skipAudit = false,
+}) {
+  const normalizedCode = normalizeCouponCode(couponCode || enrollment?.couponCode);
+  if (!normalizedCode || !enrollment?._id) {
+    return { redeemed: false, alreadyRedeemed: false, reason: 'MISSING_COUPON', coupon: null };
+  }
+
+  const ts = now instanceof Date ? now : new Date(now);
+  const coupon = await CouponModel.findOne({ code: normalizedCode });
+  if (!coupon) {
+    return { redeemed: false, alreadyRedeemed: false, reason: 'COUPON_NOT_FOUND', coupon: null };
+  }
   if (
     coupon.pricingMode === 'fixed_price' &&
     (coupon.fixedFinalPrice === null || coupon.fixedFinalPrice === undefined)
   ) {
-    return null;
+    return { redeemed: false, alreadyRedeemed: false, reason: 'COUPON_UNCONFIGURED', coupon };
   }
 
-  const studentId = user?._id || enrollment.studentId?._id || enrollment.studentId;
+  // Condition 3: Idempotent check — already redeemed for this enrollment or paymentId.
+  const existingRedemption = (coupon.redemptions || []).find(
+    (r) =>
+      String(r.enrollmentId) === String(enrollment._id) ||
+      (paymentId && r.paymentId && String(r.paymentId) === String(paymentId))
+  );
+  if (enrollment.couponRedeemed || existingRedemption) {
+    if (!enrollment.couponRedeemed && existingRedemption && typeof enrollment.save === 'function') {
+      enrollment.couponId = coupon._id;
+      enrollment.couponRedeemed = true;
+      await enrollment.save().catch(() => {});
+    }
+    return { redeemed: true, alreadyRedeemed: true, reason: 'ALREADY_REDEEMED', coupon };
+  }
+
+  const studentObjectId = asObjectId(user?._id || enrollment.studentId?._id || enrollment.studentId);
+  const enrollmentObjectId = asObjectId(enrollment._id);
   const studentName = user?.name || enrollment.studentId?.name || '';
   const studentEmail = user?.email || enrollment.studentId?.email || '';
 
-  const filter = {
-    _id: coupon._id,
-    'redemptions.enrollmentId': { $ne: enrollment._id },
+  const redemptionEntry = {
+    enrollmentId: enrollmentObjectId,
+    studentId: studentObjectId,
+    studentName,
+    studentEmail,
+    transactionId: enrollment.transactionId || '',
+    paymentId: paymentId ? String(paymentId) : '',
+    packageIdentifier: enrollment.packageIdentifier || '',
+    courseId: enrollment.courseId?._id || enrollment.courseId || null,
+    originalAmount: Number(enrollment.originalAmount || enrollment.amount || 0),
+    discountAmount: Number(enrollment.discountAmount || 0),
+    finalAmount: Number(enrollment.amount || 0),
+    redeemedAt: ts,
   };
 
+  // Atomic check: EITHER enrollment holds an unexpired reservation (Condition 5),
+  // OR coupon is active, not expired, and (usedCount + other active reservations) < maxUses.
+  const hasValidReservationExpr = {
+    $gt: [
+      {
+        $size: {
+          $filter: {
+            input: { $ifNull: ['$reservations', []] },
+            as: 'res',
+            cond: {
+              $and: [
+                { $eq: ['$$res.enrollmentId', enrollmentObjectId] },
+                { $gt: ['$$res.expiresAt', ts] },
+              ],
+            },
+          },
+        },
+      },
+      0,
+    ],
+  };
+
+  const otherActiveReservationsExpr = {
+    $size: {
+      $filter: {
+        input: { $ifNull: ['$reservations', []] },
+        as: 'res',
+        cond: {
+          $and: [
+            { $ne: ['$$res.enrollmentId', enrollmentObjectId] },
+            { $gt: ['$$res.expiresAt', ts] },
+          ],
+        },
+      },
+    },
+  };
+
+  const unreservedSlotAllowedClauses = [
+    { $eq: ['$active', true] },
+    { $or: [{ $eq: ['$expiresAt', null] }, { $gt: ['$expiresAt', ts] }] },
+  ];
   if (coupon.maxUses != null) {
-    filter.usedCount = { $lt: coupon.maxUses };
+    unreservedSlotAllowedClauses.push({
+      $lt: [{ $add: [{ $ifNull: ['$usedCount', 0] }, otherActiveReservationsExpr] }, Number(coupon.maxUses)],
+    });
   }
 
-  if (coupon.perUserLimit != null && Number(coupon.perUserLimit) > 0 && studentId) {
-    filter.$expr = {
+  const exprAndClauses = [
+    {
+      $or: [
+        hasValidReservationExpr,
+        { $and: unreservedSlotAllowedClauses },
+      ],
+    },
+  ];
+
+  if (coupon.maxUses != null) {
+    // Hard ceiling safety net: total redemptions can never reach/exceed maxUses before increment
+    exprAndClauses.push({ $lt: [{ $ifNull: ['$usedCount', 0] }, Number(coupon.maxUses)] });
+  }
+
+  if (coupon.perUserLimit != null && Number(coupon.perUserLimit) > 0 && studentObjectId) {
+    exprAndClauses.push({
       $lt: [
         {
           $size: {
             $filter: {
               input: { $ifNull: ['$redemptions', []] },
               as: 'r',
-              cond: { $eq: ['$$r.studentId', studentId] },
+              cond: { $eq: ['$$r.studentId', studentObjectId] },
             },
           },
         },
         Number(coupon.perUserLimit),
       ],
-    };
+    });
   }
 
-  const redemptionEntry = {
-    enrollmentId: enrollment._id,
-    studentId,
-    studentName,
-    studentEmail,
-    transactionId: enrollment.transactionId || '',
-    packageIdentifier: enrollment.packageIdentifier || '',
-    courseId: enrollment.courseId?._id || enrollment.courseId || null,
-    originalAmount: Number(enrollment.originalAmount || enrollment.amount || 0),
-    discountAmount: Number(enrollment.discountAmount || 0),
-    finalAmount: Number(enrollment.amount || 0),
-    redeemedAt: new Date(),
+  const filter = {
+    _id: coupon._id,
+    'redemptions.enrollmentId': { $ne: enrollmentObjectId },
+    ...(paymentId ? { 'redemptions.paymentId': { $ne: String(paymentId) } } : {}),
+    $expr: { $and: exprAndClauses },
   };
 
-  const updated = await Coupon.findOneAndUpdate(
+  const updated = await CouponModel.findOneAndUpdate(
     filter,
     {
       $inc: { usedCount: 1 },
+      $pull: { reservations: { enrollmentId: enrollmentObjectId } },
       $push: { redemptions: redemptionEntry },
     },
     { new: true }
   );
 
-  if (updated) {
-    enrollment.couponId = updated._id;
-    enrollment.couponRedeemed = true;
-    await enrollment.save();
+  if (!updated) {
+    const latest = await CouponModel.findById(coupon._id);
+    const wonByConcurrentCall = (latest?.redemptions || []).find(
+      (r) =>
+        String(r.enrollmentId) === String(enrollment._id) ||
+        (paymentId && r.paymentId && String(r.paymentId) === String(paymentId))
+    );
+    if (wonByConcurrentCall) {
+      enrollment.couponId = latest._id;
+      enrollment.couponRedeemed = true;
+      if (typeof enrollment.save === 'function') await enrollment.save().catch(() => {});
+      return { redeemed: true, alreadyRedeemed: true, reason: 'ALREADY_REDEEMED', coupon: latest };
+    }
 
+    await releaseCouponReservation({
+      code: normalizedCode,
+      enrollmentId: enrollment._id,
+      CouponModel,
+    }).catch(() => {});
+
+    return {
+      redeemed: false,
+      alreadyRedeemed: false,
+      reason: 'RESERVATION_LOST_OFFER_ENDED',
+      coupon: latest || coupon,
+    };
+  }
+
+  enrollment.couponId = updated._id;
+  enrollment.couponRedeemed = true;
+  if (typeof enrollment.save === 'function') await enrollment.save();
+
+  if (!skipAudit) {
     const candidateState = user
-      ? await resolveCandidateEnrollmentCategory(user)
+      ? await resolveCandidateEnrollmentCategory(user).catch(() => null)
       : null;
     const tierDef = updated.couponTier ? resolveCouponTierByInput(updated.couponTier) : null;
     await recordCouponAttempt({
-      student: user || { _id: studentId, email: studentEmail },
+      student: user || { _id: studentObjectId, email: studentEmail },
       coupon: updated,
       code: updated.code,
       candidateState,
@@ -681,10 +1342,10 @@ async function redeemCouponForEnrollment({ couponCode, enrollment, user = null }
         tierDef?.label || enrollment.programSnapshot?.programName || enrollment.packageName || '',
       enrollmentId: enrollment._id,
       reason: 'Successfully redeemed upon enrollment completion',
-    });
+    }).catch(() => {});
   }
 
-  return updated;
+  return { redeemed: true, alreadyRedeemed: false, reason: 'REDEEMED', coupon: updated };
 }
 
 /**
@@ -1149,6 +1810,19 @@ async function incrementCouponUsage(codeOrId) {
 }
 
 module.exports = {
+  NEWYEAR_COUPON_CODE,
+  NEWYEAR_DURATION_HOURS,
+  NEWYEAR_MAX_USES,
+  DEFAULT_RESERVATION_TTL_MS,
+  normalizeCouponCode,
+  formatIstDateTime,
+  ensureNewYearCoupon,
+  applyAdminActivationTiming,
+  getActiveReservations,
+  getOfferSummary,
+  reserveCouponSpot,
+  attachOrderIdToReservation,
+  releaseCouponReservation,
   computeCouponStatus,
   hasProgramConfiguration,
   buildProgramDetails,

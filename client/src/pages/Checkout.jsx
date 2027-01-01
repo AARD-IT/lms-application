@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  abandonRazorpayOrder,
   createRazorpayOrder,
   enrol,
   getActivationStatus,
@@ -164,7 +165,11 @@ export default function Checkout() {
       })
       .catch((err) => {
         if (!cancelled) {
-          setCouponError(toErrorMessage(err, 'Invalid coupon code.'));
+          setAppliedCoupon(null);
+          const msg = err?.response?.data?.offerEnded
+            ? 'Offer ended — full price applies.'
+            : toErrorMessage(err, 'Invalid coupon code.');
+          setCouponError(msg);
         }
       })
       .finally(() => {
@@ -289,16 +294,33 @@ export default function Checkout() {
               paymentId: response.razorpay_payment_id,
               signature: response.razorpay_signature,
             });
-            setResult({ granted: verified.granted, paid: true, transactionId: verified.transactionId });
-            if (verified.granted) {
-              setTimeout(() => navigate(isPackage ? '/my-courses' : `/my-courses/${course._id}`), 1800);
+            if (verified.reservationLost) {
+              setResult({
+                granted: false,
+                reservationLost: true,
+                refundInitiated: Boolean(verified.refundInitiated),
+                refundReference: verified.refundReference || '',
+                flaggedForAdmin: Boolean(verified.flaggedForAdmin),
+                message: verified.message,
+                transactionId: verified.transactionId,
+              });
+            } else {
+              setResult({ granted: verified.granted, paid: true, transactionId: verified.transactionId });
+              if (verified.granted) {
+                setTimeout(() => navigate(isPackage ? '/my-courses' : `/my-courses/${course._id}`), 1800);
+              }
             }
           } catch (err) {
             setError(toErrorMessage(err));
           }
           resolve();
         },
-        modal: { ondismiss: () => resolve() },
+        modal: {
+          ondismiss: () => {
+            abandonRazorpayOrder(order.orderId).catch(() => {});
+            resolve();
+          },
+        },
       });
 
       checkout.on('payment.failed', (response) => {
@@ -351,6 +373,50 @@ export default function Checkout() {
       setSubmitting(false);
     }
   };
+
+  if (result?.reservationLost) {
+    return (
+      <div className="mx-auto max-w-xl">
+        <section className="card p-8 text-center">
+          <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-amber-50 text-amber-600">
+            <TriangleAlert className="h-7 w-7" aria-hidden="true" />
+          </span>
+          <h2 className="mt-5 text-xl font-bold text-ink-900">
+            {result.refundInitiated ? 'Offer Ended — Automatic Refund Initiated' : 'Offer Ended — Flagged for Priority Refund'}
+          </h2>
+          <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-ink-600">{result.message}</p>
+          {result.refundReference && (
+            <p className="mt-3 font-mono text-[12px] text-ink-500">Refund ID: {result.refundReference}</p>
+          )}
+          {result.transactionId && (
+            <p className="mt-1 font-mono text-[12px] text-ink-500">Transaction {result.transactionId}</p>
+          )}
+          <div className="mt-7 flex flex-col gap-2.5 sm:flex-row sm:justify-center">
+            <Button
+              type="button"
+              onClick={() => {
+                setResult(null);
+                setAppliedCoupon(null);
+                setCouponInput('');
+                setCouponError('');
+                if (isPackage) {
+                  navigate(`/enrol/package/${activePackageId}`, { replace: true });
+                } else {
+                  navigate(`/courses/${course._id}/enrol`, { replace: true });
+                }
+              }}
+            >
+              Continue at Full Price ({formatPrice(basePrice)})
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            </Button>
+            <Button to="/courses" variant="secondary">
+              Back to Browse Courses
+            </Button>
+          </div>
+        </section>
+      </div>
+    );
+  }
 
   if (result) {
     const granted = result.granted || result.alreadyEnrolled;

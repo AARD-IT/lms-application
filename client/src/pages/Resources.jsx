@@ -15,6 +15,7 @@ import {
   FolderOpen,
   Link as LinkIcon,
   Lock,
+  Loader2,
   Presentation,
   Search,
   Sparkles,
@@ -25,6 +26,7 @@ import { usePageMeta } from '../components/layout/DashboardLayout.jsx';
 import Skeleton from '../components/common/Skeleton.jsx';
 import { ErrorState } from '../components/States.jsx';
 import { getMyResources, toErrorMessage } from '../api/client';
+import { openProtectedColabNotebook } from '../utils/colab.js';
 import { groupCourseResourcesByTopic } from '../utils/resourceTopics.js';
 
 const TYPE_CONFIG = {
@@ -68,57 +70,114 @@ function ResourceItemRow({ resource }) {
   const Icon = conf.icon;
   const itemAuthorized = Boolean(resource.resourcePath) && !resource.restricted;
   const maskedPath = itemAuthorized ? resource.resourcePath : null;
+  const isColabDirect = Boolean(itemAuthorized && resource.openInColab && resource.colabLaunchPath);
+  const [colabLaunching, setColabLaunching] = useState(false);
+  const [colabFeedback, setColabFeedback] = useState(null);
+
+  const handleOpenColab = async () => {
+    if (colabLaunching || !resource.colabLaunchPath) return;
+    setColabLaunching(true);
+    setColabFeedback(null);
+    try {
+      const result = await openProtectedColabNotebook({ colabPath: resource.colabLaunchPath });
+      if (result.popupBlocked && result.colabUrl) {
+        setColabFeedback({ type: 'popup', url: result.colabUrl, message: result.message });
+      }
+    } catch (err) {
+      setColabFeedback({ type: 'error', message: err.message });
+    } finally {
+      setColabLaunching(false);
+    }
+  };
 
   return (
     <div
-      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 rounded-xl border p-4 transition ${
+      className={`flex flex-col justify-between gap-2.5 rounded-xl border p-4 transition ${
         itemAuthorized
           ? 'border-ink-200/80 bg-white hover:border-primary-300 hover:shadow-xs'
           : 'border-ink-200/60 bg-white/70 opacity-90'
       }`}
     >
-      {/* Left: Type Icon, Title, Description, Type badge */}
-      <div className="flex items-start gap-3.5 min-w-0 flex-1">
-        <span className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl font-bold ${conf.iconBg}`}>
-          <Icon className="h-5 w-5" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2 mb-1">
-            <h4 className="text-sm font-semibold text-ink-900 break-words">{resource.title}</h4>
-            <span
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${conf.badgeClass}`}
-            >
-              {conf.label}
-            </span>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+        {/* Left: Type Icon, Title, Description, Type badge */}
+        <div className="flex items-start gap-3.5 min-w-0 flex-1">
+          <span className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl font-bold ${conf.iconBg}`}>
+            <Icon className="h-5 w-5" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2 mb-1">
+              <h4 className="text-sm font-semibold text-ink-900 break-words">{resource.title}</h4>
+              <span
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${conf.badgeClass}`}
+              >
+                {isColabDirect ? 'Google Colab' : conf.label}
+              </span>
+            </div>
+            {resource.description && (
+              <p className="text-xs text-ink-500 leading-relaxed line-clamp-2">{resource.description}</p>
+            )}
           </div>
-          {resource.description && (
-            <p className="text-xs text-ink-500 leading-relaxed line-clamp-2">{resource.description}</p>
+        </div>
+
+        {/* Right: Open in Colab (for Colab resources), Open Document Link Button (Authorized), or Locked Status */}
+        <div className="flex items-center gap-2 shrink-0 sm:self-center">
+          {isColabDirect ? (
+            <button
+              type="button"
+              onClick={handleOpenColab}
+              disabled={colabLaunching}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700 active:bg-primary-800 disabled:opacity-60"
+            >
+              {colabLaunching ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{colabLaunching ? 'Opening Colab…' : 'Open in Colab'}</span>
+            </button>
+          ) : itemAuthorized && maskedPath ? (
+            <Link
+              to={maskedPath}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700 active:bg-primary-800"
+            >
+              <span>Open {conf.label}</span>
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+          ) : itemAuthorized ? (
+            <span className="text-xs text-ink-400 italic">No link available</span>
+          ) : (
+            <span
+              className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-ink-50 px-3 py-1.5 text-xs font-medium text-ink-600"
+              title="Course access required to open this resource"
+            >
+              <Lock className="h-3.5 w-3.5 text-ink-400" />
+              <span>Locked</span>
+            </span>
           )}
         </div>
       </div>
 
-      {/* Right: Open Document Link Button (Authorized) or Locked Status (Unauthorized) */}
-      <div className="flex items-center gap-2 shrink-0 sm:self-center">
-        {itemAuthorized && maskedPath ? (
-          <Link
-            to={maskedPath}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-primary-700 active:bg-primary-800"
-          >
-            <span>Open {conf.label}</span>
-            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-          </Link>
-        ) : itemAuthorized ? (
-          <span className="text-xs text-ink-400 italic">No link available</span>
-        ) : (
-          <span
-            className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-ink-50 px-3 py-1.5 text-xs font-medium text-ink-600"
-            title="Course access required to open this resource"
-          >
-            <Lock className="h-3.5 w-3.5 text-ink-400" />
-            <span>Locked</span>
-          </span>
-        )}
-      </div>
+      {colabFeedback && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+            colabFeedback.type === 'error'
+              ? 'border-rose-200 bg-rose-50 text-rose-700'
+              : 'border-primary-200 bg-primary-50 text-primary-800'
+          }`}
+        >
+          <span>{colabFeedback.message}</span>
+          {colabFeedback.url && (
+            <a
+              href={colabFeedback.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-md bg-primary-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-primary-700"
+            >
+              Launch Colab <ExternalLink className="h-3 w-3" />
+            </a>
+          )}
+        </div>
+      )}
     </div>
   );
 }

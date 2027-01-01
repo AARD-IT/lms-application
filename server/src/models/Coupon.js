@@ -15,12 +15,33 @@ const redemptionSchema = new mongoose.Schema(
     studentName: { type: String, default: '' },
     studentEmail: { type: String, default: '' },
     transactionId: { type: String, default: '' },
+    paymentId: { type: String, default: '' },
     packageIdentifier: { type: String, default: '' },
     courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', default: null },
     originalAmount: { type: Number, default: 0 },
     discountAmount: { type: Number, default: 0 },
     finalAmount: { type: Number, default: 0 },
     redeemedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
+const reservationSchema = new mongoose.Schema(
+  {
+    enrollmentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Enrollment',
+      required: true,
+    },
+    studentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+    },
+    orderId: { type: String, default: '' },
+    transactionId: { type: String, default: '' },
+    reservedAt: { type: Date, default: Date.now },
+    expiresAt: { type: Date, required: true },
   },
   { _id: false }
 );
@@ -207,6 +228,15 @@ const couponSchema = new mongoose.Schema(
       default: true,
       index: true,
     },
+    firstActivatedAt: {
+      type: Date,
+      default: null,
+    },
+    activationDurationHours: {
+      type: Number,
+      default: null,
+      min: 1,
+    },
     startsAt: {
       type: Date,
       default: null,
@@ -226,6 +256,10 @@ const couponSchema = new mongoose.Schema(
     usedCount: {
       type: Number,
       default: 0,
+    },
+    reservations: {
+      type: [reservationSchema],
+      default: [],
     },
     redemptions: {
       type: [redemptionSchema],

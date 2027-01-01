@@ -31,6 +31,20 @@ const userSchema = new mongoose.Schema(
     bio: { type: String, default: '', trim: true },
     learningObjectives: { type: String, default: '', trim: true },
 
+    // --- work status & academic / organization registration details --------
+    workStatus: {
+      type: String,
+      enum: ['Student', 'Working', 'Professional', 'Unemployed', 'Career Gap', ''],
+      default: '',
+      trim: true,
+      index: true,
+    },
+    collegeName: { type: String, default: '', trim: true },
+    department: { type: String, default: '', trim: true },
+    yearOfStudy: { type: String, default: '', trim: true },
+    organizationName: { type: String, default: '', trim: true },
+    designation: { type: String, default: '', trim: true },
+
     // --- professional & employment details ---------------------------------
     currentDesignation: { type: String, default: '', trim: true },
     employmentStatus: {

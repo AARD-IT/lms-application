@@ -593,6 +593,11 @@ async function createRazorpayOrder(req, res, next) {
         return res.status(400).json({ error: 'You already have Full LMS access' });
       }
 
+      let enrollment = await Enrollment.findOne({ studentId, courseId: null, packageIdentifier: pkg.identifier });
+      if (enrollment?.status === 'completed') {
+        return res.status(400).json({ error: 'This package is already paid for. Contact support if it is not unlocked.' });
+      }
+
       let originalAmount = Number(pkg.price) || 0;
       let amount = originalAmount;
       let discountAmount = 0;
@@ -610,6 +615,7 @@ async function createRazorpayOrder(req, res, next) {
             targetType: pkg.identifier === 'full-lms' ? 'full_lms' : 'package',
             packageIdentifier: pkg.identifier,
             user: req.user,
+            enrollmentId: enrollment?._id || null,
           });
           originalAmount = disc.originalAmount;
           amount = disc.finalAmount;
@@ -632,17 +638,16 @@ async function createRazorpayOrder(req, res, next) {
               reason: couponErr.message,
             })
             .catch(() => {});
-          return res.status(400).json({ error: couponErr.message, code: couponErr.code || 'INVALID_COUPON' });
+          return res.status(400).json({
+            error: couponErr.message,
+            code: couponErr.code || 'INVALID_COUPON',
+            offerEnded: Boolean(couponErr.offerEnded),
+          });
         }
       }
 
       if (amount <= 0) {
         return res.status(400).json({ error: 'Total is ₹0 after discount — use free checkout to activate immediately.' });
-      }
-
-      let enrollment = await Enrollment.findOne({ studentId, courseId: null, packageIdentifier: pkg.identifier });
-      if (enrollment?.status === 'completed') {
-        return res.status(400).json({ error: 'This package is already paid for. Contact support if it is not unlocked.' });
       }
 
       if (!enrollment) {
@@ -672,6 +677,9 @@ async function createRazorpayOrder(req, res, next) {
         couponCode: appliedCoupon,
         couponId: null,
         couponRedeemed: false,
+        adminReviewRequired: false,
+        adminReviewStatus: '',
+        adminReviewReason: '',
         programSnapshot: programSnapshot || undefined,
         amount,
         currency: payments.currency || 'INR',
@@ -681,19 +689,64 @@ async function createRazorpayOrder(req, res, next) {
         createdAt: checkoutDate,
       });
 
-      const order = await razorpay.createOrder(payments, {
-        amount,
-        currency: enrollment.currency,
-        receipt: enrollment.transactionId,
-        notes: {
-          transactionId: enrollment.transactionId,
-          packageIdentifier: pkg.identifier,
-          studentId: String(studentId),
-          ...(appliedCoupon ? { couponCode: appliedCoupon } : {}),
-        },
-      });
+      // Ensure enrollment._id exists, then atomically reserve a coupon spot BEFORE creating the Razorpay order.
+      await enrollment.save();
+
+      let reservation = null;
+      if (appliedCoupon) {
+        try {
+          reservation = await couponService.reserveCouponSpot({
+            code: appliedCoupon,
+            enrollmentId: enrollment._id,
+            studentId,
+            transactionId: enrollment.transactionId,
+          });
+        } catch (reserveErr) {
+          return res.status(400).json({
+            error: reserveErr.message,
+            code: reserveErr.code || 'OFFER_ENDED',
+            offerEnded: Boolean(reserveErr.offerEnded),
+          });
+        }
+      }
+
+      let order;
+      try {
+        order = await razorpay.createOrder(payments, {
+          amount,
+          currency: enrollment.currency,
+          receipt: enrollment.transactionId,
+          notes: {
+            transactionId: enrollment.transactionId,
+            packageIdentifier: pkg.identifier,
+            studentId: String(studentId),
+            ...(appliedCoupon ? { couponCode: appliedCoupon } : {}),
+          },
+        });
+      } catch (rzpErr) {
+        if (appliedCoupon) {
+          await couponService
+            .releaseCouponReservation({
+              code: appliedCoupon,
+              enrollmentId: enrollment._id,
+            })
+            .catch(() => {});
+        }
+        throw rzpErr;
+      }
+
       enrollment.gatewayOrderId = order.id;
       await enrollment.save();
+
+      if (appliedCoupon) {
+        await couponService
+          .attachOrderIdToReservation({
+            code: appliedCoupon,
+            enrollmentId: enrollment._id,
+            orderId: order.id,
+          })
+          .catch(() => {});
+      }
 
       await Enrollment.collection.updateOne(
         { _id: enrollment._id },
@@ -713,7 +766,7 @@ async function createRazorpayOrder(req, res, next) {
             finalAmount: amount,
             paymentReference: enrollment.transactionId,
             enrollmentId: enrollment._id,
-            reason: 'Razorpay checkout started — awaiting payment completion',
+            reason: 'Razorpay checkout started — coupon spot reserved awaiting payment completion',
           })
           .catch(() => {});
       }
@@ -724,6 +777,7 @@ async function createRazorpayOrder(req, res, next) {
         amount: order.amount,
         currency: order.currency,
         transactionId: enrollment.transactionId,
+        reservationExpiresAt: reservation?.expiresAt ? new Date(reservation.expiresAt).toISOString() : null,
         name: branding.platformName,
         description: resolvedPackageName,
         prefill: { name: req.user.name, email: req.user.email, contact: req.user.phone || '' },
@@ -886,11 +940,35 @@ async function verifyRazorpayPayment(req, res, next) {
       });
     }
 
-    const { granted } = await markPaymentSuccessful(enrollment, {
+    const result = await markPaymentSuccessful(enrollment, {
       reference: paymentId,
+      paymentId,
       paymentSource: 'lms_razorpay',
     });
-    res.json({ status: 'completed', granted, transactionId: enrollment.transactionId, paymentSource: 'lms_razorpay' });
+
+    if (result.reservationLost) {
+      return res.json({
+        status: result.enrollment?.status || 'refunded',
+        granted: false,
+        reservationLost: true,
+        refundInitiated: Boolean(result.refundInitiated),
+        refundReference: result.refundReference || '',
+        flaggedForAdmin: Boolean(result.flaggedForAdmin),
+        adminReviewStatus: result.adminReviewStatus || '',
+        alreadyProcessed: Boolean(result.alreadyProcessed),
+        transactionId: enrollment.transactionId,
+        paymentSource: 'lms_razorpay',
+        message: result.message,
+      });
+    }
+
+    res.json({
+      status: 'completed',
+      granted: Boolean(result.granted),
+      alreadyProcessed: Boolean(result.alreadyProcessed),
+      transactionId: enrollment.transactionId,
+      paymentSource: 'lms_razorpay',
+    });
   } catch (err) {
     next(err);
   }
@@ -909,6 +987,39 @@ async function reportRazorpayFailure(req, res, next) {
       await markPaymentFailed(enrollment, { reason: String(reason || 'Payment was declined').slice(0, 300) });
     }
     res.json({ status: enrollment.status, transactionId: enrollment.transactionId });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/payments/razorpay/abandon  body: { orderId }
+ * Releases any active coupon reservation immediately when a learner dismisses/abandons checkout.
+ */
+async function abandonRazorpayOrder(req, res, next) {
+  try {
+    const { orderId } = req.body || {};
+    if (!orderId) return res.json({ released: false });
+    const enrollment = await Enrollment.findOne({ gatewayOrderId: orderId, studentId: req.user._id });
+    if (!enrollment) return res.json({ released: false });
+
+    if (enrollment.status === 'pending' && enrollment.couponCode && !enrollment.couponRedeemed) {
+      await couponService
+        .releaseCouponReservation({
+          code: enrollment.couponCode,
+          enrollmentId: enrollment._id,
+          orderId,
+        })
+        .catch(() => {});
+      enrollment.history.push({
+        status: 'pending',
+        note: 'Checkout closed before payment — coupon reservation released',
+      });
+      await enrollment.save().catch(() => {});
+      return res.json({ released: true, transactionId: enrollment.transactionId });
+    }
+
+    res.json({ released: false, transactionId: enrollment.transactionId });
   } catch (err) {
     next(err);
   }
@@ -960,9 +1071,16 @@ async function razorpayWebhook(req, res, next) {
       return res.json({ ok: true });
     }
 
-    if ((event === 'payment.captured' || event === 'order.paid') && enrollment.status !== 'completed') {
+    // Also prevent 1-time webhook duplicate warning when webhook arrives after late-payment settlement
+    const effectiveAlreadySettled =
+      enrollment.status === 'completed' ||
+      ['auto_refunded', 'pending_refund'].includes(enrollment.adminReviewStatus) ||
+      (payment?.id && Array.isArray(enrollment.settledPaymentIds) && enrollment.settledPaymentIds.includes(String(payment.id)));
+
+    if ((event === 'payment.captured' || event === 'order.paid') && !effectiveAlreadySettled) {
       await markPaymentSuccessful(enrollment, {
         reference: payment?.id,
+        paymentId: payment?.id,
         note: 'Confirmed by Razorpay webhook',
         paymentSource: 'lms_razorpay',
       });
@@ -1047,6 +1165,7 @@ module.exports = {
   createRazorpayOrder,
   verifyRazorpayPayment,
   reportRazorpayFailure,
+  abandonRazorpayOrder,
   razorpayWebhook,
   getPackageManagement,
   getRevenueReport,

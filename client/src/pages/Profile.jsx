@@ -114,6 +114,12 @@ export default function Profile() {
     learningObjectives: student?.learningObjectives || student?.bio || '',
     currentDesignation: student?.currentDesignation || '',
     employmentStatus: student?.employmentStatus || 'Fresher',
+    workStatus: student?.workStatus || '',
+    collegeName: student?.collegeName || '',
+    department: student?.department || '',
+    yearOfStudy: student?.yearOfStudy || '',
+    organizationName: student?.organizationName || '',
+    designation: student?.designation || '',
     hasCareerGap: Boolean(student?.hasCareerGap),
     careerGapDuration: student?.careerGapDuration || '',
     careerGapReason: student?.careerGapReason || '',
@@ -154,6 +160,12 @@ export default function Profile() {
         learningObjectives: student.learningObjectives || student.bio || '',
         currentDesignation: student.currentDesignation || '',
         employmentStatus: student.employmentStatus || 'Fresher',
+        workStatus: student.workStatus || '',
+        collegeName: student.collegeName || '',
+        department: student.department || '',
+        yearOfStudy: student.yearOfStudy || '',
+        organizationName: student.organizationName || '',
+        designation: student.designation || '',
         hasCareerGap: Boolean(student.hasCareerGap),
         careerGapDuration: student.careerGapDuration || '',
         careerGapReason: student.careerGapReason || '',
@@ -199,6 +211,12 @@ export default function Profile() {
         learningObjectives: student.learningObjectives || student.bio || '',
         currentDesignation: student.currentDesignation || '',
         employmentStatus: student.employmentStatus || 'Fresher',
+        workStatus: student.workStatus || '',
+        collegeName: student.collegeName || '',
+        department: student.department || '',
+        yearOfStudy: student.yearOfStudy || '',
+        organizationName: student.organizationName || '',
+        designation: student.designation || '',
         hasCareerGap: Boolean(student.hasCareerGap),
         careerGapDuration: student.careerGapDuration || '',
         careerGapReason: student.careerGapReason || '',
@@ -617,6 +635,57 @@ export default function Profile() {
           </div>
 
           <div className="mt-5 space-y-5">
+            {form.workStatus && (
+              <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-4">
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+                      Work Status
+                    </span>
+                    <p className="mt-1 text-sm font-semibold text-ink-900">{form.workStatus}</p>
+                  </div>
+                  {form.workStatus === 'Student' && (
+                    <>
+                      <div>
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+                          College Name
+                        </span>
+                        <p className="mt-1 text-sm text-ink-800">{form.collegeName || 'Not provided'}</p>
+                      </div>
+                      <div>
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+                          Department
+                        </span>
+                        <p className="mt-1 text-sm text-ink-800">{form.department || 'Not provided'}</p>
+                      </div>
+                      <div>
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+                          Year of Study
+                        </span>
+                        <p className="mt-1 text-sm text-ink-800">{form.yearOfStudy || 'Not provided'}</p>
+                      </div>
+                    </>
+                  )}
+                  {(form.workStatus === 'Working' || form.workStatus === 'Professional') && (
+                    <>
+                      <div>
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+                          Organization Name
+                        </span>
+                        <p className="mt-1 text-sm text-ink-800">{form.organizationName || 'Not provided'}</p>
+                      </div>
+                      <div>
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+                          Designation
+                        </span>
+                        <p className="mt-1 text-sm text-ink-800">{form.designation || 'Not provided'}</p>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <label htmlFor="employment-status" className="field-label">

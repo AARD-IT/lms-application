@@ -62,6 +62,14 @@ const PROGRESS_OPTIONS = [
   ['completed', 'Completed all courses'],
 ];
 
+const WORK_STATUS_FILTER_OPTIONS = [
+  'Student',
+  'Working',
+  'Professional',
+  'Unemployed',
+  'Career Gap',
+];
+
 const TASK_OPTIONS = [
   ['pending', 'Has tasks to submit'],
   ['overdue', 'Has overdue tasks'],
@@ -283,6 +291,7 @@ export default function AdminLearners() {
       search: params.get('search') || '',
       courseId: params.get('courseId') || '',
       status: params.get('status') || '',
+      workStatus: params.get('workStatus') || '',
       enrolment: params.get('enrolment') || '',
       payment: params.get('payment') || '',
       access: params.get('access') || '',
@@ -671,7 +680,7 @@ export default function AdminLearners() {
               <input
                 type="search"
                 className="w-full rounded-xl border border-ink-200 bg-ink-50/40 py-2.5 pl-10 pr-9 text-sm text-ink-900 placeholder:text-ink-400 transition focus:border-primary-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-primary-500/20"
-                placeholder="Search learners by name, email, or phone number..."
+                placeholder="Search learners by name, email, phone, college, or organization..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -700,7 +709,26 @@ export default function AdminLearners() {
           </div>
 
           {/* Filter Dropdowns Grid */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-4 xl:grid-cols-8">
+            {/* Work Status Filter */}
+            <div>
+              <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-500 mb-1">
+                Work Status
+              </label>
+              <select
+                className="h-10 w-full rounded-xl border border-ink-200 bg-white px-3 text-[13px] text-ink-800 transition focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
+                value={filters.workStatus}
+                onChange={(e) => setFilter('workStatus', e.target.value)}
+              >
+                <option value="">All Work Statuses</option>
+                {WORK_STATUS_FILTER_OPTIONS.map((ws) => (
+                  <option key={ws} value={ws}>
+                    {ws}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             {/* Program Enrolment Filter */}
             <div>
               <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-500 mb-1">
@@ -957,6 +985,24 @@ export default function AdminLearners() {
                                   ? `Active ${timeAgo(learner.lastActiveAt)}`
                                   : 'No activity yet'}
                               </p>
+                              {learner.workStatus && (
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-600">
+                                  <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700">
+                                    {learner.workStatus}
+                                  </span>
+                                  {learner.workStatus === 'Student' && learner.collegeName && (
+                                    <span className="truncate max-w-[11rem]" title={[learner.collegeName, learner.department, learner.yearOfStudy].filter(Boolean).join(' · ')}>
+                                      {[learner.collegeName, learner.department, learner.yearOfStudy].filter(Boolean).join(' · ')}
+                                    </span>
+                                  )}
+                                  {(learner.workStatus === 'Working' || learner.workStatus === 'Professional') &&
+                                    (learner.organizationName || learner.designation) && (
+                                      <span className="truncate max-w-[11rem]" title={[learner.designation, learner.organizationName].filter(Boolean).join(' @ ')}>
+                                        {[learner.designation, learner.organizationName].filter(Boolean).join(' @ ')}
+                                      </span>
+                                    )}
+                                </div>
+                              )}
                             </div>
                           </div>
                         </td>
@@ -1333,6 +1379,24 @@ export default function AdminLearners() {
                         <div className="flex items-center gap-2">
                           <Phone className="h-3.5 w-3.5 text-ink-400 shrink-0" />
                           <span>{learner.phone}</span>
+                        </div>
+                      )}
+                      {learner.workStatus && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700">
+                            {learner.workStatus}
+                          </span>
+                          {learner.workStatus === 'Student' && (learner.collegeName || learner.department) && (
+                            <span className="text-ink-600">
+                              {[learner.collegeName, learner.department, learner.yearOfStudy].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
+                          {(learner.workStatus === 'Working' || learner.workStatus === 'Professional') &&
+                            (learner.organizationName || learner.designation) && (
+                              <span className="text-ink-600">
+                                {[learner.designation, learner.organizationName].filter(Boolean).join(' @ ')}
+                              </span>
+                            )}
                         </div>
                       )}
                     </div>
