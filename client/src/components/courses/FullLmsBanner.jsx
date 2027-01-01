@@ -173,11 +173,22 @@ const CONFETTI_PIECES = [
 
 function formatCountdown(remainingMs) {
   const totalSeconds = Math.max(0, Math.floor(remainingMs / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;
   const pad = (n) => String(n).padStart(2, '0');
-  return `${pad(hours)}h : ${pad(minutes)}m : ${pad(seconds)}s`;
+  return `${days}d : ${pad(hours)}h : ${pad(minutes)}m : ${pad(seconds)}s`;
+}
+
+function formatDurationPhrase(hours) {
+  const h = Number(hours);
+  if (!Number.isFinite(h) || h <= 0) return '3 days';
+  if (h % 24 === 0) {
+    const days = h / 24;
+    return `${days} ${days === 1 ? 'day' : 'days'}`;
+  }
+  return `${h} ${h === 1 ? 'hour' : 'hours'}`;
 }
 
 function formatIstEndTime(isoValue, preformattedIst) {
@@ -353,7 +364,8 @@ export default function FullLmsBanner({
     ? Math.max(0, Date.parse(offerData.expiresAt) - effectiveServerNowMs)
     : 0;
   const countdownEnded = Boolean(offerData?.expiresAt && remainingMs <= 0);
-  const isOfferEnded = Boolean(offerData?.offerEnded || countdownEnded || offerData?.spotsLeft <= 0);
+  const isOfferEnded = Boolean(offerData?.offerEnded || countdownEnded);
+  const isAllSpotsReserved = Boolean(!isOfferEnded && offerData?.allSpotsReserved);
 
   const isFullUnlocked = Boolean(student?.fullAccess || activatedPkgIdentifier === 'full-lms');
   const activeCouponInfo = activationData?.activeCoupon || null;
@@ -368,6 +380,17 @@ export default function FullLmsBanner({
     if (offerData?.originalPrice != null) return Number(offerData.originalPrice);
     return 0;
   }, [fullLmsPackage?.price, offerData?.originalPrice]);
+
+  const offerValidityText = formatDurationPhrase(offerData?.durationHours ?? 72);
+  const offerDiscountText =
+    offerData?.discountType === 'flat'
+      ? formatPrice(Number(offerData?.discountAmount ?? offerData?.discountValue ?? 0))
+      : `${offerData?.discountPercent ?? offerData?.discountValue ?? 50}%`;
+  const offerMaxUses = offerData?.maxUses != null ? Number(offerData.maxUses) : null;
+  const bannerOriginalPrice = offerData?.originalPrice != null ? Number(offerData.originalPrice) : dbFullPrice;
+  const bannerFinalPrice =
+    !isOfferEnded && offerData?.finalPrice != null ? Number(offerData.finalPrice) : bannerOriginalPrice;
+  const bannerSavings = Math.max(0, bannerOriginalPrice - bannerFinalPrice);
 
   const registerDotRef = useCallback(
     (cardId) => (el) => {
@@ -504,12 +527,22 @@ export default function FullLmsBanner({
       setValidatedResult(null);
       const serverData = err?.response?.data || {};
       const serverMsg = toErrorMessage(err, 'Invalid or expired coupon code.');
+      const temporarilyReserved = Boolean(
+        serverData.temporarilyReserved || serverData.code === 'COUPON_TEMPORARILY_RESERVED'
+      );
       const ended = Boolean(
-        serverData.offerEnded ||
-          ['OFFER_ENDED', 'COUPON_EXPIRED', 'COUPON_EXHAUSTED'].includes(serverData.code)
+        !temporarilyReserved &&
+          (serverData.offerEnded || ['OFFER_ENDED', 'COUPON_EXPIRED', 'COUPON_EXHAUSTED'].includes(serverData.code))
       );
       setValidateOfferEnded(ended);
-      setValidateError(serverMsg || (ended ? 'Offer ended' : 'Invalid or expired coupon code.'));
+      setValidateError(
+        serverMsg ||
+          (temporarilyReserved
+            ? 'All spots are currently reserved. Please try again shortly.'
+            : ended
+            ? 'Offer ended'
+            : 'Invalid or expired coupon code.')
+      );
       return null;
     } finally {
       setValidatingCoupon(false);
@@ -796,13 +829,13 @@ export default function FullLmsBanner({
             className={`relative z-10 mt-4 rounded-[16px] border px-4 py-3 shadow-sm ${
               isOfferEnded
                 ? 'border-[#E2E8F0] bg-[#F8FAFC] text-[#475569]'
-                : 'border-[#F59E0B]/40 bg-gradient-to-r from-[#FFFBEB] via-[#FEF3C7]/70 to-[#EFF6FF] text-[#0F1B33]'
+                : 'border-[#F59E0B]/45 bg-gradient-to-r from-[#FFFBEB] via-[#FEF3C7]/75 to-[#EFF6FF] text-[#0F1B33]'
             }`}
           >
-            <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
-              <div className="flex flex-wrap items-center gap-2 text-[12.5px] sm:text-[13px]">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+              <div className="flex flex-wrap items-center gap-2 text-[12.5px] sm:text-[13px] min-w-0">
                 <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide ${
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide ${
                     isOfferEnded
                       ? 'bg-[#E2E8F0] text-[#475569]'
                       : 'bg-[#1D4ED8] text-white'
@@ -811,18 +844,30 @@ export default function FullLmsBanner({
                   <Sparkles className="h-3 w-3" aria-hidden="true" />
                   {isOfferEnded ? 'Offer ended' : 'Limited Offer'}
                 </span>
-                <p className="font-semibold">
-                  New Year Offer: use code{' '}
-                  <span className="rounded bg-white/90 px-1.5 py-0.5 font-mono font-extrabold text-[#1D4ED8] ring-1 ring-[#BFDBFE]">
+                <p className="font-semibold leading-snug text-[#0F1B33]">
+                  Happy New Year 2027! Use coupon code{' '}
+                  <span className="rounded bg-white/95 px-1.5 py-0.5 font-mono font-extrabold text-[#1D4ED8] ring-1 ring-[#BFDBFE]">
                     {offerData.code || 'NEWYEAR50'}
                   </span>{' '}
-                  for 50% off the full LMS. Valid for 48 hours, first {offerData.maxUses ?? 50} subscribers only.
+                  to get {offerDiscountText} off the full LMS. Valid for {offerValidityText}
+                  {offerMaxUses ? `, first ${offerMaxUses} subscribers only` : ''}.
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 {!isOfferEnded ? (
                   <>
+                    {bannerOriginalPrice > 0 && (
+                      <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#F59E0B]/60 bg-white px-3.5 py-1.5 shadow-2xs">
+                        <span className="text-[12px] font-semibold text-[#475569]">
+                          Full LMS Price:
+                        </span>
+                        <span className="text-[16px] font-black tracking-tight text-[#0F1B33] tabular-nums sm:text-[17px]">
+                          {formatPrice(bannerOriginalPrice)}
+                        </span>
+                      </div>
+                    )}
+
                     <button
                       type="button"
                       onClick={handleCopyOfferCode}
@@ -846,9 +891,15 @@ export default function FullLmsBanner({
                       <span>{formatCountdown(remainingMs)}</span>
                     </span>
 
-                    <span className="inline-flex h-8 items-center rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11.5px] font-bold tabular-nums text-emerald-800">
-                      {offerData.spotsLeft} / {offerData.maxUses ?? 50} spots left
-                    </span>
+                    {isAllSpotsReserved && (
+                      <span
+                        role="status"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900"
+                      >
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+                        <span>All spots are currently reserved. Please try again shortly.</span>
+                      </span>
+                    )}
                   </>
                 ) : (
                   <span className="inline-flex h-8 items-center rounded-lg border border-red-200 bg-red-50 px-3 text-[12px] font-bold text-red-700">
@@ -995,7 +1046,7 @@ export default function FullLmsBanner({
                       id="ny-offer-heading"
                       className="bg-gradient-to-r from-[#FFF7CC] via-[#FCD34D] to-[#F59E0B] bg-clip-text text-4xl font-black tracking-tight text-transparent sm:text-5xl"
                     >
-                      50% OFF
+                      {offerData ? `${offerDiscountText} OFF` : '50% OFF'}
                     </h2>
                     <span className="text-base font-extrabold text-white/95 sm:text-xl">
                       Full LMS System
@@ -1003,19 +1054,23 @@ export default function FullLmsBanner({
                   </div>
 
                   <p id="ny-offer-subtext" className="mt-1.5 text-xs font-medium text-blue-100 sm:text-sm">
-                    Apply this coupon to unlock all Full LMS courses, projects &amp; career portals.
+                    Happy New Year 2027! Use coupon code {offerData?.code || 'NEWYEAR50'} to get {offerDiscountText}{' '}
+                    off the full LMS. Valid for {offerValidityText}
+                    {offerMaxUses ? `, first ${offerMaxUses} subscribers only` : ''}.
                   </p>
 
                   {/* Offer Rules Badges */}
                   <div className="mt-3 flex flex-wrap gap-2">
                     <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-bold text-[#FEF3C7]">
                       <Clock className="h-3.5 w-3.5 text-[#FBBF24]" aria-hidden="true" />
-                      <span>Valid for 48 hours only</span>
+                      <span>Valid for {offerValidityText} only</span>
                     </span>
-                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-bold text-[#FEF3C7]">
-                      <Users className="h-3.5 w-3.5 text-[#FBBF24]" aria-hidden="true" />
-                      <span>Only for the first {offerData?.maxUses ?? 50} subscribers</span>
-                    </span>
+                    {offerMaxUses && (
+                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-bold text-[#FEF3C7]">
+                        <Users className="h-3.5 w-3.5 text-[#FBBF24]" aria-hidden="true" />
+                        <span>Only for the first {offerMaxUses} subscribers</span>
+                      </span>
+                    )}
                   </div>
 
                   {/* Highlighted NEWYEAR50 Code Box + Copy */}
@@ -1051,7 +1106,7 @@ export default function FullLmsBanner({
                     </button>
                   </div>
 
-                  {/* Server-Synced IST End Date, Live Countdown & Spots Left */}
+                  {/* Server-Synced IST End Date, Live Countdown & Highlighted Price Box */}
                   <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
                     <div className="rounded-xl border border-white/15 bg-white/[0.08] px-3 py-2">
                       <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-blue-200">
@@ -1081,16 +1136,39 @@ export default function FullLmsBanner({
                       </p>
                     </div>
 
-                    <div className="rounded-xl border border-white/15 bg-white/[0.08] px-3 py-2">
-                      <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-blue-200">
-                        <Users className="h-3 w-3 text-[#FBBF24]" aria-hidden="true" />
-                        <span>Subscribers Left</span>
+                    <div className="rounded-xl border border-[#FBBF24]/55 bg-[#071130]/75 px-3 py-2">
+                      <p className="flex items-center justify-between gap-1 text-[10px] font-bold uppercase tracking-wider text-[#FDE68A]">
+                        <span>New Year Offer</span>
+                        {!isOfferEnded && bannerSavings > 0 && (
+                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-extrabold text-emerald-300">
+                            Save {formatPrice(bannerSavings)}
+                          </span>
+                        )}
                       </p>
-                      <p className="mt-0.5 text-xs font-extrabold tabular-nums text-white">
-                        {offerData ? `${offerData.spotsLeft} / ${offerData.maxUses ?? 50} spots left` : 'Loading…'}
-                      </p>
+                      {bannerOriginalPrice > 0 ? (
+                        <div className="mt-0.5 space-y-0.5">
+                          <p className="text-[11px] font-medium text-blue-200 line-through tabular-nums">
+                            Full LMS Price: {formatPrice(bannerOriginalPrice)}
+                          </p>
+                          <p className="text-xs font-black text-white tabular-nums">
+                            New Year Price: <span className="text-[#FDE68A]">{formatPrice(bannerFinalPrice)}</span>
+                          </p>
+                        </div>
+                      ) : (
+                        <p className="mt-0.5 text-xs font-extrabold text-white">Loading…</p>
+                      )}
                     </div>
                   </div>
+
+                  {isAllSpotsReserved && (
+                    <div
+                      role="status"
+                      className="mt-2.5 flex items-center gap-2 rounded-xl border border-amber-300/60 bg-amber-500/20 px-3 py-2 text-xs font-bold text-[#FEF3C7]"
+                    >
+                      <AlertCircle className="h-4 w-4 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+                      <span>All spots are currently reserved. Please try again shortly.</span>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1245,7 +1323,7 @@ export default function FullLmsBanner({
                         {hasAppliedDiscount
                           ? ` (${validatedResult.code})`
                           : canPreviewLiveNewYear
-                          ? ` (${offerData?.code || 'NEWYEAR50'} · 50% OFF)`
+                          ? ` (${offerData?.code || 'NEWYEAR50'} · ${offerDiscountText} OFF)`
                           : ''}
                       </span>
                       <span className="font-bold tabular-nums text-emerald-700">

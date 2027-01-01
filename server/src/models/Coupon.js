@@ -237,6 +237,10 @@ const couponSchema = new mongoose.Schema(
       default: null,
       min: 1,
     },
+    newYear72hMigratedAt: {
+      type: Date,
+      default: null,
+    },
     startsAt: {
       type: Date,
       default: null,

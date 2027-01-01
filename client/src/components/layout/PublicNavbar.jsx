@@ -12,6 +12,7 @@ const links = [
   { to: '/courses?view=categories', label: 'Categories' },
   { to: '/#about', label: 'About' },
   { to: '/#contact', label: 'Contact' },
+  { href: 'https://analyticsavenue.in', label: 'Business Services', external: true },
 ];
 
 /**
@@ -40,7 +41,7 @@ export default function PublicNavbar() {
     };
   }, [menuOpen]);
 
-  const isHashLink = (to) => to.includes('#');
+  const isHashLink = (to) => typeof to === 'string' && to.includes('#');
 
   return (
     <header
@@ -51,7 +52,7 @@ export default function PublicNavbar() {
       }`}
     >
       <div
-        className={`container flex items-center gap-3 transition-all duration-300 lg:gap-8 ${
+        className={`container flex items-center gap-3 transition-all duration-300 lg:gap-4 xl:gap-8 ${
           scrolled ? 'h-14' : 'h-16 lg:h-[4.5rem]'
         }`}
       >
@@ -59,11 +60,21 @@ export default function PublicNavbar() {
 
         <nav aria-label="Main" className="hidden items-center gap-1 lg:flex">
           {links.map((link) =>
-            isHashLink(link.to) ? (
+            link.external ? (
+              <a
+                key={link.href}
+                href={link.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="whitespace-nowrap rounded-lg px-2.5 py-2 text-sm font-medium text-ink-600 transition hover:bg-ink-50 hover:text-ink-900 xl:px-3"
+              >
+                {link.label}
+              </a>
+            ) : isHashLink(link.to) ? (
               <a
                 key={link.to}
                 href={link.to}
-                className="rounded-lg px-3 py-2 text-sm font-medium text-ink-600 transition hover:bg-ink-50 hover:text-ink-900"
+                className="whitespace-nowrap rounded-lg px-2.5 py-2 text-sm font-medium text-ink-600 transition hover:bg-ink-50 hover:text-ink-900 xl:px-3"
               >
                 {link.label}
               </a>
@@ -73,7 +84,7 @@ export default function PublicNavbar() {
                 to={link.to}
                 end={link.end}
                 className={({ isActive }) =>
-                  `rounded-lg px-3 py-2 text-sm font-medium transition hover:bg-ink-50 hover:text-ink-900 ${
+                  `whitespace-nowrap rounded-lg px-2.5 py-2 text-sm font-medium transition hover:bg-ink-50 hover:text-ink-900 xl:px-3 ${
                     isActive ? 'text-primary-700' : 'text-ink-600'
                   }`
                 }
@@ -134,7 +145,18 @@ export default function PublicNavbar() {
           >
             <nav aria-label="Mobile" className="container flex flex-col gap-1 py-4">
               {links.map((link) =>
-                isHashLink(link.to) ? (
+                link.external ? (
+                  <a
+                    key={link.href}
+                    href={link.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setMenuOpen(false)}
+                    className="rounded-lg px-3 py-3 text-sm font-medium text-ink-700 transition hover:bg-ink-50"
+                  >
+                    {link.label}
+                  </a>
+                ) : isHashLink(link.to) ? (
                   <a
                     key={link.to}
                     href={link.to}

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertCircle,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   FileText,
@@ -9,6 +11,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  RotateCcw,
   Save,
   Trash2,
   Video,
@@ -26,8 +29,10 @@ import {
   getCourses,
   toErrorMessage,
   updateCourse,
+  updateCourseStudyMaterialCount,
   updateResource,
 } from '../../api/client';
+import { useAuth } from '../../context/AuthContext.jsx';
 import { safeExternalUrl } from '../../utils/url.js';
 import { usePageMeta } from '../../components/layout/DashboardLayout.jsx';
 import Button from '../../components/common/Button.jsx';
@@ -47,6 +52,7 @@ import { EmptyRow, LoadingRow, PageHeader, Panel, Pill, StatTile, formatMoney, u
 const slugify = (title) => title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
 
 export default function AdminCourses() {
+  const { isSuperAdmin } = useAuth();
   const flash = useFlash();
   const [courses, setCourses] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -61,9 +67,12 @@ export default function AdminCourses() {
     description: '',
     date: new Date().toISOString().split('T')[0],
     driveLink: '',
-    studyMaterialCount: '0',
   });
   const [addingLesson, setAddingLesson] = useState(false);
+
+  const [courseMaterialDrafts, setCourseMaterialDrafts] = useState({});
+  const [savingCourseMaterial, setSavingCourseMaterial] = useState({});
+  const [courseMaterialStatus, setCourseMaterialStatus] = useState({});
 
   const [newResource, setNewResource] = useState({ courseId: '', title: '', description: '', url: '', type: 'pdf' });
   const [addingResource, setAddingResource] = useState(false);
@@ -130,17 +139,9 @@ export default function AdminCourses() {
 
   const handleAddLesson = async (e) => {
     e.preventDefault();
-    const rawCount = String(newLesson.studyMaterialCount ?? '0').trim() || '0';
-    if (!/^\d+$/.test(rawCount)) {
-      flash.error('Study material count must be a non-negative whole number (0 or greater).');
-      return;
-    }
     setAddingLesson(true);
     try {
-      const created = await addLesson({
-        ...newLesson,
-        studyMaterialCount: Number(rawCount),
-      });
+      const created = await addLesson(newLesson);
       flash.success(`Lesson "${created.title}" added.`);
       setCourseLessons((prev) =>
         prev[newLesson.courseId] ? { ...prev, [newLesson.courseId]: [...prev[newLesson.courseId], created] } : prev
@@ -149,7 +150,7 @@ export default function AdminCourses() {
         prev.map((c) => (c._id === newLesson.courseId ? { ...c, lessons: [...(c.lessons || []), created._id] } : c))
       );
       fetchCourseStats();
-      setNewLesson({ ...newLesson, title: '', description: '', driveLink: '', studyMaterialCount: '0' });
+      setNewLesson({ ...newLesson, title: '', description: '', driveLink: '' });
     } catch (err) {
       flash.error(toErrorMessage(err));
     } finally {
@@ -169,6 +170,17 @@ export default function AdminCourses() {
       setCourseResources((prev) =>
         prev[newResource.courseId] ? { ...prev, [newResource.courseId]: [...prev[newResource.courseId], created] } : prev
       );
+      setCourses((prev) =>
+        prev.map((c) => {
+          if (c._id !== newResource.courseId) return c;
+          const nextActual = Number(c.actualResourceCount || 0) + 1;
+          return {
+            ...c,
+            actualResourceCount: nextActual,
+            studyMaterialCount: c.isManualStudyMaterialCount ? c.studyMaterialCount : nextActual,
+          };
+        })
+      );
       flash.success(`Resource "${created.title}" added. Learners with this course can open it from the Resources button under each lesson.`);
       setNewResource({ ...newResource, title: '', description: '', url: '' });
     } catch (err) {
@@ -183,6 +195,17 @@ export default function AdminCourses() {
     try {
       await deleteResource(resourceId);
       setCourseResources((prev) => ({ ...prev, [courseId]: prev[courseId].filter((r) => r.id !== resourceId && r._id !== resourceId) }));
+      setCourses((prev) =>
+        prev.map((c) => {
+          if (c._id !== courseId) return c;
+          const nextActual = Math.max(0, Number(c.actualResourceCount || 0) - 1);
+          return {
+            ...c,
+            actualResourceCount: nextActual,
+            studyMaterialCount: c.isManualStudyMaterialCount ? c.studyMaterialCount : nextActual,
+          };
+        })
+      );
       flash.success(`Resource "${resourceTitle}" deleted.`);
     } catch (err) {
       flash.error(toErrorMessage(err));
@@ -322,7 +345,21 @@ export default function AdminCourses() {
     e.stopPropagation();
     try {
       const updated = await updateCourse(courseId, editingCourseData);
-      setCourses((prev) => prev.map((c) => (c._id === courseId ? { ...c, ...updated } : c)));
+      setCourses((prev) =>
+        prev.map((c) => {
+          if (c._id !== courseId) return c;
+          return {
+            ...c,
+            ...updated,
+            studyMaterialCount: c.isManualStudyMaterialCount
+              ? c.manualStudyMaterialCount
+              : updated.studyMaterialCount ?? c.studyMaterialCount,
+            manualStudyMaterialCount: c.manualStudyMaterialCount ?? updated.studyMaterialCount ?? null,
+            isManualStudyMaterialCount: Boolean(c.isManualStudyMaterialCount),
+            actualResourceCount: c.actualResourceCount ?? 0,
+          };
+        })
+      );
       setEditingCourseId(null);
       flash.success('Course updated.');
     } catch (err) {
@@ -334,11 +371,114 @@ export default function AdminCourses() {
   const handleSaveCourseContent = async (courseId, payload) => {
     try {
       const updated = await updateCourse(courseId, payload);
-      setCourses((prev) => prev.map((c) => (c._id === courseId ? { ...c, ...updated } : c)));
+      setCourses((prev) =>
+        prev.map((c) => {
+          if (c._id !== courseId) return c;
+          return {
+            ...c,
+            ...updated,
+            studyMaterialCount: c.isManualStudyMaterialCount
+              ? c.manualStudyMaterialCount
+              : updated.studyMaterialCount ?? c.studyMaterialCount,
+            manualStudyMaterialCount: c.manualStudyMaterialCount ?? updated.studyMaterialCount ?? null,
+            isManualStudyMaterialCount: Boolean(c.isManualStudyMaterialCount),
+            actualResourceCount: c.actualResourceCount ?? 0,
+          };
+        })
+      );
       flash.success(`"${updated.title}" updated.`);
       return updated;
     } catch (err) {
       throw new Error(toErrorMessage(err));
+    }
+  };
+
+  const applyCourseMaterialResult = (courseId, res) => {
+    setCourses((prev) =>
+      prev.map((c) =>
+        c._id === courseId
+          ? {
+              ...c,
+              studyMaterialCount: res.studyMaterialCount,
+              manualStudyMaterialCount: res.manualStudyMaterialCount,
+              isManualStudyMaterialCount: Boolean(res.isManualStudyMaterialCount),
+              actualResourceCount: res.actualResourceCount,
+            }
+          : c
+      )
+    );
+    setCourseMaterialDrafts((prev) => ({
+      ...prev,
+      [courseId]: String(res.studyMaterialCount ?? res.actualResourceCount ?? 0),
+    }));
+  };
+
+  const handleSaveCourseMaterialCount = async (course) => {
+    if (!isSuperAdmin) return;
+    const courseId = String(course._id);
+    const defaultVal = String(
+      course.isManualStudyMaterialCount
+        ? course.manualStudyMaterialCount
+        : course.studyMaterialCount ?? course.actualResourceCount ?? 0
+    );
+    const rawDraft = String(courseMaterialDrafts[courseId] ?? defaultVal).trim();
+    if (!/^\d+$/.test(rawDraft)) {
+      const msg = 'Failed: Enter a whole number (0 or more).';
+      setCourseMaterialStatus((prev) => ({ ...prev, [courseId]: { type: 'error', text: msg } }));
+      flash.error(msg);
+      return;
+    }
+
+    const parsed = Number(rawDraft);
+    setSavingCourseMaterial((prev) => ({ ...prev, [courseId]: true }));
+    setCourseMaterialStatus((prev) => ({ ...prev, [courseId]: null }));
+    try {
+      const res = await updateCourseStudyMaterialCount(courseId, parsed);
+      applyCourseMaterialResult(courseId, res);
+      setCourseMaterialStatus((prev) => ({
+        ...prev,
+        [courseId]: { type: 'success', text: `Saved (${res.studyMaterialCount})` },
+      }));
+      flash.success(`Total Materials for "${course.title}" updated to ${res.studyMaterialCount}.`);
+    } catch (err) {
+      const msg = toErrorMessage(err, 'Failed to update Total Materials.');
+      setCourseMaterialStatus((prev) => ({
+        ...prev,
+        [courseId]: { type: 'error', text: `Failed: ${msg}` },
+      }));
+      flash.error(msg);
+    } finally {
+      setSavingCourseMaterial((prev) => ({ ...prev, [courseId]: false }));
+    }
+  };
+
+  const handleResetCourseMaterialCount = async (course) => {
+    if (!isSuperAdmin) return;
+    const courseId = String(course._id);
+    setSavingCourseMaterial((prev) => ({ ...prev, [courseId]: true }));
+    setCourseMaterialStatus((prev) => ({ ...prev, [courseId]: null }));
+    try {
+      const res = await updateCourseStudyMaterialCount(courseId, null);
+      applyCourseMaterialResult(courseId, res);
+      setCourseMaterialStatus((prev) => ({
+        ...prev,
+        [courseId]: {
+          type: 'success',
+          text: `Saved — reset to automatic (${res.actualResourceCount})`,
+        },
+      }));
+      flash.success(
+        `Total Materials for "${course.title}" reset to automatic (${res.actualResourceCount}).`
+      );
+    } catch (err) {
+      const msg = toErrorMessage(err, 'Failed to reset Total Materials.');
+      setCourseMaterialStatus((prev) => ({
+        ...prev,
+        [courseId]: { type: 'error', text: `Failed: ${msg}` },
+      }));
+      flash.error(msg);
+    } finally {
+      setSavingCourseMaterial((prev) => ({ ...prev, [courseId]: false }));
     }
   };
 
@@ -456,17 +596,7 @@ export default function AdminCourses() {
                 onChange={(e) => setNewLesson({ ...newLesson, description: e.target.value })}
               />
             </div>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Input label="Date" type="date" required value={newLesson.date} onChange={(e) => setNewLesson({ ...newLesson, date: e.target.value })} />
-              <Input
-                label="Study material count"
-                type="number"
-                min={0}
-                step={1}
-                value={newLesson.studyMaterialCount}
-                onChange={(e) => setNewLesson({ ...newLesson, studyMaterialCount: e.target.value })}
-              />
-            </div>
+            <Input label="Date" type="date" required value={newLesson.date} onChange={(e) => setNewLesson({ ...newLesson, date: e.target.value })} />
             <Input
               label="Google Drive video link"
               type="url"
@@ -659,6 +789,140 @@ export default function AdminCourses() {
 
                   {isOpen && (
                     <div className="space-y-5 border-t border-ink-100 bg-ink-50/50 px-6 py-5">
+                      {/* Super Admin Course-Level Total Materials Override */}
+                      {(() => {
+                        const cid = String(course._id);
+                        const liveResourcesLoaded = Array.isArray(courseResources[cid]);
+                        const actualResourceCount = liveResourcesLoaded
+                          ? courseResources[cid].length
+                          : Math.max(0, Math.floor(Number(course.actualResourceCount) || 0));
+                        const isManual = Boolean(course.isManualStudyMaterialCount);
+                        const displayedTotal = Math.max(
+                          0,
+                          Math.floor(
+                            Number(
+                              isManual
+                                ? course.manualStudyMaterialCount
+                                : course.studyMaterialCount ?? actualResourceCount
+                            ) || 0
+                          )
+                        );
+                        const draftVal =
+                          courseMaterialDrafts[cid] ??
+                          String(isManual ? course.manualStudyMaterialCount : actualResourceCount);
+                        const isMismatch = isManual && displayedTotal !== actualResourceCount;
+                        const statusNote = courseMaterialStatus[cid];
+                        const isSavingMat = Boolean(savingCourseMaterial[cid]);
+
+                        return (
+                          <div className="rounded-xl border border-ink-200 bg-white p-4 shadow-2xs">
+                            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <FileText className="h-4 w-4 text-primary-600" aria-hidden="true" />
+                                  <label
+                                    htmlFor={`course-total-materials-${cid}`}
+                                    className="text-sm font-bold text-ink-900"
+                                  >
+                                    Total Materials
+                                  </label>
+                                  <span
+                                    className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                      isManual
+                                        ? 'bg-primary-50 text-primary-700 border border-primary-200'
+                                        : 'bg-ink-100 text-ink-600'
+                                    }`}
+                                  >
+                                    {isManual ? 'Manual total' : 'Automatic'}
+                                  </span>
+                                  <span className="rounded-md border border-ink-200 bg-ink-50 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-ink-700">
+                                    Actual resources: {actualResourceCount}
+                                  </span>
+                                  {isMismatch && (
+                                    <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                                      Differs from actual ({actualResourceCount})
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-xs text-ink-500">
+                                  Set one whole-number total (0 or more) displayed to learners across Browse Courses, Course Details, and Resources. Resetting uses the actual uploaded resource count ({actualResourceCount}).
+                                </p>
+                              </div>
+
+                              {isSuperAdmin ? (
+                                <div className="flex flex-col items-start gap-2 sm:items-end shrink-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <input
+                                      id={`course-total-materials-${cid}`}
+                                      type="number"
+                                      min={0}
+                                      step={1}
+                                      disabled={isSavingMat}
+                                      value={draftVal}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setCourseMaterialDrafts((prev) => ({ ...prev, [cid]: val }));
+                                        setCourseMaterialStatus((prev) => ({ ...prev, [cid]: null }));
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          handleSaveCourseMaterialCount(course);
+                                        }
+                                      }}
+                                      className="h-9 w-24 rounded-lg border border-ink-200 bg-white px-3 text-sm font-semibold tabular-nums text-ink-900 focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:opacity-60"
+                                    />
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="primary"
+                                      loading={isSavingMat}
+                                      disabled={isSavingMat}
+                                      onClick={() => handleSaveCourseMaterialCount(course)}
+                                    >
+                                      <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Update</span>
+                                    </Button>
+                                    {isManual && (
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="secondary"
+                                        disabled={isSavingMat}
+                                        onClick={() => handleResetCourseMaterialCount(course)}
+                                      >
+                                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <span>Reset to automatic</span>
+                                      </Button>
+                                    )}
+                                  </div>
+
+                                  {statusNote && (
+                                    <p
+                                      role="status"
+                                      className={`inline-flex items-center gap-1 text-xs font-semibold ${
+                                        statusNote.type === 'error' ? 'text-red-600' : 'text-emerald-700'
+                                      }`}
+                                    >
+                                      {statusNote.type === 'error' ? (
+                                        <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                                      ) : (
+                                        <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      )}
+                                      <span>{statusNote.text}</span>
+                                    </p>
+                                  )}
+                                </div>
+                              ) : (
+                                <p className="text-xs font-medium text-ink-500">
+                                  Only Super Admins can edit Total Materials.
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
+
                       {/* Thumbnail, intro video, formatted copy, package,
                           pricing and publishing — what Browse Courses reads. */}
                       <CourseContentEditor course={course} onSave={handleSaveCourseContent} onSaved={fetchCourseStats} />

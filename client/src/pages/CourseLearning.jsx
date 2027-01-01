@@ -686,11 +686,6 @@ export default function CourseLearning() {
                       <span className="text-xs text-ink-500">
                         {formatDuration(lesson.duration)}
                       </span>
-                      <span className="inline-flex items-center gap-1 rounded-md bg-ink-100 px-2 py-0.5 text-xs font-medium text-ink-700 tabular-nums">
-                        <FileText className="h-3.5 w-3.5 text-ink-500" aria-hidden="true" />
-                        {Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0))}{' '}
-                        {Math.floor(Number(lesson.studyMaterialCount) || 0) === 1 ? 'interview activity' : 'interview activities'}
-                      </span>
                     </div>
                     <h1 className="mt-3 text-xl font-bold tracking-tight text-ink-900 sm:text-2xl">
                       {lesson.title}

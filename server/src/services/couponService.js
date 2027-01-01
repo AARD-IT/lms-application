@@ -17,7 +17,7 @@ const {
 } = require('./learnerSheetsSyncService');
 
 const NEWYEAR_COUPON_CODE = 'NEWYEAR50';
-const NEWYEAR_DURATION_HOURS = 48;
+const NEWYEAR_DURATION_HOURS = 72;
 const NEWYEAR_MAX_USES = 50;
 const DEFAULT_RESERVATION_TTL_MS = Number(process.env.COUPON_RESERVATION_TTL_MS) || 15 * 60 * 1000;
 
@@ -84,38 +84,50 @@ function getClaimedCount(coupon, now = new Date(), { excludeStudentId = null, ex
 
 /**
  * Ensures the timed promo coupon NEWYEAR50 exists in MongoDB (initially inactive
- * until an admin activates it, triggering its single 48-hour countdown).
+ * until an admin activates it, triggering its single 3-day / 72-hour countdown).
+ * Performs the 48h -> 72h migration strictly once (`newYear72hMigratedAt`), after which
+ * startup, listing, and offer requests never overwrite admin edits.
  */
 async function ensureNewYearCoupon({ CouponModel = Coupon } = {}) {
   try {
     const existing = await CouponModel.findOne({ code: NEWYEAR_COUPON_CODE });
     if (existing) {
-      let dirty = false;
-      if (existing.activationDurationHours == null) {
+      if (existing.newYear72hMigratedAt) {
+        return existing;
+      }
+
+      if (existing.activationDurationHours == null || Number(existing.activationDurationHours) === 48) {
         existing.activationDurationHours = NEWYEAR_DURATION_HOURS;
-        dirty = true;
+      }
+      if (existing.firstActivatedAt) {
+        const targetHours = Number(existing.activationDurationHours || NEWYEAR_DURATION_HOURS);
+        existing.expiresAt = new Date(
+          new Date(existing.firstActivatedAt).getTime() + targetHours * 60 * 60 * 1000
+        );
       }
       if (existing.maxUses == null) {
         existing.maxUses = NEWYEAR_MAX_USES;
-        dirty = true;
       }
       if (existing.perUserLimit == null) {
         existing.perUserLimit = 1;
-        dirty = true;
       }
       if (!existing.applicableTo || existing.applicableTo === 'all') {
         existing.applicableTo = 'full_lms';
         existing.packageIdentifiers = ['full-lms'];
-        dirty = true;
       }
-      if (dirty) await existing.save();
+      if (typeof existing.description === 'string' && existing.description.includes('48 hours')) {
+        existing.description = existing.description.replace(/48 hours/gi, '3 days');
+      }
+
+      existing.newYear72hMigratedAt = new Date();
+      await existing.save();
       return existing;
     }
 
     return await CouponModel.create({
       code: NEWYEAR_COUPON_CODE,
       description:
-        'New Year Offer: 50% off the Full LMS System. Valid for 48 hours from activation, first 50 subscribers only (one per user).',
+        'New Year Offer: 50% off the Full LMS System. Valid for 3 days from activation, first 50 subscribers only (one per user).',
       pricingMode: 'discount',
       isAccessCoupon: false,
       discountType: 'percent',
@@ -124,6 +136,7 @@ async function ensureNewYearCoupon({ CouponModel = Coupon } = {}) {
       packageIdentifiers: ['full-lms'],
       eligibleCategory: 'all',
       activationDurationHours: NEWYEAR_DURATION_HOURS,
+      newYear72hMigratedAt: new Date(),
       maxUses: NEWYEAR_MAX_USES,
       perUserLimit: 1,
       active: false,
@@ -447,13 +460,51 @@ async function getOfferSummary(
   ]);
 
   const originalPrice = Math.max(0, Number(pkg?.price || 0));
-  const discountPercent =
-    coupon?.discountType === 'percent' ? Math.min(100, Math.max(0, Number(coupon.discountValue || 0))) : 50;
-  const maxUses = coupon?.maxUses != null ? Number(coupon.maxUses) : NEWYEAR_MAX_USES;
+  const discountType = coupon?.discountType === 'flat' ? 'flat' : 'percent';
+  const rawDiscountValue =
+    coupon?.discountValue != null
+      ? Math.max(0, Number(coupon.discountValue))
+      : 50;
+  const maxDiscountAmount =
+    coupon?.maxDiscountAmount != null && Number(coupon.maxDiscountAmount) > 0
+      ? Number(coupon.maxDiscountAmount)
+      : null;
+
+  let previewDiscountAmount = 0;
+  let computedDiscountPercent = 0;
+  if (discountType === 'flat') {
+    previewDiscountAmount = Math.min(originalPrice, Math.max(0, Math.round(rawDiscountValue)));
+    computedDiscountPercent =
+      originalPrice > 0 ? Math.round((previewDiscountAmount / originalPrice) * 100) : 0;
+  } else {
+    computedDiscountPercent = Math.min(100, Math.max(0, rawDiscountValue));
+    let rawDisc = Math.round((originalPrice * computedDiscountPercent) / 100);
+    if (maxDiscountAmount !== null && rawDisc > maxDiscountAmount) {
+      rawDisc = Math.round(maxDiscountAmount);
+    }
+    previewDiscountAmount = Math.min(originalPrice, Math.max(0, rawDisc));
+  }
+
+  const maxUses = coupon
+    ? coupon.maxUses != null
+      ? Number(coupon.maxUses)
+      : null
+    : NEWYEAR_MAX_USES;
   const usedCount = Number(coupon?.usedCount || 0);
   const activeReservations = getActiveReservations(coupon, now);
   const claimedCount = usedCount + activeReservations.length;
-  const spotsLeft = Math.max(0, maxUses - claimedCount);
+  const spotsLeft = maxUses != null ? Math.max(0, maxUses - claimedCount) : null;
+
+  const anchorDate = coupon?.firstActivatedAt || coupon?.startsAt || null;
+  const durationHours =
+    coupon?.expiresAt && anchorDate
+      ? Math.max(
+          1,
+          Math.round((new Date(coupon.expiresAt).getTime() - new Date(anchorDate).getTime()) / (60 * 60 * 1000))
+        )
+      : coupon?.activationDurationHours != null
+      ? Number(coupon.activationDurationHours)
+      : NEWYEAR_DURATION_HOURS;
 
   const hasEverStarted = Boolean(
     coupon && (coupon.active || coupon.firstActivatedAt || coupon.startsAt || coupon.expiresAt || usedCount > 0)
@@ -467,28 +518,42 @@ async function getOfferSummary(
       active: false,
       offerEnded: false,
       endReason: 'not_started',
+      allSpotsReserved: false,
+      reservedMessage: '',
       serverNow: now.toISOString(),
       firstActivatedAt: null,
       startsAt: null,
       startsAtIst: '',
       expiresAt: null,
       expiresAtIst: '',
-      durationHours: Number(coupon?.activationDurationHours || NEWYEAR_DURATION_HOURS),
+      durationHours,
       maxUses,
       usedCount,
       activeReservations: activeReservations.length,
       spotsLeft,
       originalPrice,
-      discountPercent,
-      discountAmount: Math.round((originalPrice * discountPercent) / 100),
-      finalPrice: Math.max(0, originalPrice - Math.round((originalPrice * discountPercent) / 100)),
+      discountType,
+      discountValue: rawDiscountValue,
+      discountPercent: computedDiscountPercent,
+      discountAmount: previewDiscountAmount,
+      finalPrice: Math.max(0, originalPrice - previewDiscountAmount),
     };
   }
 
   const isExpired = Boolean(coupon.expiresAt && new Date(coupon.expiresAt) <= now);
   const isUpcoming = Boolean(coupon.startsAt && new Date(coupon.startsAt) > now);
   const isDeactivated = !coupon.active;
-  const isSoldOut = spotsLeft <= 0;
+  const isSoldOut = Boolean(maxUses != null && maxUses > 0 && usedCount >= maxUses);
+  const isTemporarilyReserved = Boolean(
+    !isDeactivated &&
+      !isExpired &&
+      !isUpcoming &&
+      !isSoldOut &&
+      maxUses != null &&
+      maxUses > 0 &&
+      claimedCount >= maxUses &&
+      activeReservations.length > 0
+  );
   const offerEnded = isDeactivated || isExpired || isSoldOut;
   const offerPhase = offerEnded ? 'ended' : isUpcoming ? 'upcoming' : 'active';
   const endReason = isSoldOut
@@ -499,11 +564,7 @@ async function getOfferSummary(
     ? 'not_started'
     : null;
 
-  const discountAmount = offerEnded
-    ? 0
-    : coupon.discountType === 'flat'
-    ? Math.min(originalPrice, Math.max(0, Math.round(Number(coupon.discountValue || 0))))
-    : Math.min(originalPrice, Math.round((originalPrice * discountPercent) / 100));
+  const discountAmount = offerEnded ? 0 : previewDiscountAmount;
   const finalPrice = Math.max(0, originalPrice - discountAmount);
 
   return {
@@ -513,19 +574,25 @@ async function getOfferSummary(
     active: Boolean(coupon.active) && !offerEnded,
     offerEnded,
     endReason,
+    allSpotsReserved: isTemporarilyReserved,
+    reservedMessage: isTemporarilyReserved
+      ? 'All spots are currently reserved. Please try again shortly.'
+      : '',
     serverNow: now.toISOString(),
     firstActivatedAt: coupon.firstActivatedAt ? new Date(coupon.firstActivatedAt).toISOString() : null,
     startsAt: coupon.startsAt ? new Date(coupon.startsAt).toISOString() : null,
     startsAtIst: coupon.startsAt ? formatIstDateTime(coupon.startsAt) : '',
     expiresAt: coupon.expiresAt ? new Date(coupon.expiresAt).toISOString() : null,
     expiresAtIst: coupon.expiresAt ? formatIstDateTime(coupon.expiresAt) : '',
-    durationHours: Number(coupon.activationDurationHours || NEWYEAR_DURATION_HOURS),
+    durationHours,
     maxUses,
     usedCount,
     activeReservations: activeReservations.length,
     spotsLeft,
     originalPrice,
-    discountPercent: offerEnded ? 0 : discountPercent,
+    discountType,
+    discountValue: rawDiscountValue,
+    discountPercent: offerEnded ? 0 : computedDiscountPercent,
     discountAmount,
     finalPrice,
   };
@@ -741,6 +808,19 @@ async function validateAndCalculateDiscount({
   });
 
   if (coupon.maxUses != null && claimedWithoutUserHold >= Number(coupon.maxUses) && !existingHold) {
+    const permanentlySoldOut = Number(coupon.usedCount || 0) >= Number(coupon.maxUses);
+    if (!permanentlySoldOut) {
+      const err = badRequest(
+        'All spots are currently reserved. Please try again shortly.',
+        'COUPON_TEMPORARILY_RESERVED'
+      );
+      err.auditStatus = 'invalid';
+      err.coupon = coupon;
+      err.offerEnded = false;
+      err.temporarilyReserved = true;
+      err.reasonKind = 'temporarily_reserved';
+      throw err;
+    }
     const err = badRequest(
       offerEndedStyle
         ? `Offer ended — sold out (all ${coupon.maxUses} spots claimed).`
@@ -1071,6 +1151,25 @@ async function reserveCouponSpot({
       (latest.redemptions || []).some((r) => String(r.studentId) === String(studentId))
     ) {
       throw badRequest('You have already reached the usage limit for this coupon.', 'COUPON_USER_LIMIT');
+    }
+    const latestStillInWindow =
+      Boolean(latest?.active) &&
+      (!latest?.startsAt || new Date(latest.startsAt) <= ts) &&
+      (!latest?.expiresAt || new Date(latest.expiresAt) > ts);
+    if (
+      latestStillInWindow &&
+      latest?.maxUses != null &&
+      Number(latest.usedCount || 0) < Number(latest.maxUses) &&
+      getClaimedCount(latest, ts) >= Number(latest.maxUses)
+    ) {
+      const err = badRequest(
+        'All spots are currently reserved. Please try again shortly.',
+        'COUPON_TEMPORARILY_RESERVED'
+      );
+      err.offerEnded = false;
+      err.temporarilyReserved = true;
+      err.reasonKind = 'temporarily_reserved';
+      throw err;
     }
     const err = badRequest(
       offerEndedStyle ? 'Offer ended' : 'This coupon is no longer available.',

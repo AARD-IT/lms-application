@@ -31,6 +31,7 @@ const {
   hasExplicitStudyMaterialCount,
   parseStudyMaterialCount,
   computeCourseStudyMaterialSummary,
+  resolveCourseStudyMaterialSummary,
 } = require('../utils/studyMaterialCount');
 
 /**
@@ -475,6 +476,74 @@ async function updateCourse(req, res, next) {
     }
 
     res.json(course);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * PATCH /api/admin/courses/:id/study-material-count
+ * Super-Admin-only endpoint to set or reset a course's manual Total Materials count.
+ * Whole numbers (0 or greater) override the automatic resource count; null resets to automatic.
+ */
+async function updateCourseStudyMaterialCount(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Course not found' });
+    }
+
+    const raw = req.body?.reset ? null : req.body?.studyMaterialCount;
+    const parsed = parseStudyMaterialCount(raw, { allowNull: true });
+    if (!parsed.valid) {
+      return res.status(400).json({ error: parsed.error });
+    }
+
+    const before = await Course.findById(id).select('title studyMaterialCount');
+    if (!before) {
+      return res.status(404).json({ error: 'Course not found' });
+    }
+
+    const course = await Course.findByIdAndUpdate(
+      id,
+      { $set: { studyMaterialCount: parsed.value } },
+      { new: true, runValidators: true }
+    );
+
+    const actualResourceCount = await Resource.countDocuments({
+      courseId: id,
+      isGlobal: { $ne: true },
+      isPlacementChecklist: { $ne: true },
+    });
+    const summary = resolveCourseStudyMaterialSummary(course, actualResourceCount);
+
+    await activity.log(req, {
+      category: 'course',
+      action: parsed.value === null ? 'course.study_material_count_reset' : 'course.study_material_count_updated',
+      summary:
+        parsed.value === null
+          ? `Reset Total Materials for "${course.title}" to automatic (${actualResourceCount})`
+          : `Updated Total Materials for "${course.title}" from ${
+              before.studyMaterialCount === null || before.studyMaterialCount === undefined
+                ? `automatic (${actualResourceCount})`
+                : before.studyMaterialCount
+            } to ${parsed.value}`,
+      entityType: 'course',
+      entityId: course._id,
+      meta: {
+        previousCount: before.studyMaterialCount ?? null,
+        studyMaterialCount: parsed.value,
+        actualResourceCount,
+      },
+    });
+
+    res.json({
+      courseId: String(course._id),
+      studyMaterialCount: summary.displayCount,
+      manualStudyMaterialCount: summary.manualCount,
+      isManualStudyMaterialCount: summary.isManualCount,
+      actualResourceCount,
+    });
   } catch (err) {
     next(err);
   }
@@ -1375,6 +1444,7 @@ module.exports = {
   deleteCourse,
   deleteLesson,
   updateCourse,
+  updateCourseStudyMaterialCount,
   updateLesson,
   updateLessonStudyMaterialCount,
   getCourseStats,
