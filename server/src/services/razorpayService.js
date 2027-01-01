@@ -43,6 +43,19 @@ async function fetchOrderPayments(payments, orderId) {
   return data.items || [];
 }
 
+/** Issues a full (or partial) refund for a captured Razorpay payment. */
+function refundPayment(payments, paymentId, { amountRupees, notes } = {}) {
+  const body = {};
+  if (amountRupees != null && Number(amountRupees) > 0) {
+    body.amount = Math.round(Number(amountRupees) * 100);
+  }
+  if (notes) body.notes = notes;
+  return request(payments, `/payments/${encodeURIComponent(paymentId)}/refund`, {
+    method: 'POST',
+    body,
+  });
+}
+
 function safeEqual(a, b) {
   const left = Buffer.from(String(a || ''));
   const right = Buffer.from(String(b || ''));
@@ -62,4 +75,11 @@ function verifyWebhookSignature(secret, rawBody, signature) {
   return safeEqual(expected, signature);
 }
 
-module.exports = { isReady, createOrder, fetchOrderPayments, verifyPaymentSignature, verifyWebhookSignature };
+module.exports = {
+  isReady,
+  createOrder,
+  fetchOrderPayments,
+  refundPayment,
+  verifyPaymentSignature,
+  verifyWebhookSignature,
+};

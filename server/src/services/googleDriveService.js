@@ -105,13 +105,23 @@ function normaliseFolderId(raw) {
   const value = String(raw).trim().replace(/^["']|["']$/g, '');
   if (!value) return null;
 
-  const patterns = [/\/folders\/([^/?#\s]+)/, /\/d\/([^/?#\s]+)/, /[?&]id=([^&?#\s]+)/];
+  const patterns = [
+    /\/folders\/([^/?#\s]+)/,
+    /\/d\/([^/?#\s]+)/,
+    /\/drive\/(?:u\/\d+\/)?([a-zA-Z0-9_-]{8,128})(?:[/?#]|$)/,
+    /[?&]id=([^&?#\s]+)/,
+  ];
   for (const pattern of patterns) {
     const match = pattern.exec(value);
     if (match) return match[1];
   }
 
-  // Not a URL — strip any trailing query string someone appended by hand.
+  // If a full http(s) URL did not match any known Drive/Colab ID pattern, never return the URL as an ID.
+  if (/^https?:\/\//i.test(value)) {
+    return null;
+  }
+
+  // Bare Drive ID — strip any trailing query string someone appended by hand.
   return value.split(/[?#]/)[0];
 }
 
@@ -412,8 +422,32 @@ async function getVideoStream(fileId, range) {
 }
 
 const DRIVE_HOSTS = /^(drive|docs|colab\.research)\.google\.com$/i;
+const COLAB_HOST = /^colab\.research\.google\.com$/i;
+const GOOGLE_SHEETS_HOST = /^docs\.google\.com$/i;
 const FOLDER_CACHE_TTL_MS = 5 * 60 * 1000;
 const folderChildrenCache = new Map();
+
+function isColabUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(String(rawUrl).trim());
+    const host = parsed.hostname.replace(/^www\./i, '');
+    return COLAB_HOST.test(host);
+  } catch {
+    return false;
+  }
+}
+
+function isGoogleSpreadsheetUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(String(rawUrl).trim());
+    const host = parsed.hostname.replace(/^www\./i, '');
+    return GOOGLE_SHEETS_HOST.test(host) && /\/spreadsheets\/d\//i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
 
 function recordFolderChildrenCache(folderId, directIds, childFolderIds) {
   folderChildrenCache.set(String(folderId), {
@@ -424,21 +458,36 @@ function recordFolderChildrenCache(folderId, directIds, childFolderIds) {
 }
 
 function extractDriveInfo(rawUrl) {
-  if (!rawUrl) return { isDrive: false, driveId: null, isFolderHint: false };
+  if (!rawUrl) return { isDrive: false, driveId: null, isFolderHint: false, isColab: false };
   try {
     const parsed = new URL(String(rawUrl).trim());
     const host = parsed.hostname.replace(/^www\./i, '');
     if (!DRIVE_HOSTS.test(host)) {
-      return { isDrive: false, driveId: null, isFolderHint: false };
+      return { isDrive: false, driveId: null, isFolderHint: false, isColab: false };
+    }
+    const isColab = COLAB_HOST.test(host);
+    if (isColab) {
+      // Only treat /drive/<fileId> or ?id=<fileId> Colab links as Drive-backed files;
+      // /github/... or /notebooks/... links stay direct Colab URLs.
+      const colabDriveMatch = /^\/drive\/(?:u\/\d+\/)?([a-zA-Z0-9_-]{8,128})(?:[/?#]|$)/.exec(parsed.pathname);
+      const queryId = parsed.searchParams.get('id');
+      const driveId = colabDriveMatch?.[1] || (queryId && /^[a-zA-Z0-9_-]{8,128}$/.test(queryId) ? queryId : null);
+      return {
+        isDrive: Boolean(driveId),
+        driveId: driveId || null,
+        isFolderHint: false,
+        isColab: true,
+      };
     }
     const driveId = normaliseFolderId(rawUrl);
     return {
       isDrive: Boolean(driveId),
       driveId: driveId || null,
       isFolderHint: /\/folders\//i.test(parsed.pathname),
+      isColab: false,
     };
   } catch {
-    return { isDrive: false, driveId: null, isFolderHint: false };
+    return { isDrive: false, driveId: null, isFolderHint: false, isColab: false };
   }
 }
 
@@ -689,4 +738,6 @@ module.exports = {
   isDriveDescendantOrSelf,
   listDriveFolderItems,
   getDriveResourceContent,
+  isColabUrl,
+  isGoogleSpreadsheetUrl,
 };

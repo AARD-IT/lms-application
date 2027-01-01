@@ -175,6 +175,12 @@ export default function AdminLearnerDetail() {
         education: l.education || '',
         currentDesignation: l.currentDesignation || '',
         employmentStatus: l.employmentStatus || 'Fresher',
+        workStatus: l.workStatus || '',
+        collegeName: l.collegeName || '',
+        department: l.department || '',
+        yearOfStudy: l.yearOfStudy || '',
+        organizationName: l.organizationName || '',
+        designation: l.designation || '',
         hasCareerGap: Boolean(l.hasCareerGap),
         careerGapDuration: l.careerGapDuration || '',
         careerGapReason: l.careerGapReason || '',
@@ -757,6 +763,28 @@ export default function AdminLearnerDetail() {
                 ? ` · last sign-in ${timeAgo(learner.lastLoginAt)}`
                 : ''}
             </Detail>
+
+            {learner.workStatus && (
+              <Detail icon={Briefcase} label="Work Status">
+                <span className="inline-flex items-center rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-800">
+                  {learner.workStatus}
+                </span>
+                {learner.workStatus === 'Student' &&
+                  (learner.collegeName || learner.department || learner.yearOfStudy) && (
+                    <span className="mt-1 block text-xs text-ink-600">
+                      {[learner.collegeName, learner.department, learner.yearOfStudy]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  )}
+                {(learner.workStatus === 'Working' || learner.workStatus === 'Professional') &&
+                  (learner.organizationName || learner.designation) && (
+                    <span className="mt-1 block text-xs text-ink-600">
+                      {[learner.designation, learner.organizationName].filter(Boolean).join(' @ ')}
+                    </span>
+                  )}
+              </Detail>
+            )}
           </dl>
 
           {learner.bio && (
@@ -1053,8 +1081,40 @@ export default function AdminLearnerDetail() {
             {/* 3. Professional Status & Career Background */}
             <Panel icon={Briefcase} title="3. Professional Status & Background">
               <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Detail icon={Briefcase} label="Registration Work Status">
+                  {learner.workStatus ? (
+                    <span className="inline-flex items-center rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-800">
+                      {learner.workStatus}
+                    </span>
+                  ) : (
+                    'Not provided'
+                  )}
+                </Detail>
+                {learner.workStatus === 'Student' && (
+                  <>
+                    <Detail icon={GraduationCap} label="College Name">
+                      {learner.collegeName || 'Not provided'}
+                    </Detail>
+                    <Detail icon={BookOpen} label="Department">
+                      {learner.department || 'Not provided'}
+                    </Detail>
+                    <Detail icon={Calendar} label="Year of Study">
+                      {learner.yearOfStudy || 'Not provided'}
+                    </Detail>
+                  </>
+                )}
+                {(learner.workStatus === 'Working' || learner.workStatus === 'Professional') && (
+                  <>
+                    <Detail icon={Building2} label="Organization Name">
+                      {learner.organizationName || 'Not provided'}
+                    </Detail>
+                    <Detail icon={Briefcase} label="Designation">
+                      {learner.designation || 'Not provided'}
+                    </Detail>
+                  </>
+                )}
                 <Detail icon={User} label="Current Designation">
-                  {learner.currentDesignation || 'Not specified'}
+                  {learner.currentDesignation || learner.designation || 'Not specified'}
                 </Detail>
                 <Detail icon={Briefcase} label="Employment Status">
                   <span className="inline-flex items-center rounded-lg bg-primary-50 px-2.5 py-1 text-xs font-semibold text-primary-800 capitalize">
@@ -2434,6 +2494,105 @@ export default function AdminLearnerDetail() {
           <div className="rounded-xl border border-ink-100 bg-ink-50/50 p-3.5 space-y-3">
             <h4 className="text-xs font-bold text-ink-900 uppercase tracking-wider">3. Employment & Career</h4>
             <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="field-label">Registration Work Status</label>
+                <select
+                  value={editProfileModal.form.workStatus || ''}
+                  onChange={(e) =>
+                    setEditProfileModal((prev) => ({
+                      ...prev,
+                      form: { ...prev.form, workStatus: e.target.value },
+                    }))
+                  }
+                  className="field-input"
+                >
+                  <option value="">Not specified</option>
+                  <option value="Student">Student</option>
+                  <option value="Working">Working</option>
+                  <option value="Professional">Professional</option>
+                  <option value="Unemployed">Unemployed</option>
+                  <option value="Career Gap">Career Gap</option>
+                </select>
+              </div>
+              {editProfileModal.form.workStatus === 'Student' && (
+                <>
+                  <div>
+                    <label className="field-label">College Name</label>
+                    <input
+                      type="text"
+                      value={editProfileModal.form.collegeName || ''}
+                      onChange={(e) =>
+                        setEditProfileModal((prev) => ({
+                          ...prev,
+                          form: { ...prev.form, collegeName: e.target.value },
+                        }))
+                      }
+                      className="field-input"
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">Department</label>
+                    <input
+                      type="text"
+                      value={editProfileModal.form.department || ''}
+                      onChange={(e) =>
+                        setEditProfileModal((prev) => ({
+                          ...prev,
+                          form: { ...prev.form, department: e.target.value },
+                        }))
+                      }
+                      className="field-input"
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">Year of Study</label>
+                    <input
+                      type="text"
+                      value={editProfileModal.form.yearOfStudy || ''}
+                      onChange={(e) =>
+                        setEditProfileModal((prev) => ({
+                          ...prev,
+                          form: { ...prev.form, yearOfStudy: e.target.value },
+                        }))
+                      }
+                      className="field-input"
+                    />
+                  </div>
+                </>
+              )}
+              {(editProfileModal.form.workStatus === 'Working' ||
+                editProfileModal.form.workStatus === 'Professional') && (
+                <>
+                  <div>
+                    <label className="field-label">Organization Name</label>
+                    <input
+                      type="text"
+                      value={editProfileModal.form.organizationName || ''}
+                      onChange={(e) =>
+                        setEditProfileModal((prev) => ({
+                          ...prev,
+                          form: { ...prev.form, organizationName: e.target.value },
+                        }))
+                      }
+                      className="field-input"
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">Designation</label>
+                    <input
+                      type="text"
+                      value={editProfileModal.form.designation || ''}
+                      onChange={(e) =>
+                        setEditProfileModal((prev) => ({
+                          ...prev,
+                          form: { ...prev.form, designation: e.target.value },
+                        }))
+                      }
+                      className="field-input"
+                    />
+                  </div>
+                </>
+              )}
               <div>
                 <label className="field-label">Current Designation</label>
                 <input

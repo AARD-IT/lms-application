@@ -24,6 +24,8 @@ const { appUrl } = require('../utils/url');
 const {
   MIN_PASSWORD_LENGTH,
   normaliseEmail,
+  validateWorkStatusDetails,
+  deriveOnboardingDefaultsFromWorkStatus,
   validateRegistrationInput,
 } = require('../utils/authValidation');
 
@@ -53,7 +55,20 @@ async function register(req, res, next) {
       return res.status(400).json({ error: firstError, errors });
     }
 
-    const { firstName, lastName, name, email, password, phone } = sanitized;
+    const {
+      firstName,
+      lastName,
+      name,
+      email,
+      password,
+      phone,
+      workStatus,
+      collegeName,
+      department,
+      yearOfStudy,
+      organizationName,
+      designation,
+    } = sanitized;
 
     const existingUser = await User.findOne({ email });
     if (existingUser) {
@@ -66,6 +81,13 @@ async function register(req, res, next) {
     const sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
     const clientDeviceId = String(req.headers['x-device-id'] || req.body?.deviceId || '').trim() || null;
     const now = new Date();
+    const onboardingDefaults = deriveOnboardingDefaultsFromWorkStatus({
+      workStatus,
+      collegeName,
+      department,
+      organizationName,
+      designation,
+    });
 
     // Only safe profile/credential fields are taken — role is always student.
     // Issue a session immediately so the new student lands signed in on Browse Courses.
@@ -76,6 +98,13 @@ async function register(req, res, next) {
       email,
       password,
       phone,
+      workStatus,
+      collegeName,
+      department,
+      yearOfStudy,
+      organizationName,
+      designation,
+      ...onboardingDefaults,
       role: USER_ROLES.STUDENT,
       lastLoginAt: now,
       lastActivityAt: now,
@@ -594,6 +623,32 @@ async function updateMe(req, res, next) {
       const value = String(body[field]).trim().slice(0, max);
       if (field === 'name' && !value) return res.status(400).json({ error: 'Name cannot be empty' });
       req.user[field] = value;
+    }
+
+    if (body.workStatus !== undefined) {
+      const rawWorkStatus = String(body.workStatus || '').trim();
+      if (!rawWorkStatus) {
+        req.user.workStatus = '';
+        req.user.collegeName = '';
+        req.user.department = '';
+        req.user.yearOfStudy = '';
+        req.user.organizationName = '';
+        req.user.designation = '';
+      } else {
+        const workResult = validateWorkStatusDetails(body, { requireStatus: true });
+        if (!workResult.valid) {
+          const firstError = Object.values(workResult.errors)[0] || 'Please fix the work status details';
+          return res.status(400).json({ error: firstError, errors: workResult.errors });
+        }
+        Object.assign(req.user, workResult.sanitized);
+        const derived = deriveOnboardingDefaultsFromWorkStatus(workResult.sanitized);
+        if (derived.currentCompany !== undefined && body.currentCompany === undefined) {
+          req.user.currentCompany = derived.currentCompany;
+        }
+        if (derived.currentDesignation !== undefined && body.currentDesignation === undefined) {
+          req.user.currentDesignation = derived.currentDesignation;
+        }
+      }
     }
 
     if (body.age !== undefined && body.age !== null && String(body.age).trim() !== '') {

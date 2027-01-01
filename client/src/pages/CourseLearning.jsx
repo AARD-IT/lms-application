@@ -34,6 +34,7 @@ import Curriculum from '../components/courses/Curriculum.jsx';
 import CourseReviews from '../components/courses/CourseReviews.jsx';
 import { safeExternalUrl } from '../utils/url.js';
 import VideoPlayer from '../components/VideoPlayer.jsx';
+import { openProtectedColabNotebook } from '../utils/colab.js';
 import { ErrorState, LoadingState } from '../components/States.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { formatDuration } from '../utils/format.js';
@@ -793,27 +794,54 @@ export default function CourseLearning() {
                         {resources.map((resource) => {
                           const Icon = RESOURCE_ICON[resource.type] || FileText;
                           const maskedPath = resource.resourcePath || null;
+                          const isColabDirect = Boolean(resource.openInColab && resource.colabLaunchPath);
                           return (
                             <li key={resource.id}>
-                              <Link
-                                to={maskedPath || '#'}
-                                aria-disabled={!maskedPath}
-                                className="group flex items-center gap-3 rounded-xl border border-ink-100 bg-white p-3.5 transition hover:border-primary-200 hover:shadow-sm"
-                              >
-                                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-primary-50 text-primary-600">
-                                  <Icon className="h-5 w-5" aria-hidden="true" />
-                                </span>
-                                <span className="min-w-0 flex-1">
-                                  <span className="block truncate text-sm font-semibold text-ink-900">{resource.title}</span>
-                                  <span className="block truncate text-xs text-ink-500">
-                                    {RESOURCE_LABEL[resource.type] || 'File'}
-                                    {resource.description ? ` · ${resource.description}` : ''}
+                              {isColabDirect ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openProtectedColabNotebook({ colabPath: resource.colabLaunchPath }).catch(
+                                      (err) => setResourcesError(err.message)
+                                    )
+                                  }
+                                  className="group flex w-full items-center gap-3 rounded-xl border border-ink-100 bg-white p-3.5 text-left transition hover:border-primary-200 hover:shadow-sm"
+                                >
+                                  <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-primary-50 text-primary-600">
+                                    <Icon className="h-5 w-5" aria-hidden="true" />
                                   </span>
-                                </span>
-                                <span className="inline-flex shrink-0 items-center gap-1 text-[13px] font-semibold text-primary-700 group-hover:text-primary-800">
-                                  Open <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                                </span>
-                              </Link>
+                                  <span className="min-w-0 flex-1">
+                                    <span className="block truncate text-sm font-semibold text-ink-900">{resource.title}</span>
+                                    <span className="block truncate text-xs text-ink-500">
+                                      Google Colab
+                                      {resource.description ? ` · ${resource.description}` : ''}
+                                    </span>
+                                  </span>
+                                  <span className="inline-flex shrink-0 items-center gap-1 text-[13px] font-semibold text-primary-700 group-hover:text-primary-800">
+                                    Open in Colab <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </span>
+                                </button>
+                              ) : (
+                                <Link
+                                  to={maskedPath || '#'}
+                                  aria-disabled={!maskedPath}
+                                  className="group flex items-center gap-3 rounded-xl border border-ink-100 bg-white p-3.5 transition hover:border-primary-200 hover:shadow-sm"
+                                >
+                                  <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-primary-50 text-primary-600">
+                                    <Icon className="h-5 w-5" aria-hidden="true" />
+                                  </span>
+                                  <span className="min-w-0 flex-1">
+                                    <span className="block truncate text-sm font-semibold text-ink-900">{resource.title}</span>
+                                    <span className="block truncate text-xs text-ink-500">
+                                      {RESOURCE_LABEL[resource.type] || 'File'}
+                                      {resource.description ? ` · ${resource.description}` : ''}
+                                    </span>
+                                  </span>
+                                  <span className="inline-flex shrink-0 items-center gap-1 text-[13px] font-semibold text-primary-700 group-hover:text-primary-800">
+                                    Open <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </span>
+                                </Link>
+                              )}
                             </li>
                           );
                         })}

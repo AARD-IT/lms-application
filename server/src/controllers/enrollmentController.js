@@ -28,6 +28,15 @@ async function enrol(req, res, next) {
         });
       }
 
+      let enrollment = await Enrollment.findOne({ studentId, courseId: null, packageIdentifier: pkg.identifier });
+      if (enrollment?.status === 'completed') {
+        return res.status(200).json({
+          status: 'completed',
+          alreadyEnrolled: true,
+          message: `You already own "${enrollment.packageName || pkg.name}".`,
+        });
+      }
+
       let originalAmount = Math.max(0, Number(pkg.price) || 0);
       let finalAmount = originalAmount;
       let discountAmount = 0;
@@ -45,6 +54,7 @@ async function enrol(req, res, next) {
             targetType: pkg.identifier === 'full-lms' ? 'full_lms' : 'package',
             packageIdentifier: pkg.identifier,
             user: req.user,
+            enrollmentId: enrollment?._id || null,
           });
           originalAmount = disc.originalAmount;
           finalAmount = disc.finalAmount;
@@ -67,21 +77,17 @@ async function enrol(req, res, next) {
               reason: couponErr.message,
             })
             .catch(() => {});
-          return res.status(400).json({ error: couponErr.message, code: couponErr.code || 'INVALID_COUPON' });
+          return res.status(400).json({
+            error: couponErr.message,
+            code: couponErr.code || 'INVALID_COUPON',
+            offerEnded: Boolean(couponErr.offerEnded),
+          });
         }
       }
 
       const isFree = finalAmount <= 0;
       const resolvedMethod = isFree ? 'free' : METHODS.has(method) ? method : 'upi';
 
-      let enrollment = await Enrollment.findOne({ studentId, courseId: null, packageIdentifier: pkg.identifier });
-      if (enrollment?.status === 'completed') {
-        return res.status(200).json({
-          status: 'completed',
-          alreadyEnrolled: true,
-          message: `You already own "${enrollment.packageName || pkg.name}".`,
-        });
-      }
       if (!enrollment) {
         enrollment = new Enrollment({
           studentId,
@@ -106,6 +112,9 @@ async function enrol(req, res, next) {
         couponCode: appliedCoupon,
         couponId: null,
         couponRedeemed: false,
+        adminReviewRequired: false,
+        adminReviewStatus: '',
+        adminReviewReason: '',
         programSnapshot: programSnapshot || undefined,
         amount: finalAmount,
         currency: 'INR',
@@ -122,6 +131,23 @@ async function enrol(req, res, next) {
           : `Package checkout by ${resolvedMethod}${appliedCoupon ? ` (coupon ${appliedCoupon})` : ''}`,
       });
       await enrollment.save();
+
+      if (appliedCoupon && !isFree) {
+        try {
+          await couponService.reserveCouponSpot({
+            code: appliedCoupon,
+            enrollmentId: enrollment._id,
+            studentId,
+            transactionId: enrollment.transactionId,
+          });
+        } catch (reserveErr) {
+          return res.status(400).json({
+            error: reserveErr.message,
+            code: reserveErr.code || 'OFFER_ENDED',
+            offerEnded: Boolean(reserveErr.offerEnded),
+          });
+        }
+      }
 
       if (isFree) {
         const { granted } = await markPaymentSuccessful(enrollment, { note: 'Free / 100% discounted package enrolment' });

@@ -22,6 +22,11 @@ const settingsService = require('../services/settingsService');
 const lessonProgress = require('../services/lessonProgressService');
 const { grantCourseAccess, revokeCourseAccess, isGrantLive, setFullAccess, classifyLearnersEnrolment } = require('../services/enrolmentService');
 const { notifyUser } = require('../services/notificationService');
+const {
+  validateWorkStatusDetails,
+  normaliseWorkStatus,
+  deriveOnboardingDefaultsFromWorkStatus,
+} = require('../utils/authValidation');
 const { sendResetLink } = require('./authController');
 const {
   syncLearnerProfileToSheets,
@@ -69,16 +74,30 @@ async function syncLearnerOnboardingSafely(learner, req) {
  */
 async function listLearners(req, res, next) {
   try {
-    const { search, courseId, status, payment, access, progress, tasks, enrolment } = req.query;
+    const { search, courseId, status, payment, access, progress, tasks, enrolment, workStatus } = req.query;
     const filter = { ...LEARNER_FILTER };
     const and = [];
 
     if (status === 'active') filter.status = { $ne: 'suspended' };
     else if (status === 'suspended') filter.status = 'suspended';
 
+    const cleanWorkStatus = workStatus ? normaliseWorkStatus(workStatus) : '';
+    if (cleanWorkStatus) filter.workStatus = cleanWorkStatus;
+
     if (search) {
       const pattern = new RegExp(escapeRegex(String(search).trim()), 'i');
-      and.push({ $or: [{ name: pattern }, { email: pattern }, { phone: pattern }] });
+      and.push({
+        $or: [
+          { name: pattern },
+          { email: pattern },
+          { phone: pattern },
+          { workStatus: pattern },
+          { collegeName: pattern },
+          { department: pattern },
+          { organizationName: pattern },
+          { designation: pattern },
+        ],
+      });
     }
 
     const scopedCourse = courseId && mongoose.isValidObjectId(courseId) ? String(courseId) : null;
@@ -1092,6 +1111,38 @@ async function updateLearnerProfile(req, res, next) {
         if (field === 'name' && !val) return res.status(400).json({ error: 'Name cannot be empty' });
         learner[field] = val;
       }
+    }
+
+    if (body.workStatus !== undefined) {
+      const rawWorkStatus = String(body.workStatus || '').trim();
+      if (!rawWorkStatus) {
+        learner.workStatus = '';
+        learner.collegeName = '';
+        learner.department = '';
+        learner.yearOfStudy = '';
+        learner.organizationName = '';
+        learner.designation = '';
+      } else {
+        const workResult = validateWorkStatusDetails(body, { requireStatus: true });
+        if (!workResult.valid) {
+          const firstError = Object.values(workResult.errors)[0] || 'Please fix the work status details';
+          return res.status(400).json({ error: firstError, errors: workResult.errors });
+        }
+        Object.assign(learner, workResult.sanitized);
+        const derived = deriveOnboardingDefaultsFromWorkStatus(workResult.sanitized);
+        if (derived.currentCompany !== undefined && body.currentCompany === undefined) {
+          learner.currentCompany = derived.currentCompany;
+        }
+        if (derived.currentDesignation !== undefined && body.currentDesignation === undefined) {
+          learner.currentDesignation = derived.currentDesignation;
+        }
+      }
+    } else {
+      if (body.collegeName !== undefined) learner.collegeName = String(body.collegeName || '').trim().slice(0, 120);
+      if (body.department !== undefined) learner.department = String(body.department || '').trim().slice(0, 80);
+      if (body.yearOfStudy !== undefined) learner.yearOfStudy = String(body.yearOfStudy || '').trim().slice(0, 80);
+      if (body.organizationName !== undefined) learner.organizationName = String(body.organizationName || '').trim().slice(0, 120);
+      if (body.designation !== undefined) learner.designation = String(body.designation || '').trim().slice(0, 80);
     }
 
     if (body.age !== undefined && body.age !== null && String(body.age).trim() !== '') {

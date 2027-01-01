@@ -216,6 +216,8 @@ export const launchResourceColab = (colabPath) =>
   api.post(colabPath).then((r) => r.data);
 export const launchMaskedResourceColab = (resourceToken) =>
   api.post(`/resource/${encodeURIComponent(resourceToken)}/colab`).then((r) => r.data);
+export const togglePlacementChecklistProgress = (progressPath, payload) =>
+  api.patch(progressPath, payload).then((r) => r.data);
 export const fetchMaskedResourceNotebook = (contentPath) =>
   api.get(contentPath).then((r) => r.data);
 export const fetchMaskedResourceText = (contentPath) =>
@@ -431,6 +433,8 @@ export const verifyRazorpayPayment = (payload) =>
   api.post('/payments/razorpay/verify', payload).then((r) => r.data);
 export const reportRazorpayFailure = (payload) =>
   api.post('/payments/razorpay/failed', payload).then((r) => r.data);
+export const abandonRazorpayOrder = (orderId) =>
+  api.post('/payments/razorpay/abandon', { orderId }).then((r) => r.data);
 
 // --- admin: thumbnail uploads -----------------------------------------------
 /** Uploads an image file and resolves to its served path, e.g. /uploads/... */
@@ -516,6 +520,8 @@ export const verifyCertificate = (serial) =>
 export const enrol = (courseId, method, options = {}) =>
   api.post('/enrollments', { ...(courseId ? { courseId } : {}), method, ...options }).then((r) => r.data);
 export const getMyEnrollments = () => api.get('/enrollments/mine').then((r) => r.data);
+export const getCouponOffer = (code = 'NEWYEAR50') =>
+  api.get(`/coupons/offer/${encodeURIComponent(code)}`).then((r) => r.data);
 export const validateCoupon = (payload) => api.post('/coupons/validate', payload).then((r) => r.data);
 export const activateWithCoupon = (payload) => api.post('/coupons/activate', payload).then((r) => r.data);
 export const getEligibleCoupons = () => api.get('/coupons/eligible').then((r) => r.data);

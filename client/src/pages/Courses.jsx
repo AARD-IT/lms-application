@@ -165,12 +165,12 @@ export default function Courses() {
     reload();
   };
 
-  const handleActivateWithCoupon = async (e) => {
-    e.preventDefault();
+  const handleActivateWithCoupon = async (e, overrideCode = '') => {
+    e?.preventDefault?.();
     setActivationError('');
     setActivationSuccess('');
 
-    const cleanCode = activationCode.trim().toUpperCase();
+    const cleanCode = String(overrideCode || activationCode).trim().toUpperCase();
     if (!cleanCode) {
       setActivationError('Please enter your verified coupon code.');
       return;

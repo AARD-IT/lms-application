@@ -34,6 +34,7 @@ import {
 import { useAuth } from '../context/AuthContext.jsx';
 import CsvSpreadsheetViewer from '../components/CsvSpreadsheetViewer.jsx';
 import NotebookViewer from '../components/NotebookViewer.jsx';
+import PlacementChecklistViewer from '../components/PlacementChecklistViewer.jsx';
 import VideoPlayer from '../components/VideoPlayer.jsx';
 
 const ITEM_UI = {
@@ -330,7 +331,8 @@ export default function ResourceViewPage() {
   }
 
   const breadcrumbs = meta?.breadcrumbs || [];
-  const isNotebook = meta?.viewMode === 'notebook' && meta?.colabSupported;
+  const isNotebook =
+    (meta?.viewMode === 'notebook' || meta?.viewMode === 'colab') && meta?.colabSupported;
 
   return (
     <div
@@ -516,34 +518,63 @@ export default function ResourceViewPage() {
                   const ui = ITEM_UI[item.kind] || ITEM_UI.file;
                   const Icon = ui.icon;
                   const sizeLabel = formatFileSize(item.size);
+                  const isColabItem = Boolean((item.openInColab || item.colabSupported) && item.colabLaunchPath);
                   return (
                     <div
                       key={item.uuid || item.path}
                       className="flex flex-col justify-between gap-3 px-4 py-3.5 transition hover:bg-primary-50/40 sm:flex-row sm:items-center"
                     >
-                      <Link to={item.path} className="group flex min-w-0 flex-1 items-center gap-3.5">
-                        <span
-                          className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${ui.iconClass}`}
+                      {isColabItem ? (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenInColab({ colabPath: item.colabLaunchPath })}
+                          disabled={colabLaunching}
+                          className="group flex min-w-0 flex-1 items-center gap-3.5 text-left"
                         >
-                          <Icon className="h-5 w-5" />
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm font-semibold text-ink-900 group-hover:text-primary-700">
-                            {item.title}
-                          </p>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-ink-500">
-                            <span
-                              className={`inline-flex items-center rounded border px-1.5 py-0.5 font-medium ${ui.badgeClass}`}
-                            >
-                              {ui.label}
-                            </span>
-                            {sizeLabel && <span>{sizeLabel}</span>}
+                          <span
+                            className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${ui.iconClass}`}
+                          >
+                            <Icon className="h-5 w-5" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-semibold text-ink-900 group-hover:text-primary-700">
+                              {item.title}
+                            </p>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-ink-500">
+                              <span
+                                className={`inline-flex items-center rounded border px-1.5 py-0.5 font-medium ${ui.badgeClass}`}
+                              >
+                                {ui.label}
+                              </span>
+                              {sizeLabel && <span>{sizeLabel}</span>}
+                            </div>
                           </div>
-                        </div>
-                      </Link>
+                        </button>
+                      ) : (
+                        <Link to={item.path} className="group flex min-w-0 flex-1 items-center gap-3.5">
+                          <span
+                            className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${ui.iconClass}`}
+                          >
+                            <Icon className="h-5 w-5" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-semibold text-ink-900 group-hover:text-primary-700">
+                              {item.title}
+                            </p>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-ink-500">
+                              <span
+                                className={`inline-flex items-center rounded border px-1.5 py-0.5 font-medium ${ui.badgeClass}`}
+                              >
+                                {ui.label}
+                              </span>
+                              {sizeLabel && <span>{sizeLabel}</span>}
+                            </div>
+                          </div>
+                        </Link>
+                      )}
 
                       <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-                        {item.colabSupported && item.colabLaunchPath && (
+                        {isColabItem ? (
                           <button
                             type="button"
                             onClick={() => handleOpenInColab({ colabPath: item.colabLaunchPath })}
@@ -553,14 +584,15 @@ export default function ResourceViewPage() {
                             <ExternalLink className="h-3.5 w-3.5" />
                             Open in Colab
                           </button>
+                        ) : (
+                          <Link
+                            to={item.path}
+                            className="inline-flex items-center gap-1 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-ink-700 transition hover:bg-ink-50"
+                          >
+                            <span>{item.isFolder ? 'Open Folder' : 'Open'}</span>
+                            <ChevronRight className="h-3.5 w-3.5 text-ink-400" />
+                          </Link>
                         )}
-                        <Link
-                          to={item.path}
-                          className="inline-flex items-center gap-1 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-ink-700 transition hover:bg-ink-50"
-                        >
-                          <span>{item.isFolder ? 'Open Folder' : 'Open'}</span>
-                          <ChevronRight className="h-3.5 w-3.5 text-ink-400" />
-                        </Link>
                       </div>
                     </div>
                   );
@@ -575,6 +607,10 @@ export default function ResourceViewPage() {
             <Loader2 className="h-7 w-7 animate-spin text-primary-600" />
             <p className="mt-3 text-xs font-medium text-ink-600">Loading protected resource…</p>
           </div>
+        )}
+
+        {!contentLoading && meta?.viewMode === 'placement_checklist' && (
+          <PlacementChecklistViewer meta={meta} />
         )}
 
         {!contentLoading && meta?.viewMode === 'notebook' && notebookData && (

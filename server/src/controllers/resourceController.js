@@ -6,9 +6,11 @@ const Lesson = require('../models/Lesson');
 const Resource = require('../models/Resource');
 const ResourceAccess = require('../models/ResourceAccess');
 const User = require('../models/User');
+const PlacementChecklistProgress = require('../models/PlacementChecklistProgress');
 const activityService = require('../services/activityService');
 const { courseAccessFor, grantedCourseIds } = require('../services/enrolmentService');
 const driveService = require('../services/googleDriveService');
+const { fetchPlacementChecklistContent } = require('../services/placementChecklistService');
 const { parseCsv, buildXlsxWorkbookBuffer, sanitizeDownloadFilename } = require('../utils/csvWorkbook');
 const {
   normalizeStudyMaterialCount,
@@ -435,6 +437,25 @@ function isPlacementChecklistResource(resource) {
   );
 }
 
+function isColabResource(resource) {
+  if (!resource) return false;
+  if (driveService.isColabUrl(resource.url)) return true;
+  const titleLower = String(resource.title || '').toLowerCase();
+  if (titleLower.endsWith('.ipynb') || /\bcolab\b/i.test(titleLower)) return true;
+  if (Array.isArray(resource.nodes) && resource.nodes.length === 1) {
+    const first = resource.nodes[0];
+    if (
+      first &&
+      !first.isFolder &&
+      (String(first.mimeType || '').toLowerCase() === 'application/vnd.google.colaboratory' ||
+        String(first.title || '').toLowerCase().endsWith('.ipynb'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function cleanDisplayName(rawName, { isRoot = false, fallbackTitle = 'Study Material' } = {}) {
   if (isRoot) {
     return String(fallbackTitle || 'Study Material').trim();
@@ -683,6 +704,10 @@ function serializeResource(resource, { isStaff = false, isAuthorized = false } =
     : null;
 
   const resourcePath = isAuthorized && resource.uuid ? `/resources/${resource.uuid}` : null;
+  const isChecklist = isPlacementChecklistResource(resource);
+  const openInColab = !isChecklist && isColabResource(resource);
+  const colabLaunchPath =
+    isAuthorized && openInColab && resource.uuid ? `/resources/${resource.uuid}/colab` : null;
 
   const base = {
     _id: idStr,
@@ -702,10 +727,13 @@ function serializeResource(resource, { isStaff = false, isAuthorized = false } =
     resourceGroup: resource.resourceGroup === 'notes' ? 'notes' : 'materials',
     itemOrder: Number(resource.itemOrder || 0),
     isGlobal: Boolean(resource.isGlobal || !courseIdStr),
-    isPlacementChecklist: isPlacementChecklistResource(resource),
+    isPlacementChecklist: isChecklist,
+    isColab: openInColab,
+    openInColab,
     isActive: resource.isActive !== false,
     restricted: !isAuthorized,
     ...(isAuthorized && resourcePath ? { resourcePath } : {}),
+    ...(isAuthorized && colabLaunchPath ? { colabLaunchPath } : {}),
     createdAt: resource.createdAt,
     updatedAt: resource.updatedAt,
   };
@@ -1150,7 +1178,62 @@ async function buildViewerMetadataResponse(req, ctx) {
   const rootUuid = resource.uuid;
   const canonicalRootPath = `/resources/${rootUuid}`;
 
+  // Placement Checklist: inspect linked Excel/Google Sheet server-side without exposing source URL
+  if (isPlacementChecklistResource(resource)) {
+    const [checklistData, progressDoc] = await Promise.all([
+      fetchPlacementChecklistContent(resource),
+      PlacementChecklistProgress.findOne({
+        studentId: req.user._id,
+        resourceId: resource._id,
+      })
+        .select('completedKeys')
+        .lean(),
+    ]);
+
+    return {
+      status: 200,
+      body: {
+        uuid: rootUuid,
+        canonicalPath: canonicalRootPath,
+        viewMode: 'placement_checklist',
+        kind: 'checklist',
+        docLabel: 'Placement Checklist',
+        isPlacementChecklist: true,
+        title: resource.title || 'Placement Preparation Checklist',
+        description: resource.description || '',
+        courseTitle,
+        configured: Boolean(checklistData?.configured),
+        message: checklistData?.message || '',
+        sheets: checklistData?.sheets || [],
+        totalItems: checklistData?.totalItems || 0,
+        completedKeys: Array.isArray(progressDoc?.completedKeys) ? progressDoc.completedKeys : [],
+        progressSavePath: `/resources/${rootUuid}/checklist-progress`,
+        downloadable: false,
+      },
+    };
+  }
+
   if (!ctx.isDrive) {
+    if (driveService.isColabUrl(resource.url)) {
+      return {
+        status: 200,
+        body: {
+          uuid: rootUuid,
+          canonicalPath: canonicalRootPath,
+          viewMode: 'colab',
+          kind: 'notebook',
+          docLabel: 'Google Colab Notebook',
+          title: resource.title,
+          description: resource.description || '',
+          courseTitle,
+          colabSupported: true,
+          openDirectlyInColab: true,
+          colabLaunchPath: `/resources/${rootUuid}/colab`,
+          downloadable: false,
+        },
+      };
+    }
+
     if (isGoogleHostedUrl(resource.url)) {
       return {
         status: 400,
@@ -1237,6 +1320,7 @@ async function buildViewerMetadataResponse(req, ctx) {
         path: childPath,
         title: childTitle,
         kind: childKind,
+        openInColab: childKind === 'notebook',
         colabSupported: childKind === 'notebook',
         ...(colabLaunchPath ? { colabLaunchPath } : {}),
         size: node.size,
@@ -1267,12 +1351,12 @@ async function buildViewerMetadataResponse(req, ctx) {
     ? `/resources/${rootUuid}/files/${fileUuid}`
     : `/resources/${rootUuid}`;
 
-  const contentPath =
-    classified.viewMode === 'notebook'
-      ? `${apiBase}/content?format=notebook`
-      : classified.viewMode === 'csv'
-      ? `${apiBase}/content?format=csv_table`
-      : `${apiBase}/content`;
+  const isNotebookColab = classified.viewMode === 'notebook';
+  const contentPath = isNotebookColab
+    ? null
+    : classified.viewMode === 'csv'
+    ? `${apiBase}/content?format=csv_table`
+    : `${apiBase}/content`;
 
   return {
     status: 200,
@@ -1280,14 +1364,14 @@ async function buildViewerMetadataResponse(req, ctx) {
       uuid: fileUuid || rootUuid,
       rootUuid,
       canonicalPath: currentCanonicalPath,
-      viewMode: classified.viewMode,
+      viewMode: isNotebookColab ? 'colab' : classified.viewMode,
       kind: classified.kind,
       docLabel: classified.label,
       title: displayTitle,
       description: isRootItem ? resource.description || '' : '',
       courseTitle,
       breadcrumbs,
-      contentPath,
+      ...(contentPath ? { contentPath } : {}),
       ...(classified.viewMode === 'csv'
         ? {
             downloadCsvPath: `${apiBase}/content?download=csv`,
@@ -1297,9 +1381,10 @@ async function buildViewerMetadataResponse(req, ctx) {
       ...(classified.viewMode === 'video'
         ? { playbackSessionPath: `${apiBase}/playback-session` }
         : {}),
-      ...(classified.viewMode === 'notebook'
+      ...(isNotebookColab
         ? {
             colabSupported: true,
+            openDirectlyInColab: true,
             colabLaunchPath: `${apiBase}/colab`,
           }
         : {}),
@@ -1365,7 +1450,53 @@ async function createResourcePlaybackSession(req, res, next) {
 
 async function launchColabForContext(req, res, next, ctx) {
   try {
-    if (!ctx.isDrive || !ctx.targetDriveId) {
+    if (!ctx.isDrive) {
+      if (!driveService.isColabUrl(ctx.resource?.url)) {
+        return res.status(400).json({
+          error: 'This resource is not a Google Colab notebook.',
+          code: 'NOT_A_COLAB_NOTEBOOK',
+        });
+      }
+
+      let safeColabUrl = null;
+      try {
+        const parsed = new URL(String(ctx.resource.url || '').trim());
+        if (parsed.protocol === 'https:' && driveService.isColabUrl(parsed.toString())) {
+          safeColabUrl = parsed.toString();
+        }
+      } catch {
+        safeColabUrl = null;
+      }
+
+      if (!safeColabUrl) {
+        return res.status(400).json({
+          error: 'Invalid Google Colab notebook URL.',
+          code: 'INVALID_COLAB_URL',
+        });
+      }
+
+      const displayTitle = String(ctx.resource?.title || 'Google Colab Notebook').trim();
+      await activityService.log(req, {
+        category: 'course',
+        action: 'resource.colab_opened',
+        summary: `Opened notebook resource "${displayTitle}" in Google Colab.`,
+        entityType: 'resource',
+        entityId: String(ctx.resource._id),
+        meta: {
+          courseId: ctx.resource?.courseId?._id || ctx.resource?.courseId || null,
+        },
+      });
+
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.json({
+        colabUrl: safeColabUrl,
+        title: displayTitle,
+        copyInstructions:
+          'Inside Google Colab, click File → Save a copy in Drive to run and edit your personal copy.',
+      });
+    }
+
+    if (!ctx.targetDriveId) {
       return res.status(400).json({
         error: 'This resource is not a Google Colab notebook.',
         code: 'NOT_A_COLAB_NOTEBOOK',
@@ -2050,11 +2181,65 @@ async function listAll(_req, res, next) {
   }
 }
 
+/** PATCH /api/resources/:id/checklist-progress — toggles or updates learner checklist completion */
+async function togglePlacementChecklistProgress(req, res, next) {
+  try {
+    const resource = await findResourceByIdentifier(req.params.id);
+    if (!resource) {
+      return res.status(404).json({ error: 'Placement checklist resource not found.' });
+    }
+    if (!isPlacementChecklistResource(resource)) {
+      return res.status(400).json({ error: 'Checklist progress is only supported for Placement Checklist resources.' });
+    }
+
+    const authz = await authorizeResourceAccess(req.user, resource);
+    if (!authz.allowed) {
+      return res.status(authz.status || 403).json({
+        error: authz.error || 'Access denied.',
+        code: authz.code || 'COURSE_ACCESS_REQUIRED',
+      });
+    }
+
+    const itemKey = String(req.body?.itemKey || '').trim().slice(0, 120);
+    if (!itemKey) {
+      return res.status(400).json({ error: 'itemKey is required.' });
+    }
+
+    const existing = await PlacementChecklistProgress.findOne({
+      studentId: req.user._id,
+      resourceId: resource._id,
+    });
+
+    const keySet = new Set(Array.isArray(existing?.completedKeys) ? existing.completedKeys : []);
+    const shouldComplete =
+      req.body?.completed !== undefined ? Boolean(req.body.completed) : !keySet.has(itemKey);
+
+    if (shouldComplete) {
+      keySet.add(itemKey);
+    } else {
+      keySet.delete(itemKey);
+    }
+
+    const updated = await PlacementChecklistProgress.findOneAndUpdate(
+      { studentId: req.user._id, resourceId: resource._id },
+      { $set: { completedKeys: Array.from(keySet) } },
+      { upsert: true, new: true }
+    );
+
+    res.json({
+      completedKeys: updated.completedKeys || [],
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   requireResourceStreamAuth,
   createResourcePlaybackSession,
   launchResourceColab,
   launchMaskedResourceColab,
+  togglePlacementChecklistProgress,
   listResourcesForCourse,
   getResourceById,
   listMine,

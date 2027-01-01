@@ -11,6 +11,8 @@ const DeviceActivation = require('./models/DeviceActivation');
 const Resource = require('./models/Resource');
 const SupportTicket = require('./models/SupportTicket');
 const packageService = require('./services/packageService');
+const couponService = require('./services/couponService');
+const { ensureCourseCatalogContent } = require('./services/courseCatalogMigrationService');
 const { ensurePlacementWorkshopEvent } = require('./services/placementWorkshopService');
 const paymentReminderScheduler = require('./services/paymentReminderScheduler');
 const { startTicketRetryLoop } = require('./services/ticketEmailService');
@@ -134,6 +136,8 @@ async function start() {
     await DeviceActivation.ensureWorkflowCompatibility();
     await User.recoverStaleSessions();
     await packageService.ensureDefaultPackages();
+    await couponService.ensureNewYearCoupon();
+    await ensureCourseCatalogContent();
     await ensurePlacementWorkshopEvent({ force: true });
     await Resource.ensureResourceUuids();
     await SupportTicket.reconcileSequentialNumbering();

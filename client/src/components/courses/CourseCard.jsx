@@ -165,7 +165,7 @@ export default function CourseCard({
 
       <div className="flex flex-1 flex-col p-5">
         <div className="flex items-start justify-between gap-3">
-          <h3 className="text-[15.5px] font-bold leading-snug text-ink-900 line-clamp-2">
+          <h3 className="text-[16px] font-bold leading-snug text-ink-900">
             <Link to={href} className="hover:text-primary-700 transition-colors">
               {course.title}
             </Link>
@@ -184,8 +184,8 @@ export default function CourseCard({
           )}
         </div>
 
-        <p className="mt-2 line-clamp-2 text-[13px] leading-relaxed text-ink-600">
-          {course.summary || course.description}
+        <p className="mt-2.5 text-[13px] leading-relaxed text-ink-600">
+          {course.description || course.summary}
         </p>
 
         <div className="mt-3.5 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-medium text-ink-500">

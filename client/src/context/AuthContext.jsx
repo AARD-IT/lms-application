@@ -101,7 +101,20 @@ export function AuthProvider({ children }) {
   );
 
   const signUp = useCallback(
-    async ({ firstName, lastName, email, password, confirmPassword, phone }) => {
+    async ({
+      firstName,
+      lastName,
+      email,
+      password,
+      confirmPassword,
+      phone,
+      workStatus = '',
+      collegeName = '',
+      department = '',
+      yearOfStudy = '',
+      organizationName = '',
+      designation = '',
+    }) => {
       const name = `${firstName} ${lastName}`.trim();
       const data = await authApi.register({
         firstName,
@@ -111,6 +124,12 @@ export function AuthProvider({ children }) {
         password,
         confirmPassword,
         phone,
+        workStatus,
+        collegeName,
+        department,
+        yearOfStudy,
+        organizationName,
+        designation,
       });
       if (data?.token) {
         return establish(data.student ?? data.user ?? data, data.token).student;
