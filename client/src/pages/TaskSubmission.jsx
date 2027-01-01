@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
@@ -138,12 +139,20 @@ const DOMAINS = [
     id: 'Data Science',
     label: 'Data Science',
     icon: LineChart,
-    status: 'UPDATE SOON',
-    enabled: false,
+    status: 'LIVE',
+    enabled: true,
     description: 'Statistical modeling, predictive analytics & hypothesis testing',
     gradient: 'from-purple-600 to-violet-800',
     accentColor: 'text-purple-600',
-    categories: [],
+    categories: [
+      'Exploratory Data Analysis (EDA)',
+      'Statistical Modeling & Hypothesis Testing',
+      'Predictive Analytics & Regression',
+      'Classification & Clustering Pipeline',
+      'Feature Engineering & Model Evaluation',
+      'Time Series & Forecasting',
+      'Other Data Science Project',
+    ],
   },
   {
     id: 'Gen AI',
@@ -182,11 +191,45 @@ const formatDue = (value) =>
     minute: '2-digit',
   });
 
+const DOMAIN_QUERY_MAP = {
+  python: 'Python',
+  sql: 'SQL',
+  'power bi': 'Power BI',
+  powerbi: 'Power BI',
+  'power-bi': 'Power BI',
+  'data science': 'Data Science',
+  datascience: 'Data Science',
+  'data-science': 'Data Science',
+};
+
+function resolveDomainFromQuery(raw) {
+  if (!raw) return null;
+  const normalized = String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[_]+/g, ' ')
+    .replace(/\s+/g, ' ');
+  return DOMAIN_QUERY_MAP[normalized] || null;
+}
+
 export default function TaskSubmission() {
   usePageMeta('Task Submission', 'Submit your technical domain work, certifications, resume, and portfolio.');
 
+  const [searchParams] = useSearchParams();
+  const domainParam = searchParams.get('domain') || searchParams.get('subject');
+  const initialDomain = resolveDomainFromQuery(domainParam) || 'Python';
+
   const [activeTab, setActiveTab] = useState('tasks');
-  const [activeDomain, setActiveDomain] = useState('Python');
+  const [activeDomain, setActiveDomain] = useState(initialDomain);
+
+  useEffect(() => {
+    const matched = resolveDomainFromQuery(domainParam);
+    if (matched) {
+      setActiveTab('tasks');
+      setActiveDomain(matched);
+      setTaskForm((prev) => ({ ...prev, category: '' }));
+    }
+  }, [domainParam]);
 
   // Loading & data states
   const [loading, setLoading] = useState(true);
@@ -989,7 +1032,7 @@ export default function TaskSubmission() {
                           <button
                             type="button"
                             onClick={() => {
-                              if (task.domain && ['Python', 'SQL', 'Power BI'].includes(task.domain)) {
+                              if (task.domain && ['Python', 'SQL', 'Power BI', 'Data Science'].includes(task.domain)) {
                                 setActiveDomain(task.domain);
                               }
                               setSubmitModalTask(task);
@@ -1044,7 +1087,7 @@ export default function TaskSubmission() {
                     onChange={(e) => {
                       const taskId = e.target.value;
                       const task = assignments.find((a) => a.id === taskId);
-                      if (task && task.domain && ['Python', 'SQL', 'Power BI'].includes(task.domain)) {
+                      if (task && task.domain && ['Python', 'SQL', 'Power BI', 'Data Science'].includes(task.domain)) {
                         setActiveDomain(task.domain);
                       }
                       setTaskForm((prev) => ({
@@ -1142,7 +1185,9 @@ export default function TaskSubmission() {
                         ? 'Customer Churn Machine Learning Pipeline'
                         : activeDomain === 'SQL'
                           ? 'E-Commerce Database Optimization & ETL'
-                          : 'Executive Sales & Revenue KPI Dashboard'
+                          : activeDomain === 'Data Science'
+                            ? 'Customer Churn Predictive Modeling & Feature Engineering'
+                            : 'Executive Sales & Revenue KPI Dashboard'
                     }`}
                     value={taskForm.title}
                     onChange={(e) => setTaskForm({ ...taskForm, title: e.target.value })}
@@ -1193,11 +1238,11 @@ export default function TaskSubmission() {
               </div>
 
               {/* Domain Specific Inputs */}
-              {activeDomain === 'Python' && (
+              {(activeDomain === 'Python' || activeDomain === 'Data Science') && (
                 <div className="space-y-4 rounded-xl border border-blue-100 bg-blue-50/30 p-5">
                   <h4 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-blue-900">
-                    <Terminal className="h-4 w-4 text-blue-600" />
-                    Python Deliverables
+                    <activeDomainObj.icon className="h-4 w-4 text-blue-600" />
+                    {activeDomain} Deliverables
                   </h4>
 
                   <div className="grid gap-4 sm:grid-cols-2">

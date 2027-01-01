@@ -198,7 +198,7 @@ export default function CourseCard({
           {course.studyMaterialCount !== undefined && course.studyMaterialCount !== null && (
             <span className="inline-flex items-center gap-1.5 tabular-nums">
               <FileText className="h-3.5 w-3.5 text-ink-400" aria-hidden="true" />
-              {course.studyMaterialCount} {course.studyMaterialCount === 1 ? 'study material' : 'study materials'}
+              {course.studyMaterialCount} {course.studyMaterialCount === 1 ? 'interview activity' : 'interview activities'}
             </span>
           )}
           {duration && (

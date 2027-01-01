@@ -131,7 +131,7 @@ export default function CourseDetails() {
     course.studyMaterialCount !== undefined && course.studyMaterialCount !== null
       ? {
           icon: FileText,
-          label: `${course.studyMaterialCount} ${course.studyMaterialCount === 1 ? 'study material' : 'study materials'}`,
+          label: `${course.studyMaterialCount} ${course.studyMaterialCount === 1 ? 'interview activity' : 'interview activities'}`,
         }
       : null,
     { icon: Clock, label: formatHours(course.hours) || formatDuration(totalSeconds) },
@@ -154,7 +154,7 @@ export default function CourseDetails() {
       : [
           `${course.lessonCount} on-demand video ${course.lessonCount === 1 ? 'lesson' : 'lessons'}`,
           'Lifetime access on any device',
-          'Downloadable study material',
+          'Downloadable interview activities',
           ...(course.certificateIncluded !== false ? ['Certificate of completion'] : []),
         ];
 
@@ -293,7 +293,7 @@ export default function CourseDetails() {
                     Access Restricted – Complete Payment or Obtain Course Authorization to Unlock This Course
                   </h3>
                   <p className="text-sm leading-relaxed text-amber-800">
-                    You are viewing a restricted curriculum preview. To access full video lessons, downloadable study materials, assignments, and certificates, unlock this course via Razorpay checkout or package activation.
+                    You are viewing a restricted curriculum preview. To access full video lessons, downloadable interview activities, assignments, and certificates, unlock this course via Razorpay checkout or package activation.
                   </p>
                   <div className="pt-1.5">
                     <Button to={`/courses/${course._id}/enrol`} size="sm">
@@ -580,7 +580,7 @@ export default function CourseDetails() {
                   className="mb-4 flex items-start gap-2.5 rounded-lg bg-primary-50 p-3 text-[13px] font-medium text-primary-800 transition hover:bg-primary-100"
                 >
                   <BookOpen className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Some study materials from this course are shared with you — open them in Resources.</span>
+                  <span>Some interview activities from this course are shared with you — open them in Resources.</span>
                 </Link>
               )}
 

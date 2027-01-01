@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertCircle,
+  ArrowRight,
   Calendar,
   CalendarCheck,
   CalendarClock,
@@ -18,6 +19,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  UploadCloud,
   User as UserIcon,
   Video,
   X,
@@ -87,6 +89,14 @@ function computeEventStatus(event, nowMs = Date.now()) {
 
 function isPlacementEvent(event) {
   return Boolean(event?.showInPlacementTab || event?.isPlacementWorkshop || event?.type === 'placement');
+}
+
+function requiresPlacementSlot(event) {
+  return Boolean(
+    event?.requiresSlotBooking ||
+      event?.isPlacementWorkshop ||
+      String(event?.type || '').toLowerCase() === 'placement'
+  );
 }
 
 function isMultiDaySpan(starts, ends) {
@@ -190,8 +200,15 @@ function PlacementSlotModal({
 
     // Auto-refresh progress when returning from LMS Task Submission (/tasks)
     const onFocus = () => loadSlotStatus();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') loadSlotStatus();
+    };
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [open, eventId, loadSlotStatus]);
 
   const handleConfirmSlot = async () => {
@@ -242,6 +259,17 @@ function PlacementSlotModal({
           </Button>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {!loading && (
+              <Button
+                to="/tasks"
+                size="sm"
+                variant={!isBooked && eligibilityStatus === 'tasks_pending' ? 'primary' : 'soft'}
+              >
+                <UploadCloud className="h-4 w-4" aria-hidden="true" />
+                Submit Tasks
+              </Button>
+            )}
+
             {!loading && isBooked ? (
               <>
                 <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-700">
@@ -261,15 +289,10 @@ function PlacementSlotModal({
                 )}
               </>
             ) : !loading && eligibilityStatus === 'tasks_pending' ? (
-              <>
-                <Button type="button" size="sm" variant="secondary" disabled aria-disabled="true">
-                  <CalendarCheck className="h-4 w-4" aria-hidden="true" />
-                  Confirm My Slot
-                </Button>
-                <Button to="/tasks" size="sm" variant="primary">
-                  Complete Tasks
-                </Button>
-              </>
+              <Button type="button" size="sm" variant="secondary" disabled aria-disabled="true">
+                <CalendarCheck className="h-4 w-4" aria-hidden="true" />
+                Confirm My Slot
+              </Button>
             ) : !loading && eligibilityStatus === 'no_tasks_allocated' ? (
               <Button type="button" size="sm" variant="secondary" disabled aria-disabled="true">
                 Contact your mentor
@@ -335,15 +358,19 @@ function PlacementSlotModal({
                 };
                 const pct = track.total > 0 ? Math.round((track.completed / track.total) * 100) : 0;
                 const isDone = track.total > 0 && track.pendingTasks.length === 0;
+                const taskSubjectUrl = `/tasks?domain=${encodeURIComponent(trackName)}`;
 
                 return (
-                  <div
+                  <Link
                     key={trackName}
-                    className="rounded-xl border border-ink-200 bg-white p-4"
+                    to={taskSubjectUrl}
+                    className="group block rounded-xl border border-ink-200 bg-white p-4 transition hover:border-primary-300 hover:bg-primary-50/20 hover:shadow-xs focus:outline-none focus:ring-2 focus:ring-primary-500/30"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-ink-900">{trackName}</span>
+                        <span className="text-sm font-semibold text-ink-900 group-hover:text-primary-700">
+                          {trackName}
+                        </span>
                         {track.total === 0 ? (
                           <Badge tone="neutral">No tasks allocated</Badge>
                         ) : isDone ? (
@@ -356,9 +383,15 @@ function PlacementSlotModal({
                           </Badge>
                         )}
                       </div>
-                      <span className="text-xs font-semibold tabular-nums text-ink-700">
-                        {track.completed} / {track.total}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold tabular-nums text-ink-700">
+                          {track.completed} / {track.total}
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary-600 group-hover:text-primary-700">
+                          <span>Submit</span>
+                          <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
+                        </span>
+                      </div>
                     </div>
 
                     <div className="mt-2.5">
@@ -384,13 +417,13 @@ function PlacementSlotModal({
                         </ul>
                       </div>
                     )}
-                  </div>
+                  </Link>
                 );
               })}
             </div>
 
             {/* Eligibility Result Banner */}
-            {isBooked ? (
+            {isBooked && (
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
                 <p className="flex items-center gap-1.5 font-bold text-emerald-800">
                   <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
@@ -407,31 +440,32 @@ function PlacementSlotModal({
                   . You are cleared to attend once the drive link becomes active.
                 </p>
               </div>
-            ) : eligibilityStatus === 'no_tasks_allocated' ? (
+            )}
+
+            {!progress.hasAllocatedTasks ? (
               <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950">
-                <p className="font-bold">Contact your mentor</p>
+                <p className="font-bold">No tasks allocated yet. Please contact your mentor.</p>
                 <p className="mt-1 leading-relaxed text-amber-900">
-                  No SQL, Python, or Data Science tasks have been allocated to your account yet. Contact your mentor
-                  before booking your placement slot.
+                  SQL, Python, and Data Science tasks must be assigned by your mentor before task progress can be verified.
                 </p>
               </div>
-            ) : eligibilityStatus === 'tasks_pending' ? (
+            ) : !isBooked && eligibilityStatus === 'tasks_pending' ? (
               <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950">
                 <p className="font-bold">Slot booking disabled until all tasks are submitted</p>
                 <p className="mt-1 leading-relaxed text-amber-900">
                   You still have {progress.totalPending} pending task{progress.totalPending === 1 ? '' : 's'}. Click{' '}
-                  <strong>Complete Tasks</strong> below to open the LMS Task Submission page, then return here to see
-                  your updated progress.
+                  <strong>Submit Tasks</strong> or choose a subject card above to open the LMS Task Submission page, then
+                  return here to see your updated progress.
                 </p>
               </div>
-            ) : (
+            ) : !isBooked && eligibilityStatus === 'eligible' ? (
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
                 <p className="font-bold text-emerald-800">All allocated tasks verified!</p>
                 <p className="mt-1 leading-relaxed">
-                  Book your placement drive slot using the link below.
+                  Book your placement drive slot using the button below.
                 </p>
               </div>
-            )}
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -456,7 +490,7 @@ function EventDetailsModal({
   const isOngoing = eventStatus === 'ongoing';
   const isPast = eventStatus === 'past';
   const hasEventAccess = event.hasAccess !== false;
-  const needsSlot = Boolean(event.requiresSlotBooking || event.isPlacementWorkshop);
+  const needsSlot = requiresPlacementSlot(event);
   const slotBooked = Boolean(event.slotBooked);
 
   const { label: typeLabel, icon: TypeIcon, tone } = TYPES[event.type] || TYPES.other;
@@ -671,7 +705,7 @@ function EventCard({
   const isOngoing = eventStatus === 'ongoing';
   const isPast = eventStatus === 'past';
   const hasEventAccess = event.hasAccess !== false;
-  const needsSlot = Boolean(event.requiresSlotBooking || event.isPlacementWorkshop);
+  const needsSlot = requiresPlacementSlot(event);
   const slotBooked = Boolean(event.slotBooked);
   const soon = eventStatus === 'upcoming' ? countdown(event.startsAt, nowMs) : null;
 
@@ -846,6 +880,30 @@ export default function Events() {
   usePageMeta('Upcoming Events', 'Webinars, workshops and scheduled programmes.');
 
   const eventIdParam = searchParams.get('id');
+  const initialSlotParamRef = useRef(searchParams.get('slot'));
+
+  const openSlotModal = useCallback(
+    (evt) => {
+      const evtId = evt?._id || evt?.id;
+      setSlotModalEvent(evt);
+      if (evtId) {
+        const next = new URLSearchParams(searchParams);
+        next.set('slot', evtId);
+        setSearchParams(next, { replace: true });
+      }
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const closeSlotModal = useCallback(() => {
+    setSlotModalEvent(null);
+    initialSlotParamRef.current = null;
+    if (searchParams.get('slot')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('slot');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   // Tick every 30s so status badges and Join availability transition automatically over time.
   useEffect(() => {
@@ -889,6 +947,20 @@ export default function Events() {
             getEvent(eventIdParam)
               .then((item) => {
                 if (!cancelled && item) handleOpenModal(item);
+              })
+              .catch(() => {});
+          }
+        }
+        const pendingSlotId = initialSlotParamRef.current;
+        if (pendingSlotId) {
+          initialSlotParamRef.current = null;
+          const slotTarget = data.find((e) => e._id === pendingSlotId || e.id === pendingSlotId);
+          if (slotTarget) {
+            setSlotModalEvent(slotTarget);
+          } else {
+            getEvent(pendingSlotId)
+              .then((item) => {
+                if (!cancelled && item) setSlotModalEvent(item);
               })
               .catch(() => {});
           }
@@ -1085,7 +1157,7 @@ export default function Events() {
                       event={event}
                       nowMs={nowMs}
                       onOpenModal={handleOpenModal}
-                      onOpenSlotModal={(evt) => setSlotModalEvent(evt)}
+                      onOpenSlotModal={openSlotModal}
                       onJoin={handleJoin}
                       joiningId={joiningId}
                       isUnread={isUnread}
@@ -1105,7 +1177,7 @@ export default function Events() {
             nowMs={nowMs}
             onClose={handleCloseModal}
             onJoin={handleJoin}
-            onOpenSlotModal={(evt) => setSlotModalEvent(evt)}
+            onOpenSlotModal={openSlotModal}
             joiningId={joiningId}
             joinError={joinError}
           />
@@ -1115,7 +1187,7 @@ export default function Events() {
       <PlacementSlotModal
         event={slotModalEvent}
         open={Boolean(slotModalEvent)}
-        onClose={() => setSlotModalEvent(null)}
+        onClose={closeSlotModal}
         onSlotBooked={handleSlotBooked}
         onJoin={handleJoin}
         joiningId={joiningId}

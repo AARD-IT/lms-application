@@ -145,7 +145,7 @@ export default function Curriculum({
                           <span className="inline-flex items-center gap-1 tabular-nums opacity-90">
                             <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
                             {Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0))}{' '}
-                            {Math.floor(Number(lesson.studyMaterialCount) || 0) === 1 ? 'study material' : 'study materials'}
+                            {Math.floor(Number(lesson.studyMaterialCount) || 0) === 1 ? 'interview activity' : 'interview activities'}
                           </span>
                         </span>
 

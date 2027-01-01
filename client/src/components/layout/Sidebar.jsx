@@ -46,6 +46,10 @@ const accountLinks = [
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
+const WHATSAPP_SUPPORT_URL = `https://wa.me/917550279838?text=${encodeURIComponent(
+  'Hi, I need help with the LMS.'
+)}`;
+
 function Nav({ onNavigate, onClose }) {
   const { signOut, isAdmin, student } = useAuth();
   const { count } = useWishlist();
@@ -135,7 +139,13 @@ function Nav({ onNavigate, onClose }) {
           <ShieldCheck className="h-[18px] w-[18px]" aria-hidden="true" />
           How It Works
         </NavLink>
-        <a href="mailto:support@analyticsavenue.exampl" className="sidebar-link">
+        <a
+          href={WHATSAPP_SUPPORT_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={onNavigate}
+          className="sidebar-link"
+        >
           <LifeBuoy className="h-[18px] w-[18px]" aria-hidden="true" />
           Help &amp; Support
         </a>
