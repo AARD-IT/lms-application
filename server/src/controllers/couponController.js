@@ -14,7 +14,7 @@ const couponService = require('../services/couponService');
 const activity = require('../services/activityService');
 const { syncStudentSignupToSheets } = require('../services/learnerSheetsSyncService');
 
-const { resolveCouponTierByInput } = require('../constants');
+const { resolveCouponTierByInput, PORTAL_BENEFIT_LABELS } = require('../constants');
 
 function parseOptionalDate(val, label) {
   if (val === undefined || val === null || val === '') return null;
@@ -51,6 +51,13 @@ function decorateCoupon(doc) {
   json.activeReservations = activeResCount;
   json.spotsLeft =
     json.maxUses != null ? Math.max(0, Number(json.maxUses) - (Number(json.usedCount || 0) + activeResCount)) : null;
+  const isFullPlan = json.couponTier === 'full_lms' || Boolean(json.grantsFullAccess);
+  json.hasAiJobPortal = isFullPlan ? true : Boolean(json.hasAiJobPortal);
+  json.hasProjectPortal = isFullPlan ? true : Boolean(json.hasProjectPortal);
+  json.portalAccess = {
+    jobPortal: json.hasAiJobPortal,
+    projectPortal: json.hasProjectPortal,
+  };
   return json;
 }
 
@@ -209,7 +216,8 @@ async function getEligibleCoupons(req, res, next) {
         full_lms: {
           label: 'Full LMS',
           eligibleCourses: fullCourses.map((c) => ({ _id: c._id, title: c.title })),
-          restrictedPortals: ['Job Portal', 'Project Portal'],
+          includedPortals: ['AI Job Portal', 'Project Portal'],
+          restrictedPortals: [],
         },
       },
     });
@@ -356,6 +364,8 @@ function buildCouponPayload(body, isUpdate = false) {
     hasPlacementSupport = false,
     hasCertificates = true,
     hasDoubtSupport = true,
+    hasAiJobPortal = false,
+    hasProjectPortal = false,
     applicableTo = 'all',
     packageIdentifiers = [],
     courseIds = [],
@@ -478,7 +488,7 @@ function buildCouponPayload(body, isUpdate = false) {
 
   payload.programName = String(programName || '').trim();
   payload.programDomains = parseStringList(programDomains);
-  payload.programBenefits = parseStringList(programBenefits);
+  const parsedBenefits = parseStringList(programBenefits);
   payload.grantCourseIds = Array.isArray(grantCourseIds)
     ? Array.from(new Set(grantCourseIds.filter((id) => mongoose.isValidObjectId(id)).map((id) => String(id))))
     : [];
@@ -496,7 +506,24 @@ function buildCouponPayload(body, isUpdate = false) {
   } else if (!isUpdate) {
     payload.eligibleCategory = 'all';
   }
-  payload.grantsFullAccess = tierDef ? false : Boolean(grantsFullAccess);
+
+  // Tier 3 (Full LMS) or "Grants Full LMS Access" ALWAYS includes both portals.
+  // Tier 1, Tier 2, and custom coupons get them only if explicitly ticked by admin.
+  const isFullLmsPlan = tierDef?.key === 'full_lms' || Boolean(grantsFullAccess);
+  payload.grantsFullAccess = tierDef?.key === 'full_lms' ? true : tierDef ? false : Boolean(grantsFullAccess);
+  payload.hasAiJobPortal = isFullLmsPlan ? true : Boolean(hasAiJobPortal);
+  payload.hasProjectPortal = isFullLmsPlan ? true : Boolean(hasProjectPortal);
+
+  // Sync portal labels into Included Benefits list (deduplicated)
+  const lowerBenefitSet = new Set(parsedBenefits.map((b) => b.toLowerCase()));
+  if (payload.hasAiJobPortal && !lowerBenefitSet.has(PORTAL_BENEFIT_LABELS.AI_JOB_PORTAL.toLowerCase())) {
+    parsedBenefits.push(PORTAL_BENEFIT_LABELS.AI_JOB_PORTAL);
+    lowerBenefitSet.add(PORTAL_BENEFIT_LABELS.AI_JOB_PORTAL.toLowerCase());
+  }
+  if (payload.hasProjectPortal && !lowerBenefitSet.has(PORTAL_BENEFIT_LABELS.PROJECT_PORTAL.toLowerCase())) {
+    parsedBenefits.push(PORTAL_BENEFIT_LABELS.PROJECT_PORTAL);
+  }
+  payload.programBenefits = parsedBenefits;
   payload.requiresProgramEnrollment = Boolean(requiresProgramEnrollment);
   const parsedDuration =
     accessDurationDays !== null && accessDurationDays !== '' ? Number(accessDurationDays) : null;
@@ -904,16 +931,26 @@ async function buildCouponReportsPayload(query = {}) {
     packageService.resolveCoursesForCouponTier('full_lms'),
   ]);
 
-  const toPackageMatrix = (allowed) => {
+  const toPackageMatrix = (allowed, { includesPortals = false } = {}) => {
     const allowedIds = new Set(allowed.map((c) => String(c._id)));
     return {
       eligibleCourses: allowed.map((c) => ({ _id: c._id, title: c.title })),
+      eligiblePortals: includesPortals
+        ? [
+            { _id: 'job-portal', title: 'AI Job Portal' },
+            { _id: 'project-portal', title: 'Project Portal' },
+          ]
+        : [],
       restrictedCourses: [
         ...allPublishedCourses
           .filter((c) => !allowedIds.has(String(c._id)))
           .map((c) => ({ _id: c._id, title: c.title })),
-        { _id: 'job-portal', title: 'Job Portal' },
-        { _id: 'project-portal', title: 'Project Portal' },
+        ...(includesPortals
+          ? []
+          : [
+              { _id: 'job-portal', title: 'AI Job Portal' },
+              { _id: 'project-portal', title: 'Project Portal' },
+            ]),
       ],
     };
   };
@@ -959,9 +996,9 @@ async function buildCouponReportsPayload(query = {}) {
     couponWiseCounts,
     redemptions: filteredRedemptions,
     packageMatrix: {
-      basic_lms: { label: 'Basic LMS (Category B)', ...toPackageMatrix(basicCourses) },
-      partial_lms: { label: 'Partial LMS (Category A)', ...toPackageMatrix(partialCourses) },
-      full_lms: { label: 'Full LMS (Admin Approved)', ...toPackageMatrix(fullCourses) },
+      basic_lms: { label: 'Basic LMS (Category B)', ...toPackageMatrix(basicCourses, { includesPortals: false }) },
+      partial_lms: { label: 'Partial LMS (Category A)', ...toPackageMatrix(partialCourses, { includesPortals: false }) },
+      full_lms: { label: 'Full LMS (Tier 3 / Admin Approved)', ...toPackageMatrix(fullCourses, { includesPortals: true }) },
     },
   };
 }

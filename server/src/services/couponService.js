@@ -7,9 +7,10 @@ const ExternalPaymentVerification = require('../models/ExternalPaymentVerificati
 const Notification = require('../models/Notification');
 const Package = require('../models/Package');
 const User = require('../models/User');
-const { resolveCouponTierByInput } = require('../constants');
+const { resolveCouponTierByInput, PORTAL_BENEFIT_LABELS } = require('../constants');
 const { resolveCoursesForCouponTier } = require('./packageService');
 const entitlementService = require('./entitlementService');
+const mailService = require('./mailService');
 const {
   verifyExternalProgramEnrollment,
   syncStudentSignupToSheets,
@@ -598,6 +599,20 @@ async function getOfferSummary(
   };
 }
 
+function mergePortalBenefitLabels(benefits = [], portalAccess = {}) {
+  const list = Array.isArray(benefits) ? benefits.map((b) => String(b || '').trim()).filter(Boolean) : [];
+  const lowerSet = new Set(list.map((b) => b.toLowerCase()));
+  if (portalAccess?.jobPortal && !lowerSet.has(PORTAL_BENEFIT_LABELS.AI_JOB_PORTAL.toLowerCase())) {
+    list.push(PORTAL_BENEFIT_LABELS.AI_JOB_PORTAL);
+    lowerSet.add(PORTAL_BENEFIT_LABELS.AI_JOB_PORTAL.toLowerCase());
+  }
+  if (portalAccess?.projectPortal && !lowerSet.has(PORTAL_BENEFIT_LABELS.PROJECT_PORTAL.toLowerCase())) {
+    list.push(PORTAL_BENEFIT_LABELS.PROJECT_PORTAL);
+    lowerSet.add(PORTAL_BENEFIT_LABELS.PROJECT_PORTAL.toLowerCase());
+  }
+  return list;
+}
+
 function hasProgramConfiguration(coupon) {
   if (!coupon) return false;
   return Boolean(
@@ -610,7 +625,10 @@ function hasProgramConfiguration(coupon) {
       (Array.isArray(coupon.programBenefits) && coupon.programBenefits.length > 0) ||
       (Array.isArray(coupon.grantCourseIds) && coupon.grantCourseIds.length > 0) ||
       coupon.hasInternship ||
-      coupon.hasPlacementSupport
+      coupon.hasPlacementSupport ||
+      coupon.hasAiJobPortal ||
+      coupon.hasProjectPortal ||
+      coupon.grantsFullAccess
   );
 }
 
@@ -635,6 +653,9 @@ function buildProgramDetails(coupon, resolvedTierCourses = null) {
       price: c.price,
     }));
 
+  const portalAccess = entitlementService.resolveCouponPortalAccess(coupon);
+  const programBenefits = mergePortalBenefitLabels(coupon.programBenefits, portalAccess);
+
   return {
     couponTier: tierDef?.key || coupon.couponTier || '',
     couponTierLabel: tierDef?.label || '',
@@ -645,17 +666,19 @@ function buildProgramDetails(coupon, resolvedTierCourses = null) {
         ? 'admin_approved'
         : 'all',
     requiresProgramEnrollment: Boolean(coupon.requiresProgramEnrollment),
+    accessDurationDays: coupon.accessDurationDays ?? null,
     programName: coupon.programName || tierDef?.label || '',
     pricingMode: coupon.pricingMode || 'discount',
     isAccessCoupon: coupon.pricingMode === 'access_grant' || Boolean(coupon.isAccessCoupon),
     fixedFinalPrice: coupon.pricingMode === 'access_grant' ? null : (coupon.fixedFinalPrice ?? null),
     programOriginalPrice: coupon.pricingMode === 'access_grant' ? null : (coupon.programOriginalPrice ?? null),
     programDomains: Array.isArray(coupon.programDomains) ? coupon.programDomains : [],
-    programBenefits: Array.isArray(coupon.programBenefits) ? coupon.programBenefits : [],
+    programBenefits,
     grantCourses,
-    // Three-tier coupons never unlock Job Portal / Project Portal or admin Full Access bypass
-    grantsFullAccess: tierDef ? false : Boolean(coupon.grantsFullAccess),
-    portalAccess: tierDef ? { ...tierDef.portalAccess } : { jobPortal: false, projectPortal: false },
+    grantsFullAccess: tierDef?.key === 'full_lms' ? true : tierDef ? false : Boolean(coupon.grantsFullAccess),
+    portalAccess,
+    hasAiJobPortal: portalAccess.jobPortal,
+    hasProjectPortal: portalAccess.projectPortal,
     hasInternship: Boolean(coupon.hasInternship),
     internshipDurationDays: coupon.internshipDurationDays ?? null,
     hasPlacementSupport: Boolean(coupon.hasPlacementSupport),
@@ -680,14 +703,17 @@ function extractProgramSnapshot(coupon, resolvedTierCourses = null) {
     .map((c) => (c && typeof c === 'object' ? c._id : c))
     .filter(Boolean);
 
+  const portalAccess = entitlementService.resolveCouponPortalAccess(coupon);
+  const programBenefits = mergePortalBenefitLabels(coupon.programBenefits, portalAccess);
+
   return {
     couponTier: tierDef?.key || coupon.couponTier || '',
     programName: coupon.programName || tierDef?.label || '',
     programDomains: Array.isArray(coupon.programDomains) ? [...coupon.programDomains] : [],
-    programBenefits: Array.isArray(coupon.programBenefits) ? [...coupon.programBenefits] : [],
+    programBenefits,
     grantCourseIds,
-    grantsFullAccess: tierDef ? false : Boolean(coupon.grantsFullAccess),
-    portalAccess: tierDef ? { ...tierDef.portalAccess } : { jobPortal: false, projectPortal: false },
+    grantsFullAccess: tierDef?.key === 'full_lms' ? true : tierDef ? false : Boolean(coupon.grantsFullAccess),
+    portalAccess,
     hasInternship: Boolean(coupon.hasInternship),
     internshipDurationDays: coupon.internshipDurationDays ?? null,
     hasPlacementSupport: Boolean(coupon.hasPlacementSupport),
@@ -1848,13 +1874,61 @@ async function redeemAccessCouponForStudent({
     reason: 'Course access activated via Razorpay-verified coupon code',
   });
 
+  const portalAccessList = [];
+  if (entitlement.portalAccess?.jobPortal) portalAccessList.push(PORTAL_BENEFIT_LABELS.AI_JOB_PORTAL);
+  if (entitlement.portalAccess?.projectPortal) portalAccessList.push(PORTAL_BENEFIT_LABELS.PROJECT_PORTAL);
+  const portalSummaryText = portalAccessList.length ? ` Plus ${portalAccessList.join(' and ')}.` : '';
+  const validityLabel = entitlement.expiresAt
+    ? `Valid until ${formatIstDateTime(entitlement.expiresAt)}`
+    : 'Lifetime access';
+
   await Notification.create({
     userId: user._id,
     title: `Courses Activated – ${resultingAccessPackage}`,
-    message: `Your access coupon ${updatedCoupon.code} has been redeemed successfully. ${resolvedTierCourses.length} course(s) are now unlocked in My Courses.`,
+    message: `Your access coupon ${updatedCoupon.code} has been redeemed successfully. ${resolvedTierCourses.length} course(s) are now unlocked in My Courses.${portalSummaryText} (${validityLabel})`,
     type: 'access_granted',
     link: '/my-courses',
   }).catch(() => {});
+
+  // Send confirmation email summarizing unlocked courses, portals, and validity (non-blocking)
+  if (user.email) {
+    const courseTitles = resolvedTierCourses.map((c) => c.title).filter(Boolean);
+    const benefitLines = mergePortalBenefitLabels(updatedCoupon.programBenefits, entitlement.portalAccess);
+    const escapeHtml = (v) =>
+      String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const html = `
+      <div style="font-family:Inter,Arial,sans-serif;color:#1E293B;max-width:600px;margin:0 auto;padding:24px;border:1px solid #E2E8F0;border-radius:12px;">
+        <h2 style="margin:0 0 8px;color:#101827;">Plan Activated: ${escapeHtml(resultingAccessPackage)}</h2>
+        <p style="margin:0 0 16px;font-size:14px;">Hi ${escapeHtml(user.name || 'Learner')}, your coupon <strong>${escapeHtml(updatedCoupon.code)}</strong> has been redeemed successfully.</p>
+        <p style="margin:0 0 6px;font-size:13px;"><strong>Validity:</strong> ${escapeHtml(validityLabel)}</p>
+        ${courseTitles.length ? `<p style="margin:12px 0 6px;font-size:13px;"><strong>Unlocked Courses (${courseTitles.length}):</strong></p><ul style="margin:0 0 12px;padding-left:20px;font-size:13px;">${courseTitles.map((t) => `<li>${escapeHtml(t)}</li>`).join('')}</ul>` : ''}
+        ${portalAccessList.length ? `<p style="margin:12px 0 6px;font-size:13px;"><strong>Unlocked Portals:</strong></p><ul style="margin:0 0 12px;padding-left:20px;font-size:13px;">${portalAccessList.map((p) => `<li>${escapeHtml(p)}</li>`).join('')}</ul>` : ''}
+        ${benefitLines.length ? `<p style="margin:12px 0 6px;font-size:13px;"><strong>Included Benefits:</strong></p><ul style="margin:0;padding-left:20px;font-size:13px;">${benefitLines.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+      </div>`;
+    const text = [
+      `Hi ${user.name || 'Learner'},`,
+      '',
+      `Your coupon ${updatedCoupon.code} has been redeemed successfully.`,
+      `Plan: ${resultingAccessPackage}`,
+      `Validity: ${validityLabel}`,
+      courseTitles.length ? `Unlocked Courses: ${courseTitles.join(', ')}` : '',
+      portalAccessList.length ? `Unlocked Portals: ${portalAccessList.join(', ')}` : '',
+      benefitLines.length ? `Included Benefits: ${benefitLines.join('; ')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    mailService
+      .sendMail({
+        to: user.email,
+        subject: `Plan Activated: ${resultingAccessPackage} (${updatedCoupon.code})`,
+        text,
+        html,
+      })
+      .catch(() => {});
+  }
 
   try {
     const syncRes = await syncStudentSignupToSheets(user, {
@@ -1896,7 +1970,11 @@ async function redeemAccessCouponForStudent({
       slug: c.slug,
     })),
     portalAccess: effective.portalAccess,
-    message: 'Coupon activated successfully! Your authorized courses are now available.',
+    portalAccessMeta: effective.portalAccessMeta,
+    expiresAt: entitlement.expiresAt || null,
+    message: portalAccessList.length
+      ? `Coupon activated successfully! Your courses, ${portalAccessList.join(' and ')} are now unlocked.`
+      : 'Coupon activated successfully! Your authorized courses are now available.',
   };
 }
 

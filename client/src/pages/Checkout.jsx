@@ -718,6 +718,16 @@ export default function Checkout() {
                 )}
 
                 <div className="flex flex-wrap gap-2 text-xs">
+                  {(programDetails.hasAiJobPortal || programDetails.portalAccess?.jobPortal) && (
+                    <span className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-semibold text-indigo-800">
+                      AI Job Portal Access Included
+                    </span>
+                  )}
+                  {(programDetails.hasProjectPortal || programDetails.portalAccess?.projectPortal) && (
+                    <span className="rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 font-semibold text-teal-800">
+                      Project Portal Access Included
+                    </span>
+                  )}
                   {programDetails.hasDoubtSupport && (
                     <span className="rounded-lg border border-[#E2E8F0] bg-[#F1F5F9] px-2.5 py-1 font-semibold text-[#1E293B]">
                       Doubt Clarification Support Included

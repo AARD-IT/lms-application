@@ -25,8 +25,10 @@ const activationController = require('../controllers/activationController');
 const packageController = require('../controllers/packageController');
 const couponController = require('../controllers/couponController');
 const paymentReminderController = require('../controllers/paymentReminderController');
+const portalController = require('../controllers/portalController');
 const adminActivationRoutes = require('./adminActivationRoutes');
 const { requireAuth, optionalAuth, requireAdmin, requireSuperAdmin } = require('../middleware/authMiddleware');
+const { requirePortalAccess } = require('../middleware/portalAccess');
 const {
   requireCourseAccess,
   resolveCourseId,
@@ -72,6 +74,21 @@ router.get(
 // --- 3-tier course packages ---
 router.get('/packages', packageController.listPackages);
 router.get('/packages/:id', packageController.getPackage);
+
+// --- AI Job Portal & Project Portal access checks (server-enforced) ---
+router.get('/portals/access', requireAuth, portalController.getPortalAccessSummary);
+router.get(
+  '/portals/ai-job-portal/access',
+  requireAuth,
+  requirePortalAccess('jobPortal'),
+  portalController.verifyAiJobPortalAccess
+);
+router.get(
+  '/portals/project-portal/access',
+  requireAuth,
+  requirePortalAccess('projectPortal'),
+  portalController.verifyProjectPortalAccess
+);
 
 // --- coupons ---
 router.get('/coupons/offer/:code', couponController.getOfferStatus);

@@ -129,10 +129,16 @@ const FIXED_PIN_CATEGORIES = Object.freeze({
 
 const FIXED_PIN_LIST = Object.freeze(Object.values(FIXED_PIN_CATEGORIES));
 
+const PORTAL_BENEFIT_LABELS = Object.freeze({
+  AI_JOB_PORTAL: 'AI Job Portal Access',
+  PROJECT_PORTAL: 'Project Portal Access',
+});
+
 /**
  * Three-tier coupon package definitions used alongside existing PIN categories.
  * Course permissions are resolved dynamically from database Course documents;
- * Job Portal and Project Portal remain restricted for all three coupon tiers.
+ * Tier 3 (Full LMS) automatically includes AI Job Portal and Project Portal access.
+ * Tier 1 and Tier 2 only grant portal access when explicitly enabled by an admin.
  */
 const COUPON_PACKAGE_TIERS = Object.freeze({
   full_lms: Object.freeze({
@@ -140,7 +146,7 @@ const COUPON_PACKAGE_TIERS = Object.freeze({
     label: 'Full LMS',
     packageIdentifier: 'full-lms',
     tier: 3,
-    portalAccess: Object.freeze({ jobPortal: false, projectPortal: false }),
+    portalAccess: Object.freeze({ jobPortal: true, projectPortal: true }),
   }),
   partial_lms: Object.freeze({
     key: 'partial_lms',
@@ -235,6 +241,7 @@ module.exports = {
   FIXED_PIN_CATEGORIES,
   FIXED_PIN_LIST,
   COUPON_PACKAGE_TIERS,
+  PORTAL_BENEFIT_LABELS,
   RESTRICTED_COURSE_MESSAGE,
   resolveCategoryByPin,
   resolveCategoryByInput,
