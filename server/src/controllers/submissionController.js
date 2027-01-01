@@ -97,15 +97,15 @@ async function createSubmission(req, res, next) {
       if (assignment.courseId) courseId = assignment.courseId;
     }
 
-    // 1. Technical Domain Submissions (Python, SQL, Power BI)
+    // 1. Technical Domain Submissions (Python, SQL, Power BI, Data Science)
     if (domain) {
-      if (domain === 'Data Science' || domain === 'Gen AI') {
+      if (domain === 'Gen AI') {
         return res.status(400).json({
           error: `Submissions for ${domain} are currently disabled (Update Soon).`,
         });
       }
 
-      if (!['Python', 'SQL', 'Power BI'].includes(domain)) {
+      if (!['Python', 'SQL', 'Power BI', 'Data Science'].includes(domain)) {
         return res.status(400).json({ error: 'Invalid technical domain selected.' });
       }
 
@@ -138,12 +138,12 @@ async function createSubmission(req, res, next) {
         }
       } else {
         // Standard domain-specific validation rules
-        if (domain === 'Python') {
+        if (domain === 'Python' || domain === 'Data Science') {
           if (!String(datasetLink || '').trim()) {
-            return res.status(400).json({ error: 'Dataset Google Drive link is required for Python submissions.' });
+            return res.status(400).json({ error: `Dataset Google Drive link is required for ${domain} submissions.` });
           }
           if (!String(sourceCodeLink || '').trim()) {
-            return res.status(400).json({ error: 'Source code GitHub or Google Drive link is required for Python.' });
+            return res.status(400).json({ error: `Source code GitHub or Google Drive link is required for ${domain}.` });
           }
         } else if (domain === 'SQL') {
           if (!String(datasetLink || '').trim()) {
@@ -287,7 +287,7 @@ async function getOverview(req, res, next) {
       Python: getDomainStatus('Python'),
       SQL: getDomainStatus('SQL'),
       'Power BI': getDomainStatus('Power BI'),
-      'Data Science': 'Update Soon',
+      'Data Science': getDomainStatus('Data Science'),
       'Gen AI': 'Update Soon',
     };
 

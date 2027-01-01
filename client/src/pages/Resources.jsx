@@ -291,7 +291,7 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
 
             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-ink-500">
               <span>
-                {visibleMaterialsCount} {visibleMaterialsCount === 1 ? 'study material' : 'study materials'}
+                {visibleMaterialsCount} {visibleMaterialsCount === 1 ? 'interview activity' : 'interview activities'}
               </span>
               {topicFolders.length > 0 && (
                 <span>
@@ -335,7 +335,7 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
                   </h4>
                   <p className="mt-0.5 text-xs text-amber-900 leading-relaxed">
                     {restriction?.message ||
-                      'Complete the course enrollment and payment to unlock the study materials.'}
+                      'Complete the course enrollment and payment to unlock the interview activities.'}
                   </p>
                 </div>
               </div>
@@ -354,10 +354,10 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
             <div className="rounded-xl border border-ink-200/80 bg-white p-4">
               <div className="flex items-center justify-between gap-2 mb-3">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-ink-600">
-                  Study Materials by Lesson
+                  Interview Activities by Lesson
                 </h4>
                 <span className="text-xs font-semibold text-primary-700 tabular-nums">
-                  {configuredMaterialsCount} {configuredMaterialsCount === 1 ? 'study material' : 'study materials'} total
+                  {configuredMaterialsCount} {configuredMaterialsCount === 1 ? 'interview activity' : 'interview activities'} total
                 </span>
               </div>
               <ul className="divide-y divide-ink-100">
@@ -375,7 +375,7 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
                         {lesson.title}
                       </span>
                       <span className="shrink-0 rounded-md bg-primary-50 px-2 py-0.5 text-[11px] font-semibold text-primary-700 tabular-nums">
-                        {count} {count === 1 ? 'study material' : 'study materials'}
+                        {count} {count === 1 ? 'interview activity' : 'interview activities'}
                       </span>
                     </li>
                   );
@@ -387,7 +387,7 @@ function CourseResourcesSection({ group, defaultOpen, typeFilter, searchQuery })
           {/* Topic Folders List */}
           {topicFolders.length === 0 ? (
             <p className="text-xs text-ink-500 italic py-2">
-              No study materials have been uploaded for this course yet.
+              No interview activities have been uploaded for this course yet.
             </p>
           ) : (
             <div className="flex flex-col space-y-2.5">
@@ -496,7 +496,7 @@ export default function Resources() {
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
 
-  usePageMeta('Course Resources', 'Study materials, exercises, slides, and links across all LMS courses.');
+  usePageMeta('Course Resources', 'Interview activities, exercises, slides, and links across all LMS courses.');
 
   useEffect(() => {
     getMyResources()
@@ -593,7 +593,7 @@ export default function Resources() {
         <div>
           <h2 className="text-xl font-bold text-ink-900">Course Resources</h2>
           <p className="mt-0.5 text-xs text-ink-500">
-            {totalResourcesCount} study {totalResourcesCount === 1 ? 'material' : 'materials'} across {courses.length}{' '}
+            {totalResourcesCount} {totalResourcesCount === 1 ? 'interview activity' : 'interview activities'} across {courses.length}{' '}
             {courses.length === 1 ? 'course' : 'courses'}
             {restrictedCoursesCount > 0 &&
               ` (${authorizedCoursesCount} enrolled, ${restrictedCoursesCount} restricted)`}
@@ -651,10 +651,10 @@ export default function Resources() {
             <FileText className="h-7 w-7" />
           </div>
           <h3 className="mt-4 text-base font-bold text-ink-900">
-            No course study materials available yet
+            No course interview activities available yet
           </h3>
           <p className="mt-2 text-xs text-ink-500 max-w-md mx-auto leading-relaxed">
-            Course study materials, PDFs, documents, and reference links will appear here once published.
+            Course interview activities, PDFs, documents, and reference links will appear here once published.
           </p>
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             <Link

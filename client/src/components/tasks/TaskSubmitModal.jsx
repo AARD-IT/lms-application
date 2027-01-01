@@ -9,6 +9,7 @@ import {
   FileCode,
   FileText,
   Github,
+  LineChart,
   Link2,
   ListChecks,
   Loader2,
@@ -140,7 +141,14 @@ export default function TaskSubmitModal({
     }
   };
 
-  const DomainIcon = domain === 'SQL' ? Database : domain === 'Power BI' ? BarChart3 : Terminal;
+  const DomainIcon =
+    domain === 'SQL'
+      ? Database
+      : domain === 'Power BI'
+        ? BarChart3
+        : domain === 'Data Science'
+          ? LineChart
+          : Terminal;
 
   return createPortal(
     <AnimatePresence>
@@ -251,11 +259,11 @@ export default function TaskSubmitModal({
               </div>
 
               {/* Domain Deliverables */}
-              {domain === 'Python' && (
+              {(domain === 'Python' || domain === 'Data Science') && (
                 <div className="space-y-4 rounded-xl border border-blue-100 bg-blue-50/20 p-4">
                   <h4 className="text-xs font-bold uppercase tracking-wider text-blue-900 flex items-center gap-1.5">
-                    <Terminal className="h-4 w-4 text-blue-600" />
-                    Python Deliverables
+                    <DomainIcon className="h-4 w-4 text-blue-600" />
+                    {domain} Deliverables
                   </h4>
 
                   <Input

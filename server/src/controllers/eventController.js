@@ -127,6 +127,14 @@ function buildFields(body = {}) {
  */
 const JOIN_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+function isPlacementSlotRequired(event) {
+  return Boolean(
+    event?.requiresSlotBooking ||
+      event?.isPlacementWorkshop ||
+      String(event?.type || '').toLowerCase() === 'placement'
+  );
+}
+
 function forStudent(event, now = new Date(), accessState = null, slotState = null) {
   const json = event.toJSON ? event.toJSON() : { ...event };
   const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
@@ -140,7 +148,7 @@ function forStudent(event, now = new Date(), accessState = null, slotState = nul
   json.isOngoing = lifecycleStatus === 'ongoing';
   json.isPast = lifecycleStatus === 'past';
 
-  const requiresSlot = Boolean(json.requiresSlotBooking || json.isPlacementWorkshop);
+  const requiresSlot = isPlacementSlotRequired(json);
   json.requiresSlotBooking = requiresSlot;
   json.isPlacementWorkshop = Boolean(json.isPlacementWorkshop);
   json.showInPlacementTab = Boolean(json.showInPlacementTab);
@@ -532,7 +540,7 @@ async function listEvents(req, res, next) {
       .limit(100);
 
     const slotEventIds = events
-      .filter((e) => e.requiresSlotBooking || e.isPlacementWorkshop)
+      .filter((e) => isPlacementSlotRequired(e))
       .map((e) => e._id);
 
     const [accessMap, bookedSet] = await Promise.all([
@@ -614,7 +622,7 @@ async function getEvent(req, res, next) {
 
     const [accessMap, slotState] = await Promise.all([
       evaluateUserEventsAccess(req.user, [event]),
-      (event.requiresSlotBooking || event.isPlacementWorkshop) && req.user && req.user.role !== 'admin'
+      isPlacementSlotRequired(event) && req.user && req.user.role !== 'admin'
         ? getWorkshopSlotStatus(event._id, req.user._id).then((st) => ({
             booked: st.booked,
             bookedAt: st.bookedAt,
@@ -654,7 +662,7 @@ async function joinEvent(req, res, next) {
       });
     }
 
-    if ((event.requiresSlotBooking || event.isPlacementWorkshop) && req.user?.role !== 'admin') {
+    if (isPlacementSlotRequired(event) && req.user?.role !== 'admin') {
       const slotStatus = await getWorkshopSlotStatus(event._id, req.user._id);
       if (!slotStatus.taskProgress.hasAllocatedTasks) {
         return res.status(403).json({
@@ -730,7 +738,7 @@ async function bookPlacementSlot(req, res, next) {
   try {
     const event = await Event.findById(req.params.id).lean();
     if (!event || !event.published) return res.status(404).json({ error: 'Event not found' });
-    if (!event.requiresSlotBooking && !event.isPlacementWorkshop) {
+    if (!isPlacementSlotRequired(event)) {
       return res.status(400).json({ error: 'This event does not require placement slot booking.' });
     }
 
@@ -1275,6 +1283,7 @@ async function deleteEvent(req, res, next) {
 module.exports = {
   computeEventLifecycle,
   computeEventDispatchPlan,
+  isPlacementSlotRequired,
   forStudent,
   listEvents,
   getEvent,

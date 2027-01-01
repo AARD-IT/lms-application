@@ -689,7 +689,7 @@ export default function CourseLearning() {
                       <span className="inline-flex items-center gap-1 rounded-md bg-ink-100 px-2 py-0.5 text-xs font-medium text-ink-700 tabular-nums">
                         <FileText className="h-3.5 w-3.5 text-ink-500" aria-hidden="true" />
                         {Math.max(0, Math.floor(Number(lesson.studyMaterialCount) || 0))}{' '}
-                        {Math.floor(Number(lesson.studyMaterialCount) || 0) === 1 ? 'study material' : 'study materials'}
+                        {Math.floor(Number(lesson.studyMaterialCount) || 0) === 1 ? 'interview activity' : 'interview activities'}
                       </span>
                     </div>
                     <h1 className="mt-3 text-xl font-bold tracking-tight text-ink-900 sm:text-2xl">
@@ -786,7 +786,7 @@ export default function CourseLearning() {
                       <p className="mt-3 text-[13px] text-red-600">{resourcesError}</p>
                     ) : resources.length === 0 ? (
                       <p className="mt-3 text-[13px] leading-relaxed text-ink-600">
-                        No study materials have been added to this course yet. They will appear here, and
+                        No interview activities have been added to this course yet. They will appear here, and
                         under Resources in the sidebar, as soon as they are.
                       </p>
                     ) : (

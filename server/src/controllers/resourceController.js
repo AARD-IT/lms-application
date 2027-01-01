@@ -2075,7 +2075,7 @@ async function listMine(req, res, next) {
             message:
               accessCheck.reason === 'suspended'
                 ? 'Your access to this course is currently suspended.'
-                : 'Complete the course enrollment and payment to unlock the study materials.',
+                : 'Complete the course enrollment and payment to unlock the interview activities.',
             ctaType: 'enroll_now',
             ctaLabel: 'Enroll Now',
             ctaLink: `/courses/${course.slug || course._id}`,
