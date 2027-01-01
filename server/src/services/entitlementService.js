@@ -33,6 +33,23 @@ function isEntitlementLive(entitlement, now = new Date()) {
   return true;
 }
 
+/**
+ * Resolves AI Job Portal and Project Portal access for a coupon.
+ * - Tier 3 (full_lms) or grantsFullAccess === true ALWAYS grants both portals.
+ * - Tier 1, Tier 2, and custom coupons grant portals only when the admin ticks the boxes.
+ */
+function resolveCouponPortalAccess(coupon) {
+  if (!coupon) return { jobPortal: false, projectPortal: false };
+  const tierDef = coupon.couponTier ? resolveCouponTierByInput(coupon.couponTier) : null;
+  if (tierDef?.key === 'full_lms' || Boolean(coupon.grantsFullAccess)) {
+    return { jobPortal: true, projectPortal: true };
+  }
+  return {
+    jobPortal: Boolean(coupon.hasAiJobPortal),
+    projectPortal: Boolean(coupon.hasProjectPortal),
+  };
+}
+
 const ACTIVATION_METHOD_LABELS = Object.freeze({
   Coupon: 'Coupon Redeemed',
   PIN: 'PIN Activated',
@@ -310,8 +327,56 @@ async function resolveEffectiveStudentAccess(studentOrId) {
   const liveEntitlements = [];
   let hasPendingEntitlement = false;
   let hasExpiredEntitlement = false;
-  let jobPortalAllowed = isAdmin || Boolean(user.fullAccess);
-  let projectPortalAllowed = isAdmin || Boolean(user.fullAccess);
+  const adminOrFull = isAdmin || Boolean(user.fullAccess);
+  let jobPortalAllowed = adminOrFull;
+  let projectPortalAllowed = adminOrFull;
+
+  const makePortalMeta = (isPermanent) => ({
+    allowed: Boolean(isPermanent),
+    lifetime: Boolean(isPermanent),
+    expiresAt: null,
+    source: isPermanent ? (isAdmin ? 'staff' : 'full') : '',
+    expired: false,
+    expiredAt: null,
+  });
+  const portalAccessMeta = {
+    jobPortal: makePortalMeta(adminOrFull),
+    projectPortal: makePortalMeta(adminOrFull),
+  };
+
+  const applyPortalGrant = (portalKey, ent) => {
+    const meta = portalAccessMeta[portalKey];
+    const entExpiresAt = ent.expiresAt ? new Date(ent.expiresAt) : null;
+    if (!meta.allowed) {
+      meta.allowed = true;
+      meta.lifetime = !entExpiresAt;
+      meta.expiresAt = entExpiresAt ? entExpiresAt.toISOString() : null;
+      meta.source = ent.source || 'coupon';
+      meta.expired = false;
+      meta.expiredAt = null;
+      return;
+    }
+    // Keep the most permissive expiry (lifetime wins over dated; later date wins over earlier)
+    if (meta.lifetime) return;
+    if (!entExpiresAt) {
+      meta.lifetime = true;
+      meta.expiresAt = null;
+      meta.source = ent.source || meta.source;
+    } else if (!meta.expiresAt || entExpiresAt > new Date(meta.expiresAt)) {
+      meta.expiresAt = entExpiresAt.toISOString();
+      meta.source = ent.source || meta.source;
+    }
+  };
+
+  const recordExpiredPortal = (portalKey, ent) => {
+    const meta = portalAccessMeta[portalKey];
+    if (meta.allowed) return;
+    meta.expired = true;
+    const expDate = ent.expiresAt ? new Date(ent.expiresAt) : null;
+    if (expDate && (!meta.expiredAt || expDate > new Date(meta.expiredAt))) {
+      meta.expiredAt = expDate.toISOString();
+    }
+  };
 
   for (const ent of entitlements) {
     if (ent.status === 'pending') {
@@ -320,6 +385,8 @@ async function resolveEffectiveStudentAccess(studentOrId) {
     }
     if (ent.status === 'expired' || ent.status === 'revoked' || (ent.status === 'active' && ent.expiresAt && new Date(ent.expiresAt) <= now)) {
       hasExpiredEntitlement = true;
+      if (ent.portalAccess?.jobPortal) recordExpiredPortal('jobPortal', ent);
+      if (ent.portalAccess?.projectPortal) recordExpiredPortal('projectPortal', ent);
       continue;
     }
     if (isEntitlementLive(ent, now)) {
@@ -344,8 +411,14 @@ async function resolveEffectiveStudentAccess(studentOrId) {
         }
       }
 
-      if (ent.portalAccess?.jobPortal) jobPortalAllowed = true;
-      if (ent.portalAccess?.projectPortal) projectPortalAllowed = true;
+      if (ent.portalAccess?.jobPortal) {
+        jobPortalAllowed = true;
+        applyPortalGrant('jobPortal', ent);
+      }
+      if (ent.portalAccess?.projectPortal) {
+        projectPortalAllowed = true;
+        applyPortalGrant('projectPortal', ent);
+      }
 
       const tierDef = ent.packageTier ? resolveCouponTierByInput(ent.packageTier) : null;
       activePackageCandidates.push({
@@ -470,6 +543,7 @@ async function resolveEffectiveStudentAccess(studentOrId) {
       jobPortal: jobPortalAllowed,
       projectPortal: projectPortalAllowed,
     },
+    portalAccessMeta,
     activeSources: orderedSources,
     pinState: {
       isActive: pinIsActive,
@@ -546,8 +620,9 @@ async function grantCouponEntitlement({
         couponCode: coupon.code,
         enrollmentId: enrollment?._id || null,
         courseIds,
-        // All three coupon tiers restrict Job Portal and Project Portal
-        portalAccess: { jobPortal: false, projectPortal: false },
+        // Tier 3 (Full LMS) or grantsFullAccess unlocks both portals;
+        // Tier 1, Tier 2, and custom coupons only unlock portals explicitly ticked by admin.
+        portalAccess: resolveCouponPortalAccess(coupon),
         programEnrollmentRequired: Boolean(coupon.requiresProgramEnrollment),
         externalProgramEnrolledAtGrant: Boolean(externalProgramEnrolledAtGrant),
         grantedBy: grantedBy || null,
@@ -560,6 +635,8 @@ async function grantCouponEntitlement({
           hasInternship: Boolean(coupon.hasInternship),
           internshipDurationDays: coupon.internshipDurationDays ?? null,
           hasPlacementSupport: Boolean(coupon.hasPlacementSupport),
+          hasAiJobPortal: resolveCouponPortalAccess(coupon).jobPortal,
+          hasProjectPortal: resolveCouponPortalAccess(coupon).projectPortal,
           transactionId: enrollment?.transactionId || '',
         },
       },
@@ -632,6 +709,7 @@ module.exports = {
   isEntitlementLive,
   resolveActivationPresentation,
   resolveCouponPackageTier,
+  resolveCouponPortalAccess,
   resolvePinCourseIds,
   resolveEffectiveStudentAccess,
   grantCouponEntitlement,

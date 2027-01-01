@@ -165,6 +165,14 @@ const couponSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    hasAiJobPortal: {
+      type: Boolean,
+      default: false,
+    },
+    hasProjectPortal: {
+      type: Boolean,
+      default: false,
+    },
     maxDiscountAmount: {
       type: Number,
       default: null,

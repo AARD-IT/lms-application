@@ -842,12 +842,20 @@ async function markPaymentSuccessful(
             (!hasScopedProgramCoupon && target.packageIdentifier === 'full-lms');
           const displayName =
             target.programSnapshot?.programName || target.packageName || 'Full LMS Package';
+          const portals = [];
+          if (target.programSnapshot?.portalAccess?.jobPortal || (!hasScopedProgramCoupon && isFull)) {
+            portals.push('AI Job Portal Access');
+          }
+          if (target.programSnapshot?.portalAccess?.projectPortal || (!hasScopedProgramCoupon && isFull)) {
+            portals.push('Project Portal Access');
+          }
+          const portalNote = portals.length ? ` Included: ${portals.join(' and ')}.` : '';
           await notifyUser(
             student._id,
             {
               type: 'access_granted',
               title: isFull ? 'Full LMS Access Unlocked' : `${displayName} Unlocked`,
-              message: `Your payment of ${rupees(target.amount)} is confirmed and "${displayName}" is now unlocked!`,
+              message: `Your payment of ${rupees(target.amount)} is confirmed and "${displayName}" is now unlocked!${portalNote}`,
               link: '/my-courses',
             },
             { setting: 'learner.paymentConfirmed' }

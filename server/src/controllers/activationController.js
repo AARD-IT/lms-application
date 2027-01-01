@@ -1451,11 +1451,42 @@ async function getActivationStatus(req, res, next) {
           hasPlacementSupport: Boolean(latestCompletedPkg.programSnapshot.hasPlacementSupport),
           hasCertificates: latestCompletedPkg.programSnapshot.hasCertificates !== false,
           hasDoubtSupport: latestCompletedPkg.programSnapshot.hasDoubtSupport !== false,
+          hasAiJobPortal: Boolean(latestCompletedPkg.programSnapshot.portalAccess?.jobPortal),
+          hasProjectPortal: Boolean(latestCompletedPkg.programSnapshot.portalAccess?.projectPortal),
+          portalAccess: {
+            jobPortal: Boolean(latestCompletedPkg.programSnapshot.portalAccess?.jobPortal),
+            projectPortal: Boolean(latestCompletedPkg.programSnapshot.portalAccess?.projectPortal),
+          },
         };
       }
     }
 
     const effectiveAccess = await resolveEffectiveStudentAccess(student);
+
+    if (!enrolledProgram && effectiveAccess.activeCouponEntitlement) {
+      const ent = effectiveAccess.activeCouponEntitlement;
+      enrolledProgram = {
+        programName: ent.metadata?.programName || ent.packageName || '',
+        couponCode: ent.couponCode || '',
+        programDomains: [],
+        programBenefits: [
+          ...(ent.portalAccess?.jobPortal ? ['AI Job Portal Access'] : []),
+          ...(ent.portalAccess?.projectPortal ? ['Project Portal Access'] : []),
+        ],
+        hasInternship: Boolean(ent.metadata?.hasInternship),
+        internshipDurationDays: ent.metadata?.internshipDurationDays ?? null,
+        hasPlacementSupport: Boolean(ent.metadata?.hasPlacementSupport),
+        hasCertificates: true,
+        hasDoubtSupport: true,
+        hasAiJobPortal: Boolean(ent.portalAccess?.jobPortal),
+        hasProjectPortal: Boolean(ent.portalAccess?.projectPortal),
+        portalAccess: {
+          jobPortal: Boolean(ent.portalAccess?.jobPortal),
+          projectPortal: Boolean(ent.portalAccess?.projectPortal),
+        },
+        expiresAt: ent.expiresAt || null,
+      };
+    }
 
     res.json({
       hasActivation: Boolean(activation),
@@ -1483,6 +1514,7 @@ async function getActivationStatus(req, res, next) {
       enrolledProgram,
       programEnrolled: student.programEnrolled || '',
       portalAccess: effectiveAccess.portalAccess,
+      portalAccessMeta: effectiveAccess.portalAccessMeta,
       activeSources: effectiveAccess.activeSources,
       effectiveAccessPackage: effectiveAccess.effectiveAccessPackage,
       effectiveAccessStatus: effectiveAccess.effectiveAccessStatus,

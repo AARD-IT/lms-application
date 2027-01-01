@@ -93,6 +93,34 @@ export default function StudentActivation() {
             </p>
           </div>
 
+          {(existingActivation.portalAccess?.jobPortal || existingActivation.portalAccess?.projectPortal) && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 text-left">
+              <span className="block text-xs font-semibold uppercase tracking-wider text-indigo-800">
+                Included Portals
+              </span>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {existingActivation.portalAccess?.jobPortal && (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-indigo-800 border border-indigo-200">
+                    <CheckCircle2 className="h-3.5 w-3.5 text-indigo-600" />
+                    AI Job Portal Access
+                  </span>
+                )}
+                {existingActivation.portalAccess?.projectPortal && (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-teal-800 border border-teal-200">
+                    <CheckCircle2 className="h-3.5 w-3.5 text-teal-600" />
+                    Project Portal Access
+                  </span>
+                )}
+              </div>
+              <p className="mt-2 text-[11px] text-indigo-900/80">
+                Validity:{' '}
+                {existingActivation.activeCoupon?.expiresAt
+                  ? `Until ${new Date(existingActivation.activeCoupon.expiresAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}`
+                  : 'Lifetime access'}
+              </p>
+            </div>
+          )}
+
           <Button
             type="button"
             variant="primary"
@@ -142,6 +170,34 @@ export default function StudentActivation() {
                   </li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {(activatedSuccess.portalAccess?.jobPortal || activatedSuccess.portalAccess?.projectPortal) && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 text-left">
+              <span className="block text-xs font-semibold uppercase tracking-wider text-indigo-800">
+                Unlocked Portals
+              </span>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {activatedSuccess.portalAccess?.jobPortal && (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-indigo-800 border border-indigo-200">
+                    <CheckCircle2 className="h-3.5 w-3.5 text-indigo-600" />
+                    AI Job Portal Access
+                  </span>
+                )}
+                {activatedSuccess.portalAccess?.projectPortal && (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-teal-800 border border-teal-200">
+                    <CheckCircle2 className="h-3.5 w-3.5 text-teal-600" />
+                    Project Portal Access
+                  </span>
+                )}
+              </div>
+              <p className="mt-2 text-[11px] text-indigo-900/80">
+                Validity:{' '}
+                {activatedSuccess.expiresAt
+                  ? `Until ${new Date(activatedSuccess.expiresAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}`
+                  : 'Lifetime access'}
+              </p>
             </div>
           )}
 
@@ -225,17 +281,31 @@ export default function StudentActivation() {
           <div className="space-y-2">
             <p className="text-xs font-semibold text-surface-700">Available access codes for your account:</p>
             <div className="flex flex-wrap gap-2">
-              {eligibleCoupons.map((ec) => (
-                <button
-                  key={ec._id || ec.code}
-                  type="button"
-                  onClick={() => setCouponCode(ec.code)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-primary-200 bg-primary-50 px-3 py-1.5 font-mono text-xs font-bold text-primary-700 hover:bg-primary-100"
-                >
-                  <KeyRound className="h-3.5 w-3.5" />
-                  <span>{ec.code}</span>
-                </button>
-              ))}
+              {eligibleCoupons.map((ec) => {
+                const hasJob = Boolean(ec.programDetails?.hasAiJobPortal || ec.programDetails?.portalAccess?.jobPortal);
+                const hasProj = Boolean(ec.programDetails?.hasProjectPortal || ec.programDetails?.portalAccess?.projectPortal);
+                return (
+                  <button
+                    key={ec._id || ec.code}
+                    type="button"
+                    onClick={() => setCouponCode(ec.code)}
+                    className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-primary-200 bg-primary-50 px-3 py-1.5 text-xs font-bold text-primary-700 hover:bg-primary-100"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span className="font-mono">{ec.code}</span>
+                    {hasJob && (
+                      <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800">
+                        AI Job Portal
+                      </span>
+                    )}
+                    {hasProj && (
+                      <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800">
+                        Project Portal
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}

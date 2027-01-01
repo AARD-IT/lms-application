@@ -684,6 +684,48 @@ export default function Dashboard() {
                       ))}
                     </ul>
                   )}
+                  <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold ${
+                        activationStatus.portalAccess?.jobPortal
+                          ? 'bg-indigo-50 text-indigo-800 border border-indigo-200'
+                          : 'bg-slate-100 text-slate-500 border border-slate-200'
+                      }`}
+                    >
+                      {activationStatus.portalAccess?.jobPortal ? (
+                        <CheckCircle2 className="h-3 w-3 text-indigo-600" aria-hidden="true" />
+                      ) : (
+                        <Lock className="h-3 w-3 text-slate-400" aria-hidden="true" />
+                      )}
+                      AI Job Portal {activationStatus.portalAccess?.jobPortal ? 'Unlocked' : 'Locked'}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold ${
+                        activationStatus.portalAccess?.projectPortal
+                          ? 'bg-teal-50 text-teal-800 border border-teal-200'
+                          : 'bg-slate-100 text-slate-500 border border-slate-200'
+                      }`}
+                    >
+                      {activationStatus.portalAccess?.projectPortal ? (
+                        <CheckCircle2 className="h-3 w-3 text-teal-600" aria-hidden="true" />
+                      ) : (
+                        <Lock className="h-3 w-3 text-slate-400" aria-hidden="true" />
+                      )}
+                      Project Portal {activationStatus.portalAccess?.projectPortal ? 'Unlocked' : 'Locked'}
+                    </span>
+                    {activationStatus.activeCoupon?.expiresAt ? (
+                      <span className="text-slate-500">
+                        Valid until{' '}
+                        {new Date(activationStatus.activeCoupon.expiresAt).toLocaleDateString('en-IN', {
+                          day: 'numeric',
+                          month: 'short',
+                          year: 'numeric',
+                        })}
+                      </span>
+                    ) : activationStatus.portalAccess?.jobPortal || activationStatus.portalAccess?.projectPortal ? (
+                      <span className="text-emerald-700 font-medium">Lifetime Access</span>
+                    ) : null}
+                  </div>
                 </div>
               )}
             </div>

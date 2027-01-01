@@ -108,6 +108,31 @@ function fromDateTimeLocal(value) {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+const AI_JOB_PORTAL_BENEFIT = 'AI Job Portal Access';
+const PROJECT_PORTAL_BENEFIT = 'Project Portal Access';
+
+function syncPortalBenefitsText(currentText = '', { jobPortal = false, projectPortal = false } = {}) {
+  const lines = String(currentText || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const filtered = lines.filter((line) => {
+    const lower = line.toLowerCase();
+    if (!jobPortal && lower === AI_JOB_PORTAL_BENEFIT.toLowerCase()) return false;
+    if (!projectPortal && lower === PROJECT_PORTAL_BENEFIT.toLowerCase()) return false;
+    return true;
+  });
+  const lowerSet = new Set(filtered.map((s) => s.toLowerCase()));
+  if (jobPortal && !lowerSet.has(AI_JOB_PORTAL_BENEFIT.toLowerCase())) {
+    filtered.push(AI_JOB_PORTAL_BENEFIT);
+    lowerSet.add(AI_JOB_PORTAL_BENEFIT.toLowerCase());
+  }
+  if (projectPortal && !lowerSet.has(PROJECT_PORTAL_BENEFIT.toLowerCase())) {
+    filtered.push(PROJECT_PORTAL_BENEFIT);
+  }
+  return filtered.join('\n');
+}
+
 const EMPTY_FORM = {
   code: '',
   description: '',
@@ -134,6 +159,8 @@ const EMPTY_FORM = {
   hasPlacementSupport: false,
   hasCertificates: true,
   hasDoubtSupport: true,
+  hasAiJobPortal: false,
+  hasProjectPortal: false,
   applicableTo: 'all',
   packageIdentifiers: [],
   courseIds: [],
@@ -305,6 +332,14 @@ export default function AdminCoupons() {
       hasPlacementSupport: Boolean(coupon.hasPlacementSupport),
       hasCertificates: coupon.hasCertificates !== false,
       hasDoubtSupport: coupon.hasDoubtSupport !== false,
+      hasAiJobPortal:
+        coupon.couponTier === 'full_lms' || Boolean(coupon.grantsFullAccess)
+          ? true
+          : Boolean(coupon.hasAiJobPortal || coupon.portalAccess?.jobPortal),
+      hasProjectPortal:
+        coupon.couponTier === 'full_lms' || Boolean(coupon.grantsFullAccess)
+          ? true
+          : Boolean(coupon.hasProjectPortal || coupon.portalAccess?.projectPortal),
       applicableTo: coupon.applicableTo || 'all',
       packageIdentifiers: Array.isArray(coupon.packageIdentifiers) ? coupon.packageIdentifiers : [],
       courseIds: Array.isArray(coupon.courseIds)
@@ -432,6 +467,14 @@ export default function AdminCoupons() {
       hasPlacementSupport: Boolean(form.hasPlacementSupport),
       hasCertificates: Boolean(form.hasCertificates),
       hasDoubtSupport: Boolean(form.hasDoubtSupport),
+      hasAiJobPortal:
+        form.couponTier === 'full_lms' || Boolean(form.grantsFullAccess)
+          ? true
+          : Boolean(form.hasAiJobPortal),
+      hasProjectPortal:
+        form.couponTier === 'full_lms' || Boolean(form.grantsFullAccess)
+          ? true
+          : Boolean(form.hasProjectPortal),
       applicableTo: form.applicableTo,
       packageIdentifiers: form.applicableTo === 'package' ? form.packageIdentifiers : [],
       courseIds: form.applicableTo === 'course' ? form.courseIds : [],
@@ -1057,8 +1100,18 @@ export default function AdminCoupons() {
                             Unlocks {c.grantCourseIds.length} configured course(s)
                           </p>
                         )}
-                        {(c.hasInternship || c.hasPlacementSupport) && (
+                        {(c.hasInternship || c.hasPlacementSupport || c.hasAiJobPortal || c.hasProjectPortal || c.couponTier === 'full_lms' || c.grantsFullAccess) && (
                           <div className="mt-1 flex flex-wrap gap-1">
+                            {(c.hasAiJobPortal || c.portalAccess?.jobPortal || c.couponTier === 'full_lms' || c.grantsFullAccess) && (
+                              <span className="inline-flex rounded bg-indigo-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-indigo-800">
+                                AI Job Portal
+                              </span>
+                            )}
+                            {(c.hasProjectPortal || c.portalAccess?.projectPortal || c.couponTier === 'full_lms' || c.grantsFullAccess) && (
+                              <span className="inline-flex rounded bg-teal-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-teal-800">
+                                Project Portal
+                              </span>
+                            )}
                             {c.hasInternship && (
                               <span className="inline-flex rounded bg-cyan-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-cyan-800">
                                 {c.internshipDurationDays ? `${c.internshipDurationDays}-Day Internship` : 'Internship'}
@@ -1406,11 +1459,20 @@ export default function AdminCoupons() {
                         : tier === 'full_lms'
                         ? 'admin_approved'
                         : 'all';
+                    const isFullTier = tier === 'full_lms';
+                    const nextJobPortal = isFullTier ? true : form.hasAiJobPortal;
+                    const nextProjectPortal = isFullTier ? true : form.hasProjectPortal;
                     setForm({
                       ...form,
                       couponTier: tier,
                       eligibleCategory: defaultCat,
-                      ...(tier ? { grantsFullAccess: false } : {}),
+                      grantsFullAccess: isFullTier ? true : tier ? false : form.grantsFullAccess,
+                      hasAiJobPortal: nextJobPortal,
+                      hasProjectPortal: nextProjectPortal,
+                      programBenefitsText: syncPortalBenefitsText(form.programBenefitsText, {
+                        jobPortal: nextJobPortal,
+                        projectPortal: nextProjectPortal,
+                      }),
                     });
                   }}
                   className="admin-field w-full"
@@ -1418,7 +1480,7 @@ export default function AdminCoupons() {
                   <option value="">Custom / None</option>
                   <option value="basic_lms">Basic LMS (Python, Power BI, SQL)</option>
                   <option value="partial_lms">Partial LMS (5 Core + Intermediate)</option>
-                  <option value="full_lms">Full LMS (All 7 Courses, Portals Restricted)</option>
+                  <option value="full_lms">Full LMS (Tier 3 – All Courses + AI Job &amp; Project Portals)</option>
                 </select>
               </div>
               <div>
@@ -1572,14 +1634,82 @@ export default function AdminCoupons() {
                 />
                 Placement Opportunity (per LMS policy)
               </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink-800">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.hasAiJobPortal || form.couponTier === 'full_lms' || form.grantsFullAccess)}
+                  disabled={form.couponTier === 'full_lms' || Boolean(form.grantsFullAccess)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setForm({
+                      ...form,
+                      hasAiJobPortal: checked,
+                      programBenefitsText: syncPortalBenefitsText(form.programBenefitsText, {
+                        jobPortal: checked,
+                        projectPortal: form.hasProjectPortal,
+                      }),
+                    });
+                  }}
+                  className="h-3.5 w-3.5 rounded text-primary-600 disabled:opacity-70"
+                />
+                <span>
+                  AI Job Portal Access
+                  {(form.couponTier === 'full_lms' || form.grantsFullAccess) && (
+                    <span className="ml-1.5 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                      Included with Full LMS
+                    </span>
+                  )}
+                </span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink-800">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.hasProjectPortal || form.couponTier === 'full_lms' || form.grantsFullAccess)}
+                  disabled={form.couponTier === 'full_lms' || Boolean(form.grantsFullAccess)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setForm({
+                      ...form,
+                      hasProjectPortal: checked,
+                      programBenefitsText: syncPortalBenefitsText(form.programBenefitsText, {
+                        jobPortal: form.hasAiJobPortal,
+                        projectPortal: checked,
+                      }),
+                    });
+                  }}
+                  className="h-3.5 w-3.5 rounded text-primary-600 disabled:opacity-70"
+                />
+                <span>
+                  Project Portal Access
+                  {(form.couponTier === 'full_lms' || form.grantsFullAccess) && (
+                    <span className="ml-1.5 rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold text-teal-700">
+                      Included with Full LMS
+                    </span>
+                  )}
+                </span>
+              </label>
               <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink-800 sm:col-span-2">
                 <input
                   type="checkbox"
-                  checked={form.grantsFullAccess}
-                  onChange={(e) => setForm({ ...form, grantsFullAccess: e.target.checked })}
+                  checked={Boolean(form.grantsFullAccess || form.couponTier === 'full_lms')}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    const nextJob = checked ? true : form.hasAiJobPortal;
+                    const nextProject = checked ? true : form.hasProjectPortal;
+                    setForm({
+                      ...form,
+                      grantsFullAccess: checked,
+                      hasAiJobPortal: nextJob,
+                      hasProjectPortal: nextProject,
+                      programBenefitsText: syncPortalBenefitsText(form.programBenefitsText, {
+                        jobPortal: nextJob,
+                        projectPortal: nextProject,
+                      }),
+                    });
+                  }}
                   className="h-3.5 w-3.5 rounded text-primary-600"
                 />
-                Grants Full LMS Access (leave unchecked to strictly restrict to selected courses above)
+                Grants Full LMS Access (automatically includes AI Job Portal &amp; Project Portal)
               </label>
             </div>
 
@@ -1915,15 +2045,40 @@ export default function AdminCoupons() {
               )}
             </div>
 
+            <div className="flex flex-wrap gap-2 rounded-xl border border-ink-200 bg-white p-3 text-xs">
+              <span className="font-bold text-ink-700">Included Portals:</span>
+              {detailModal.coupon.hasAiJobPortal || detailModal.coupon.portalAccess?.jobPortal ? (
+                <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-800">
+                  <CheckCircle2 className="h-3 w-3" /> AI Job Portal Access
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-md bg-ink-100 px-2 py-0.5 font-medium text-ink-500">
+                  <Lock className="h-3 w-3" /> AI Job Portal Locked
+                </span>
+              )}
+              {detailModal.coupon.hasProjectPortal || detailModal.coupon.portalAccess?.projectPortal ? (
+                <span className="inline-flex items-center gap-1 rounded-md bg-teal-50 px-2 py-0.5 font-semibold text-teal-800">
+                  <CheckCircle2 className="h-3 w-3" /> Project Portal Access
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-md bg-ink-100 px-2 py-0.5 font-medium text-ink-500">
+                  <Lock className="h-3 w-3" /> Project Portal Locked
+                </span>
+              )}
+            </div>
+
             {detailModal.coupon.couponTier && reportsData?.packageMatrix?.[detailModal.coupon.couponTier] && (
               <div className="grid gap-3 rounded-xl border border-ink-200 bg-white p-3.5 text-xs sm:grid-cols-2">
                 <div>
                   <p className="font-bold text-emerald-700 flex items-center gap-1">
-                    <CheckCircle2 className="h-3.5 w-3.5" /> Allowed Courses
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Allowed Courses &amp; Portals
                   </p>
                   <ul className="mt-1 space-y-0.5 text-ink-700">
                     {reportsData.packageMatrix[detailModal.coupon.couponTier].eligibleCourses.map((c) => (
                       <li key={c._id}>• {c.title}</li>
+                    ))}
+                    {(reportsData.packageMatrix[detailModal.coupon.couponTier].eligiblePortals || []).map((p) => (
+                      <li key={p._id} className="font-semibold text-indigo-700">• {p.title}</li>
                     ))}
                   </ul>
                 </div>
