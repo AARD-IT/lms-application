@@ -12,6 +12,7 @@ const certificateService = require('../services/certificateService');
 const { courseAccessFor } = require('../services/enrolmentService');
 const { notifyUser, notifyAdmins } = require('../services/notificationService');
 const { generateDocumentFilename, MIME_MAP } = require('../middleware/fileUpload');
+const { detectFileFormatFromBuffer, normalizeExt } = require('../utils/fileFormats');
 
 /**
  * Task submissions, domain projects, student certifications, resumes, and portfolios.
@@ -333,13 +334,30 @@ async function uploadFile(req, res, next) {
       return res.status(400).json({ error: 'No file was uploaded.' });
     }
 
-    const filename = generateDocumentFilename(req.file.originalname);
-    const ext = path.extname(req.file.originalname || '').toLowerCase();
-    const contentType = req.file.mimetype || MIME_MAP[ext] || 'application/octet-stream';
+    const rawName = String(req.file.originalname || '').trim() || 'document';
+    const rawExt = normalizeExt(rawName);
+    let finalName = rawName;
+    let finalExt = rawExt;
+    let contentType = MIME_MAP[rawExt] || req.file.mimetype || 'application/octet-stream';
+
+    if (rawExt !== '.pbix') {
+      const detected = detectFileFormatFromBuffer(req.file.buffer, {
+        originalName: rawName,
+        mimeType: req.file.mimetype,
+      });
+      if (detected.supported) {
+        finalName = detected.repairedFilename || rawName;
+        finalExt = detected.ext;
+        contentType = detected.mime;
+      }
+    }
+
+    const filename = generateDocumentFilename(finalName, finalExt);
 
     await StoredFile.create({
       filename,
-      originalName: req.file.originalname,
+      originalName: finalName,
+      fileExtension: finalExt,
       contentType,
       size: req.file.size,
       data: req.file.buffer,
@@ -349,7 +367,8 @@ async function uploadFile(req, res, next) {
     res.status(201).json({
       url: `/uploads/documents/${filename}`,
       filename,
-      originalName: req.file.originalname,
+      originalName: finalName,
+      fileExtension: finalExt,
       size: req.file.size,
       mimeType: contentType,
     });

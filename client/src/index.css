@@ -538,6 +538,23 @@
   print-color-adjust: exact;
 }
 
+/* View-only course resource print protection -------------------------- */
+@media print {
+  [data-view-only-root] {
+    display: none !important;
+  }
+  body.viewing-protected-resource::after {
+    content: 'Printing is disabled for protected course materials.';
+    display: block;
+    padding: 4rem 2rem;
+    text-align: center;
+    font-family: Inter, 'Segoe UI', Arial, sans-serif;
+    font-size: 16px;
+    font-weight: 600;
+    color: #1c2b4b;
+  }
+}
+
 @page {
   size: A4 landscape;
   margin: 12mm;

@@ -5,50 +5,72 @@ const Course = require('../models/Course');
 const Lesson = require('../models/Lesson');
 const Resource = require('../models/Resource');
 const ResourceAccess = require('../models/ResourceAccess');
+const StoredFile = require('../models/StoredFile');
 const User = require('../models/User');
 const PlacementChecklistProgress = require('../models/PlacementChecklistProgress');
 const activityService = require('../services/activityService');
 const { courseAccessFor, grantedCourseIds } = require('../services/enrolmentService');
 const driveService = require('../services/googleDriveService');
 const { fetchPlacementChecklistContent } = require('../services/placementChecklistService');
-const { parseCsv, buildXlsxWorkbookBuffer, sanitizeDownloadFilename } = require('../utils/csvWorkbook');
+const { getOrCreateConvertedPdfForResource } = require('../services/documentConversionService');
 const {
-  normalizeStudyMaterialCount,
-  resolveCourseStudyMaterialSummary,
-} = require('../utils/studyMaterialCount');
+  MENTOR_LIVE_SESSION_FOLDER_TITLE,
+  MENTOR_LIVE_SESSION_TOPIC_ORDER,
+  isMentorLiveSessionTitle,
+  isDataScienceCourse,
+  classifyByNameAndMime,
+  detectFileFormatFromBuffer,
+  getSafeLanguageForExt,
+  normalizeExt,
+} = require('../utils/fileFormats');
+const {
+  parseSpreadsheetBuffer,
+  buildSpreadsheetTableResponse,
+} = require('../utils/spreadsheetReader');
+const { normalizeStudyMaterialCount } = require('../utils/studyMaterialCount');
 
 const CSV_PARSE_MAX_BYTES = 100 * 1024 * 1024;
 const CSV_CACHE_TTL_MS = 5 * 60 * 1000;
-const CSV_CACHE_MAX_ENTRIES = 8;
-const parsedCsvCache = new Map();
+const CSV_CACHE_MAX_ENTRIES = 12;
+const parsedSpreadsheetCache = new Map();
 
-function getCachedCsvDataset(cacheKey) {
-  const entry = parsedCsvCache.get(cacheKey);
+function getCachedSpreadsheet(cacheKey) {
+  const entry = parsedSpreadsheetCache.get(cacheKey);
   if (!entry) return null;
   if (Date.now() - entry.cachedAt > CSV_CACHE_TTL_MS) {
-    parsedCsvCache.delete(cacheKey);
+    parsedSpreadsheetCache.delete(cacheKey);
     return null;
   }
   return entry.parsed;
 }
 
-function setCachedCsvDataset(cacheKey, parsed) {
-  if (parsedCsvCache.size >= CSV_CACHE_MAX_ENTRIES) {
-    const oldestKey = parsedCsvCache.keys().next().value;
-    if (oldestKey) parsedCsvCache.delete(oldestKey);
+function setCachedSpreadsheet(cacheKey, parsed) {
+  if (parsedSpreadsheetCache.size >= CSV_CACHE_MAX_ENTRIES) {
+    const oldestKey = parsedSpreadsheetCache.keys().next().value;
+    if (oldestKey) parsedSpreadsheetCache.delete(oldestKey);
   }
-  parsedCsvCache.set(cacheKey, { cachedAt: Date.now(), parsed });
+  parsedSpreadsheetCache.set(cacheKey, { cachedAt: Date.now(), parsed });
 }
 
-async function loadParsedCsvDataset(driveId, itemMeta) {
-  const cacheKey = `${driveId}:${itemMeta?.modifiedTime || ''}:${itemMeta?.size || ''}`;
-  const cached = getCachedCsvDataset(cacheKey);
+async function loadParsedDriveSpreadsheet(driveId, itemMeta, ext = '.csv', title = 'Dataset') {
+  const cacheKey = `drive:${driveId}:${itemMeta?.modifiedTime || ''}:${itemMeta?.size || ''}:${ext}`;
+  const cached = getCachedSpreadsheet(cacheKey);
   if (cached) return cached;
 
   const result = await driveService.getDriveResourceContent(driveId);
   const rawBuffer = await streamToBuffer(result.stream, CSV_PARSE_MAX_BYTES);
-  const parsed = parseCsv(rawBuffer.toString('utf8'));
-  setCachedCsvDataset(cacheKey, parsed);
+  const parsed = parseSpreadsheetBuffer(rawBuffer, { extension: ext, title });
+  setCachedSpreadsheet(cacheKey, parsed);
+  return parsed;
+}
+
+async function loadParsedStoredSpreadsheet(storedFile, ext = '.csv', title = 'Dataset') {
+  const cacheKey = `upload:${storedFile._id}:${storedFile.updatedAt || ''}:${ext}`;
+  const cached = getCachedSpreadsheet(cacheKey);
+  if (cached) return cached;
+
+  const parsed = parseSpreadsheetBuffer(storedFile.data, { extension: ext, title });
+  setCachedSpreadsheet(cacheKey, parsed);
   return parsed;
 }
 
@@ -56,8 +78,9 @@ const JWT_SECRET = process.env.JWT_SECRET || 'fallback-dev-secret-key-change-in-
 const TOKEN_CIPHER_KEY = crypto.createHash('sha256').update(JWT_SECRET).digest();
 
 const STREAM_COOKIE_NAME = 'lms_stream_auth';
-const RESOURCE_TOKEN_TTL_SECONDS = 15 * 60;
-const PLAYBACK_TOKEN_TTL_SECONDS = 15 * 60;
+const RESOURCE_TOKEN_TTL_SECONDS = 5 * 60; // short-lived 5-minute view-only URL/token TTL
+const PLAYBACK_TOKEN_TTL_SECONDS = 5 * 60;
+const VIEW_TOKEN_HEADER = 'x-resource-view-token';
 const DRIVE_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -214,9 +237,12 @@ async function requireResourceStreamAuth(req, res, next) {
     }
 
     const cookies = parseCookies(req.headers.cookie);
-    const streamCookie = cookies[STREAM_COOKIE_NAME];
+    const headerViewToken = req.headers[VIEW_TOKEN_HEADER];
+    const streamCookie =
+      (typeof headerViewToken === 'string' && headerViewToken.trim()) ||
+      cookies[STREAM_COOKIE_NAME];
     if (!streamCookie) {
-      return res.status(401).json({ error: 'Authentication required to stream resource.' });
+      return res.status(401).json({ error: 'Authentication required to view this resource.' });
     }
 
     let parsed;
@@ -437,22 +463,8 @@ function isPlacementChecklistResource(resource) {
   );
 }
 
-function isColabResource(resource) {
-  if (!resource) return false;
-  if (driveService.isColabUrl(resource.url)) return true;
-  const titleLower = String(resource.title || '').toLowerCase();
-  if (titleLower.endsWith('.ipynb') || /\bcolab\b/i.test(titleLower)) return true;
-  if (Array.isArray(resource.nodes) && resource.nodes.length === 1) {
-    const first = resource.nodes[0];
-    if (
-      first &&
-      !first.isFolder &&
-      (String(first.mimeType || '').toLowerCase() === 'application/vnd.google.colaboratory' ||
-        String(first.title || '').toLowerCase().endsWith('.ipynb'))
-    ) {
-      return true;
-    }
-  }
+function isColabResource(_resource) {
+  // All notebooks now render read-only inside the LMS portal (no external Google Colab redirects).
   return false;
 }
 
@@ -490,7 +502,8 @@ function isCsvResourceItem(mime, nameLower) {
 
 function classifyDriveItem(itemMeta, resource) {
   const mime = String(itemMeta?.mimeType || '').toLowerCase();
-  const nameLower = String(itemMeta?.name || '').toLowerCase();
+  const nameLower = String(itemMeta?.name || resource?.originalFilename || '').toLowerCase();
+  const storedExt = normalizeExt(resource?.fileExtension || resource?.originalFilename || '');
   let storedHost = '';
   try {
     storedHost = new URL(String(resource?.url || '')).hostname.replace(/^www\./i, '').toLowerCase();
@@ -504,37 +517,45 @@ function classifyDriveItem(itemMeta, resource) {
   if (
     mime === 'application/vnd.google.colaboratory' ||
     nameLower.endsWith('.ipynb') ||
+    storedExt === '.ipynb' ||
     storedHost === 'colab.research.google.com'
   ) {
-    return { viewMode: 'notebook', kind: 'notebook', label: 'Notebook (.ipynb)' };
+    return { viewMode: 'notebook', kind: 'notebook', ext: '.ipynb', label: 'Jupyter Notebook (.ipynb)' };
   }
   if (mime === 'application/vnd.google-apps.document') {
-    return { viewMode: 'pdf', kind: 'doc', exportMime: 'application/pdf', label: 'Document' };
+    return { viewMode: 'pdf', kind: 'doc', ext: '.pdf', exportMime: 'application/pdf', label: 'Document' };
   }
   if (mime === 'application/vnd.google-apps.spreadsheet') {
-    return { viewMode: 'pdf', kind: 'sheets', exportMime: 'application/pdf', label: 'Spreadsheet' };
+    return {
+      viewMode: 'spreadsheet',
+      kind: 'sheets',
+      ext: '.xlsx',
+      exportMime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      label: 'Spreadsheet',
+    };
   }
   if (mime === 'application/vnd.google-apps.presentation') {
-    return { viewMode: 'pdf', kind: 'slides', exportMime: 'application/pdf', label: 'Slides' };
-  }
-  if (mime === 'application/pdf' || nameLower.endsWith('.pdf')) {
-    return { viewMode: 'pdf', kind: 'pdf', label: 'PDF Document' };
-  }
-  if (/^image\/(png|jpeg|jpg|gif|webp)$/i.test(mime)) {
-    return { viewMode: 'image', kind: 'image', label: 'Image' };
+    return { viewMode: 'pdf', kind: 'slides', ext: '.pdf', exportMime: 'application/pdf', label: 'Slides' };
   }
   if (mime.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv)$/i.test(nameLower)) {
     return { viewMode: 'video', kind: 'video', label: 'Video' };
   }
-  if (isCsvResourceItem(mime, nameLower)) {
-    return { viewMode: 'csv', kind: 'csv', label: 'CSV Dataset' };
-  }
-  if (
-    mime.startsWith('text/') ||
-    mime === 'application/json' ||
-    /\.(txt|md|py|sql|json|yaml|yml)$/i.test(nameLower)
-  ) {
-    return { viewMode: 'text', kind: 'text', label: 'Text / Code' };
+
+  // Unified format classifier covers PDF, DOC, DOCX, PPT, PPTX, XLS, XLSX, CSV, TSV, IPYNB, code, TXT, images
+  const spec =
+    classifyByNameAndMime(itemMeta?.name || resource?.originalFilename || '', mime) ||
+    classifyByNameAndMime(resource?.fileExtension || '', resource?.mimeType || '');
+
+  if (spec) {
+    return {
+      viewMode: spec.viewMode,
+      kind: spec.kind,
+      ext: spec.ext,
+      mime: spec.mime,
+      label: spec.label,
+      language: spec.language || getSafeLanguageForExt(spec.ext),
+      needsConversion: Boolean(spec.needsConversion),
+    };
   }
 
   return { viewMode: 'unsupported', kind: 'file', label: 'File' };
@@ -548,18 +569,33 @@ function classifyFolderChildKind(child) {
   if (mime === 'application/vnd.google-apps.document') return 'doc';
   if (mime === 'application/vnd.google-apps.spreadsheet') return 'sheets';
   if (mime === 'application/vnd.google-apps.presentation') return 'slides';
-  if (mime === 'application/pdf' || nameLower.endsWith('.pdf')) return 'pdf';
-  if (/^image\/(png|jpeg|jpg|gif|webp)$/i.test(mime)) return 'image';
   if (mime.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv)$/i.test(nameLower)) return 'video';
-  if (isCsvResourceItem(mime, nameLower)) return 'csv';
-  if (
-    mime.startsWith('text/') ||
-    mime === 'application/json' ||
-    /\.(txt|md|py|sql|json)$/i.test(nameLower)
-  ) {
-    return 'text';
-  }
+  const spec = classifyByNameAndMime(nameLower, mime);
+  if (spec) return spec.kind;
   return 'file';
+}
+
+function classifyStoredResource(resource, storedFile) {
+  const candidateName = storedFile?.originalName || resource?.originalFilename || resource?.title || '';
+  const candidateMime = storedFile?.contentType || resource?.mimeType || '';
+  const byMeta = classifyByNameAndMime(candidateName, candidateMime);
+  if (byMeta && !['', 'application/octet-stream'].includes(String(candidateMime).toLowerCase())) {
+    return {
+      supported: true,
+      ...byMeta,
+      repairedFilename: candidateName,
+    };
+  }
+  if (storedFile?.data?.length) {
+    return detectFileFormatFromBuffer(storedFile.data, {
+      originalName: candidateName,
+      mimeType: candidateMime,
+    });
+  }
+  if (byMeta) {
+    return { supported: true, ...byMeta, repairedFilename: candidateName };
+  }
+  return { supported: false, viewMode: 'unsupported', kind: 'file', label: 'File' };
 }
 
 function isGoogleHostedUrl(rawUrl) {
@@ -705,9 +741,10 @@ function serializeResource(resource, { isStaff = false, isAuthorized = false } =
 
   const resourcePath = isAuthorized && resource.uuid ? `/resources/${resource.uuid}` : null;
   const isChecklist = isPlacementChecklistResource(resource);
-  const openInColab = !isChecklist && isColabResource(resource);
-  const colabLaunchPath =
-    isAuthorized && openInColab && resource.uuid ? `/resources/${resource.uuid}/colab` : null;
+  const isMentorLive = Boolean(
+    resource.isMentorLiveSession || isMentorLiveSessionTitle(resource.topicTitle)
+  );
+  const storageType = resource.storageType || (resource.storedFileId ? 'upload' : 'drive');
 
   const base = {
     _id: idStr,
@@ -723,17 +760,23 @@ function serializeResource(resource, { isStaff = false, isAuthorized = false } =
     category: resource.category || 'General',
     topicId: resource.topicId || '',
     topicTitle: resource.topicTitle || '',
-    topicOrder: Number(resource.topicOrder || 0),
+    topicOrder: isMentorLive ? MENTOR_LIVE_SESSION_TOPIC_ORDER : Number(resource.topicOrder || 0),
+    isMentorLiveSession: isMentorLive,
     resourceGroup: resource.resourceGroup === 'notes' ? 'notes' : 'materials',
     itemOrder: Number(resource.itemOrder || 0),
+    storageType,
+    originalFilename: resource.originalFilename || '',
+    fileExtension: resource.fileExtension || '',
+    mimeType: resource.mimeType || '',
+    fileSize: Number(resource.fileSize || 0),
     isGlobal: Boolean(resource.isGlobal || !courseIdStr),
     isPlacementChecklist: isChecklist,
-    isColab: openInColab,
-    openInColab,
+    isColab: false,
+    openInColab: false,
+    downloadable: false,
     isActive: resource.isActive !== false,
     restricted: !isAuthorized,
     ...(isAuthorized && resourcePath ? { resourcePath } : {}),
-    ...(isAuthorized && colabLaunchPath ? { colabLaunchPath } : {}),
     createdAt: resource.createdAt,
     updatedAt: resource.updatedAt,
   };
@@ -742,6 +785,8 @@ function serializeResource(resource, { isStaff = false, isAuthorized = false } =
     base.url = resource.url;
     base.driveFolderId = resource.driveFolderId || null;
     base.visibility = resource.visibility || 'all_learners';
+    base.hasStoredFile = Boolean(resource.storedFileId);
+    base.hasConvertedPdf = Boolean(resource.convertedPdfFileId);
   }
 
   return base;
@@ -795,6 +840,22 @@ async function resolveResourceHierarchyContext(
     };
   }
 
+  // Private MongoDB StoredFile uploads never use Google Drive or public /uploads URLs
+  if (resource.storageType === 'upload' || resource.storedFileId) {
+    if (hierarchySubpath || fileUuidOverride) {
+      return { ok: false, status: 404, code: 'RESOURCE_ITEM_NOT_FOUND', error: 'Nested path not found.' };
+    }
+    return {
+      ok: true,
+      resource,
+      isUpload: true,
+      isDrive: false,
+      folderChain: [],
+      fileNode: null,
+      currentUuid: resource.uuid,
+    };
+  }
+
   const driveInfo = extractDriveRootForResource(resource);
   if (!driveInfo.isDrive || !driveInfo.driveId) {
     if (hierarchySubpath || fileUuidOverride) {
@@ -803,6 +864,7 @@ async function resolveResourceHierarchyContext(
     return {
       ok: true,
       resource,
+      isUpload: false,
       isDrive: false,
       folderChain: [],
       fileNode: null,
@@ -1213,60 +1275,66 @@ async function buildViewerMetadataResponse(req, ctx) {
     };
   }
 
-  if (!ctx.isDrive) {
-    if (driveService.isColabUrl(resource.url)) {
+  // Uploaded file stored privately in MongoDB StoredFile (zero public storage URLs)
+  if (ctx.isUpload) {
+    const storedFile = resource.storedFileId
+      ? await StoredFile.findById(resource.storedFileId).select('originalName fileExtension contentType size data')
+      : null;
+    if (!storedFile) {
       return {
-        status: 200,
-        body: {
-          uuid: rootUuid,
-          canonicalPath: canonicalRootPath,
-          viewMode: 'colab',
-          kind: 'notebook',
-          docLabel: 'Google Colab Notebook',
-          title: resource.title,
-          description: resource.description || '',
-          courseTitle,
-          colabSupported: true,
-          openDirectlyInColab: true,
-          colabLaunchPath: `/resources/${rootUuid}/colab`,
-          downloadable: false,
-        },
+        status: 404,
+        body: { error: 'Uploaded file record is missing.', code: 'FILE_NOT_FOUND' },
       };
     }
 
-    if (isGoogleHostedUrl(resource.url)) {
-      return {
-        status: 400,
-        body: { error: 'Unsupported Google URL configuration.', code: 'INVALID_RESOURCE_URL' },
-      };
-    }
-
-    let safeExternalUrl = null;
-    try {
-      const parsed = new URL(String(resource.url || '').trim());
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        safeExternalUrl = parsed.toString();
-      }
-    } catch {
-      safeExternalUrl = null;
-    }
-    if (!safeExternalUrl) {
-      return {
-        status: 400,
-        body: { error: 'Resource link is unavailable.', code: 'INVALID_RESOURCE_URL' },
-      };
-    }
+    const classified = classifyStoredResource(resource, storedFile);
+    const apiBase = `/resources/${rootUuid}`;
+    const viewMode = classified.viewMode || 'unsupported';
+    const contentPath =
+      viewMode === 'spreadsheet'
+        ? `${apiBase}/content?format=spreadsheet`
+        : viewMode === 'notebook'
+        ? `${apiBase}/content?format=notebook`
+        : `${apiBase}/content`;
 
     return {
       status: 200,
       body: {
         uuid: rootUuid,
+        rootUuid,
         canonicalPath: canonicalRootPath,
-        viewMode: 'external',
-        title: resource.title,
+        viewMode,
+        kind: classified.kind || 'file',
+        docLabel: classified.label || 'Document',
+        language: classified.language || getSafeLanguageForExt(classified.ext || resource.fileExtension),
+        fileExtension: classified.ext || resource.fileExtension || '',
+        needsConversion: Boolean(classified.needsConversion),
+        title: resource.title || storedFile.originalName,
+        description: resource.description || '',
         courseTitle,
-        externalUrl: safeExternalUrl,
+        breadcrumbs: [{ title: resource.title || storedFile.originalName, path: canonicalRootPath }],
+        contentPath,
+        viewSessionPath: `${apiBase}/view-session`,
+        size: storedFile.size || resource.fileSize || 0,
         downloadable: false,
+      },
+    };
+  }
+
+  if (!ctx.isDrive) {
+    return {
+      status: 200,
+      body: {
+        uuid: rootUuid,
+        canonicalPath: canonicalRootPath,
+        viewMode: 'unsupported',
+        kind: 'file',
+        docLabel: 'Unavailable',
+        title: resource.title,
+        description: resource.description || '',
+        courseTitle,
+        downloadable: false,
+        errorReason: 'External links and Google Drive viewer redirects are disabled for view-only protection. Upload the file directly inside the LMS.',
       },
     };
   }
@@ -1277,7 +1345,35 @@ async function buildViewerMetadataResponse(req, ctx) {
     isRoot: isRootItem,
     fallbackTitle: resource.title,
   });
-  const classified = classifyDriveItem(itemMeta, resource);
+  let classified = classifyDriveItem(itemMeta, resource);
+
+  // Repair/sniff extensionless or generic application/octet-stream Drive files (e.g. Sales_Revenue_Linear_Regression)
+  if (
+    classified.viewMode === 'unsupported' &&
+    itemMeta.mimeType !== 'application/vnd.google-apps.folder'
+  ) {
+    try {
+      const probeRes = await driveService.getDriveResourceContent(ctx.targetDriveId);
+      const probeBuf = await streamToBuffer(probeRes.stream, 50 * 1024 * 1024);
+      const detected = detectFileFormatFromBuffer(probeBuf, {
+        originalName: itemMeta.name || resource.originalFilename || resource.title,
+        mimeType: itemMeta.mimeType,
+      });
+      if (detected.supported) {
+        classified = {
+          viewMode: detected.viewMode,
+          kind: detected.kind,
+          ext: detected.ext,
+          mime: detected.mime,
+          label: detected.label,
+          language: detected.language || getSafeLanguageForExt(detected.ext),
+          needsConversion: Boolean(detected.needsConversion),
+        };
+      }
+    } catch {
+      // Keep unsupported classification if Drive stream probe fails
+    }
+  }
 
   const folderChain = ctx.folderChain || [];
   const currentFolderPath = buildFolderPrefix(rootUuid, folderChain);
@@ -1312,17 +1408,14 @@ async function buildViewerMetadataResponse(req, ctx) {
       const childPath = node.isFolder
         ? `${currentFolderPath}/folders/${node.uuid}`
         : `${currentFolderPath}/files/${node.uuid}`;
-      const colabLaunchPath =
-        childKind === 'notebook' ? `/resources/${rootUuid}/files/${node.uuid}/colab` : null;
 
       return {
         uuid: node.uuid,
         path: childPath,
         title: childTitle,
         kind: childKind,
-        openInColab: childKind === 'notebook',
-        colabSupported: childKind === 'notebook',
-        ...(colabLaunchPath ? { colabLaunchPath } : {}),
+        openInColab: false,
+        colabSupported: false,
         size: node.size,
         isFolder: Boolean(node.isFolder),
       };
@@ -1351,12 +1444,12 @@ async function buildViewerMetadataResponse(req, ctx) {
     ? `/resources/${rootUuid}/files/${fileUuid}`
     : `/resources/${rootUuid}`;
 
-  const isNotebookColab = classified.viewMode === 'notebook';
-  const contentPath = isNotebookColab
-    ? null
-    : classified.viewMode === 'csv'
-    ? `${apiBase}/content?format=csv_table`
-    : `${apiBase}/content`;
+  const contentPath =
+    classified.viewMode === 'spreadsheet'
+      ? `${apiBase}/content?format=spreadsheet`
+      : classified.viewMode === 'notebook'
+      ? `${apiBase}/content?format=notebook`
+      : `${apiBase}/content`;
 
   return {
     status: 200,
@@ -1364,32 +1457,23 @@ async function buildViewerMetadataResponse(req, ctx) {
       uuid: fileUuid || rootUuid,
       rootUuid,
       canonicalPath: currentCanonicalPath,
-      viewMode: isNotebookColab ? 'colab' : classified.viewMode,
+      viewMode: classified.viewMode,
       kind: classified.kind,
       docLabel: classified.label,
+      language: classified.language || getSafeLanguageForExt(classified.ext || itemMeta.name),
+      fileExtension: classified.ext || normalizeExt(itemMeta.name),
+      needsConversion: Boolean(classified.needsConversion),
       title: displayTitle,
       description: isRootItem ? resource.description || '' : '',
       courseTitle,
       breadcrumbs,
-      ...(contentPath ? { contentPath } : {}),
-      ...(classified.viewMode === 'csv'
-        ? {
-            downloadCsvPath: `${apiBase}/content?download=csv`,
-            downloadExcelPath: `${apiBase}/content?download=xlsx`,
-          }
-        : {}),
+      contentPath,
+      viewSessionPath: `${apiBase}/view-session`,
       ...(classified.viewMode === 'video'
         ? { playbackSessionPath: `${apiBase}/playback-session` }
         : {}),
-      ...(isNotebookColab
-        ? {
-            colabSupported: true,
-            openDirectlyInColab: true,
-            colabLaunchPath: `${apiBase}/colab`,
-          }
-        : {}),
       size: itemMeta.size || null,
-      downloadable: classified.viewMode === 'csv',
+      downloadable: false,
     },
   };
 }
@@ -1441,6 +1525,8 @@ async function createResourcePlaybackSession(req, res, next) {
     return res.json({
       streamUrl: `/api${streamPath}`,
       streamPath,
+      viewToken: cookieValue,
+      ttlSeconds: PLAYBACK_TOKEN_TTL_SECONDS,
       expiresAt,
     });
   } catch (err) {
@@ -1448,103 +1534,17 @@ async function createResourcePlaybackSession(req, res, next) {
   }
 }
 
-async function launchColabForContext(req, res, next, ctx) {
-  try {
-    if (!ctx.isDrive) {
-      if (!driveService.isColabUrl(ctx.resource?.url)) {
-        return res.status(400).json({
-          error: 'This resource is not a Google Colab notebook.',
-          code: 'NOT_A_COLAB_NOTEBOOK',
-        });
-      }
-
-      let safeColabUrl = null;
-      try {
-        const parsed = new URL(String(ctx.resource.url || '').trim());
-        if (parsed.protocol === 'https:' && driveService.isColabUrl(parsed.toString())) {
-          safeColabUrl = parsed.toString();
-        }
-      } catch {
-        safeColabUrl = null;
-      }
-
-      if (!safeColabUrl) {
-        return res.status(400).json({
-          error: 'Invalid Google Colab notebook URL.',
-          code: 'INVALID_COLAB_URL',
-        });
-      }
-
-      const displayTitle = String(ctx.resource?.title || 'Google Colab Notebook').trim();
-      await activityService.log(req, {
-        category: 'course',
-        action: 'resource.colab_opened',
-        summary: `Opened notebook resource "${displayTitle}" in Google Colab.`,
-        entityType: 'resource',
-        entityId: String(ctx.resource._id),
-        meta: {
-          courseId: ctx.resource?.courseId?._id || ctx.resource?.courseId || null,
-        },
-      });
-
-      res.setHeader('Cache-Control', 'private, no-store');
-      return res.json({
-        colabUrl: safeColabUrl,
-        title: displayTitle,
-        copyInstructions:
-          'Inside Google Colab, click File → Save a copy in Drive to run and edit your personal copy.',
-      });
-    }
-
-    if (!ctx.targetDriveId) {
-      return res.status(400).json({
-        error: 'This resource is not a Google Colab notebook.',
-        code: 'NOT_A_COLAB_NOTEBOOK',
-      });
-    }
-
-    const itemMeta = await driveService.getDriveItemMetadata(ctx.targetDriveId);
-    const classified = classifyDriveItem(itemMeta, ctx.resource);
-    if (classified.viewMode !== 'notebook') {
-      return res.status(400).json({
-        error: 'Only Jupyter Notebook (.ipynb) resources can be opened in Google Colab.',
-        code: 'NOT_A_COLAB_NOTEBOOK',
-      });
-    }
-
-    const isRootItem = String(ctx.targetDriveId) === String(ctx.rootDriveId);
-    const displayTitle = cleanDisplayName(itemMeta.name, {
-      isRoot: isRootItem,
-      fallbackTitle: ctx.resource?.title || 'Notebook',
-    });
-
-    await activityService.log(req, {
-      category: 'course',
-      action: 'resource.colab_opened',
-      summary: `Opened notebook resource "${displayTitle}" in Google Colab.`,
-      entityType: 'resource',
-      entityId: String(ctx.resource._id),
-      meta: {
-        courseId: ctx.resource?.courseId?._id || ctx.resource?.courseId || null,
-      },
-    });
-
-    res.setHeader('Cache-Control', 'private, no-store');
-    return res.json({
-      colabUrl: `https://colab.research.google.com/drive/${ctx.targetDriveId}`,
-      title: displayTitle,
-      copyInstructions:
-        'Inside Google Colab, click File → Save a copy in Drive to run and edit your personal copy.',
-    });
-  } catch (err) {
-    if (driveService.isDownloadBlocked(err)) {
-      return res.status(403).json({
-        error: 'This notebook cannot be opened because source permissions restrict access.',
-        code: 'DRIVE_ACCESS_BLOCKED',
-      });
-    }
-    next(err);
-  }
+async function launchColabForContext(req, res) {
+  await recordResourceSecurityEvent(req, {
+    action: 'unauthorized_resource_access',
+    summary: 'Blocked external Google Colab launch — view-only in-portal rendering enforced.',
+    code: 'EXTERNAL_VIEWER_DISABLED',
+    statusCode: 403,
+  });
+  return res.status(403).json({
+    error: 'External Google Drive and Colab links are disabled. View notebooks read-only inside the LMS portal.',
+    code: 'EXTERNAL_VIEWER_DISABLED',
+  });
 }
 
 async function launchResourceColab(req, res, next) {
@@ -1559,7 +1559,8 @@ async function launchResourceColab(req, res, next) {
 
 async function handleContentStream(req, res, next, ctx) {
   try {
-    if (req.query?.download === '1' || req.query?.dl === '1') {
+    // Strictly block ALL download/export query parameters across every file type (including CSV/XLSX)
+    if (req.query?.download !== undefined || req.query?.dl !== undefined) {
       await recordResourceSecurityEvent(req, {
         action: 'unauthorized_resource_access',
         summary: 'Blocked explicit download attempt on view-only resource.',
@@ -1569,16 +1570,16 @@ async function handleContentStream(req, res, next, ctx) {
         statusCode: 403,
       });
       return res.status(403).json({
-        error: 'Downloading is disabled. Study materials are view-only inside the LMS.',
+        error: 'Downloading is disabled. All course materials are view-only inside the LMS.',
         code: 'VIEW_ONLY_DOWNLOAD_DISABLED',
       });
     }
 
-    // If authenticated via playback cookie (not Bearer header), verify cookie is scoped to this resource & file
+    // If authenticated via short-lived view/playback cookie or header token, verify scope
     if (req.streamCookie) {
       if (String(req.streamCookie.r) !== String(ctx.resource._id)) {
         return res.status(403).json({
-          error: 'Playback cookie does not match this resource.',
+          error: 'View session token does not match this resource.',
           code: 'FORBIDDEN_PLAYBACK_SCOPE',
         });
       }
@@ -1586,24 +1587,129 @@ async function handleContentStream(req, res, next, ctx) {
       const cookieFileUuid = req.streamCookie.f ? String(req.streamCookie.f).toLowerCase() : null;
       if (requestedFileUuid !== cookieFileUuid) {
         return res.status(403).json({
-          error: 'Playback cookie does not match this video item.',
+          error: 'View session token does not match this file item.',
           code: 'FORBIDDEN_PLAYBACK_SCOPE',
         });
       }
     }
 
-    res.setHeader('Cache-Control', 'private, no-store');
+    // Security & anti-caching headers for all protected view-only responses
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
 
+    // --- 1. Directly uploaded file stored privately in MongoDB `StoredFile` ---
+    if (ctx.isUpload) {
+      const storedFile = ctx.resource.storedFileId
+        ? await StoredFile.findById(ctx.resource.storedFileId)
+        : null;
+      if (!storedFile?.data?.length) {
+        return res.status(404).json({ error: 'Uploaded file not found.', code: 'FILE_NOT_FOUND' });
+      }
+
+      const classified = classifyStoredResource(ctx.resource, storedFile);
+      if (!classified.supported || classified.viewMode === 'unsupported') {
+        return res.status(415).json({
+          error: classified.reason || 'This file format cannot be previewed in view-only LMS mode.',
+          code: 'PREVIEW_UNSUPPORTED',
+        });
+      }
+
+      const displayTitle = ctx.resource.title || storedFile.originalName || 'Study Material';
+
+      if (classified.viewMode === 'notebook') {
+        let parsedNb;
+        try {
+          parsedNb = JSON.parse(storedFile.data.toString('utf8'));
+        } catch {
+          return res.status(422).json({
+            error: 'This notebook file could not be parsed as valid Jupyter JSON.',
+            code: 'INVALID_NOTEBOOK_JSON',
+          });
+        }
+        return res.json(normalizeNotebookPayload(parsedNb));
+      }
+
+      if (classified.viewMode === 'spreadsheet') {
+        const workbook = await loadParsedStoredSpreadsheet(
+          storedFile,
+          classified.ext || ctx.resource.fileExtension || '.csv',
+          displayTitle
+        );
+        return res.json(
+          buildSpreadsheetTableResponse(workbook, {
+            title: displayTitle,
+            sheetIndex: req.query?.sheet,
+            q: req.query?.q,
+            page: req.query?.page,
+            pageSize: req.query?.pageSize,
+          })
+        );
+      }
+
+      if (classified.viewMode === 'text') {
+        res.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Disposition': 'inline; filename="view-only-material"',
+          'Content-Length': String(storedFile.data.length),
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, no-store',
+        });
+        return res.end(storedFile.data);
+      }
+
+      // DOC / DOCX / PPT / PPTX -> server-side LibreOffice conversion to PDF (cached)
+      if (classified.needsConversion) {
+        try {
+          const pdfBuffer = await getOrCreateConvertedPdfForResource(ctx.resource, storedFile.data, {
+            extension: classified.ext || ctx.resource.fileExtension,
+            originalName: storedFile.originalName || displayTitle,
+            uploadedBy: ctx.resource.createdBy,
+          });
+          res.writeHead(200, {
+            'Content-Type': 'application/pdf',
+            'Content-Disposition': 'inline; filename="view-only-document.pdf"',
+            'Content-Length': String(pdfBuffer.length),
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, no-store',
+          });
+          return res.end(pdfBuffer);
+        } catch (convErr) {
+          return res.status(convErr.status || 502).json({
+            error: convErr.message,
+            code: convErr.code || 'DOCUMENT_CONVERSION_FAILED',
+          });
+        }
+      }
+
+      // PDF or Image served inline directly from MongoDB
+      const inlineContentType =
+        classified.viewMode === 'pdf'
+          ? 'application/pdf'
+          : classified.mime || storedFile.contentType || 'application/octet-stream';
+
+      res.writeHead(200, {
+        'Content-Type': inlineContentType,
+        'Content-Disposition': 'inline; filename="view-only-material"',
+        'Content-Length': String(storedFile.data.length),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
+      });
+      return res.end(storedFile.data);
+    }
+
+    // --- 2. Private Google Drive proxy ---
     if (!ctx.isDrive) {
       return res.status(415).json({
-        error: 'Inline content streaming is only supported for hosted Drive study materials.',
+        error: 'Inline content streaming is only supported for LMS-hosted study materials.',
         code: 'PREVIEW_UNSUPPORTED',
       });
     }
 
     const itemMeta = await driveService.getDriveItemMetadata(ctx.targetDriveId);
-    const classified = classifyDriveItem(itemMeta, ctx.resource);
+    let classified = classifyDriveItem(itemMeta, ctx.resource);
 
     if (classified.viewMode === 'folder') {
       return res.status(400).json({
@@ -1612,16 +1718,41 @@ async function handleContentStream(req, res, next, ctx) {
       });
     }
 
+    let prefetchedBuffer = null;
     if (classified.viewMode === 'unsupported') {
-      return res.status(415).json({
-        error: 'This file format cannot be previewed in view-only LMS mode.',
-        code: 'PREVIEW_UNSUPPORTED',
+      const probeRes = await driveService.getDriveResourceContent(ctx.targetDriveId);
+      prefetchedBuffer = await streamToBuffer(probeRes.stream, 50 * 1024 * 1024);
+      const detected = detectFileFormatFromBuffer(prefetchedBuffer, {
+        originalName: itemMeta.name || ctx.resource?.originalFilename || ctx.resource?.title,
+        mimeType: itemMeta.mimeType,
       });
+      if (!detected.supported) {
+        return res.status(415).json({
+          error: detected.reason || 'This file format cannot be previewed in view-only LMS mode.',
+          code: 'PREVIEW_UNSUPPORTED',
+        });
+      }
+      classified = {
+        viewMode: detected.viewMode,
+        kind: detected.kind,
+        ext: detected.ext,
+        mime: detected.mime,
+        label: detected.label,
+        language: detected.language || getSafeLanguageForExt(detected.ext),
+        needsConversion: Boolean(detected.needsConversion),
+      };
     }
 
-    if (classified.viewMode === 'notebook' && req.query?.format === 'notebook') {
-      const result = await driveService.getDriveResourceContent(ctx.targetDriveId);
-      const rawBuffer = await streamToBuffer(result.stream, 25 * 1024 * 1024);
+    const isRootItem = String(ctx.targetDriveId) === String(ctx.rootDriveId);
+    const displayTitle = cleanDisplayName(itemMeta.name, {
+      isRoot: isRootItem,
+      fallbackTitle: ctx.resource?.title || 'Study Material',
+    });
+
+    if (classified.viewMode === 'notebook') {
+      const rawBuffer =
+        prefetchedBuffer ||
+        (await streamToBuffer((await driveService.getDriveResourceContent(ctx.targetDriveId)).stream, 25 * 1024 * 1024));
       let parsedNb;
       try {
         parsedNb = JSON.parse(rawBuffer.toString('utf8'));
@@ -1634,89 +1765,82 @@ async function handleContentStream(req, res, next, ctx) {
       return res.json(normalizeNotebookPayload(parsedNb));
     }
 
-    if (classified.viewMode === 'csv') {
-      const isRootItem = String(ctx.targetDriveId) === String(ctx.rootDriveId);
-      const displayTitle = cleanDisplayName(itemMeta.name, {
-        isRoot: isRootItem,
-        fallbackTitle: ctx.resource?.title || 'dataset',
-      });
-      const downloadFmt = String(req.query?.download || '').toLowerCase();
-
-      if (downloadFmt === 'csv') {
-        const driveRes = await driveService.getDriveResourceContent(ctx.targetDriveId);
-        const filename = sanitizeDownloadFilename(itemMeta.name || displayTitle, 'csv');
-        const headers = {
-          'Content-Type': 'text/csv; charset=utf-8',
-          'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-          'X-Content-Type-Options': 'nosniff',
-          'Cache-Control': 'private, no-store',
-        };
-        if (driveRes.headers?.['content-length']) {
-          headers['Content-Length'] = driveRes.headers['content-length'];
-        }
-        res.writeHead(driveRes.status || 200, headers);
-        driveRes.stream.on('error', (streamErr) => res.destroy(streamErr));
-        res.on('close', () => {
-          if (typeof driveRes.stream.destroy === 'function') driveRes.stream.destroy();
+    if (classified.viewMode === 'spreadsheet') {
+      let parsed;
+      if (classified.exportMime) {
+        const expRes = await driveService.getDriveResourceContent(ctx.targetDriveId, {
+          exportMime: classified.exportMime,
         });
-        return driveRes.stream.pipe(res);
-      }
-
-      const parsed = await loadParsedCsvDataset(ctx.targetDriveId, itemMeta);
-
-      if (downloadFmt === 'xlsx') {
-        const xlsxBuffer = buildXlsxWorkbookBuffer({
-          headers: parsed.headers,
-          rows: parsed.rows,
-          sheetName: displayTitle,
-        });
-        const filename = sanitizeDownloadFilename(itemMeta.name || displayTitle, 'xlsx');
-        res.writeHead(200, {
-          'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-          'Content-Length': String(xlsxBuffer.length),
-          'X-Content-Type-Options': 'nosniff',
-          'Cache-Control': 'private, no-store',
-        });
-        return res.end(xlsxBuffer);
-      }
-
-      if (req.query?.format === 'csv_table') {
-        const needle = String(req.query?.q || '').trim().toLowerCase();
-        const requestedSize = parseInt(req.query?.pageSize, 10);
-        const pageSize = Number.isFinite(requestedSize)
-          ? Math.min(500, Math.max(25, requestedSize))
-          : 100;
-
-        const indexedRows = [];
-        for (let i = 0; i < parsed.rows.length; i += 1) {
-          const rowCells = parsed.rows[i];
-          if (needle) {
-            const matched = rowCells.some((cell) => String(cell ?? '').toLowerCase().includes(needle));
-            if (!matched) continue;
-          }
-          indexedRows.push({ rowNumber: i + 1, cells: rowCells });
-        }
-
-        const totalPages = Math.max(1, Math.ceil(indexedRows.length / pageSize));
-        const requestedPage = parseInt(req.query?.page, 10);
-        const page = Number.isFinite(requestedPage)
-          ? Math.min(totalPages, Math.max(1, requestedPage))
-          : 1;
-        const startIdx = (page - 1) * pageSize;
-
-        return res.json({
+        const buf = await streamToBuffer(expRes.stream, CSV_PARSE_MAX_BYTES);
+        parsed = parseSpreadsheetBuffer(buf, { extension: '.xlsx', title: displayTitle });
+      } else if (prefetchedBuffer) {
+        parsed = parseSpreadsheetBuffer(prefetchedBuffer, {
+          extension: classified.ext || normalizeExt(itemMeta.name) || '.csv',
           title: displayTitle,
-          headers: parsed.headers,
-          totalRows: parsed.totalRows,
-          filteredRows: indexedRows.length,
-          totalColumns: parsed.totalColumns,
-          page,
-          pageSize,
-          totalPages,
-          rows: indexedRows.slice(startIdx, startIdx + pageSize),
+        });
+      } else {
+        parsed = await loadParsedDriveSpreadsheet(
+          ctx.targetDriveId,
+          itemMeta,
+          classified.ext || normalizeExt(itemMeta.name) || '.csv',
+          displayTitle
+        );
+      }
+
+      return res.json(
+        buildSpreadsheetTableResponse(parsed, {
+          title: displayTitle,
+          sheetIndex: req.query?.sheet,
+          q: req.query?.q,
+          page: req.query?.page,
+          pageSize: req.query?.pageSize,
+        })
+      );
+    }
+
+    if (classified.needsConversion) {
+      const rawBuffer =
+        prefetchedBuffer ||
+        (await streamToBuffer((await driveService.getDriveResourceContent(ctx.targetDriveId)).stream, 50 * 1024 * 1024));
+      try {
+        const pdfBuffer = await getOrCreateConvertedPdfForResource(
+          isRootItem ? ctx.resource : null,
+          rawBuffer,
+          {
+            extension: classified.ext || normalizeExt(itemMeta.name) || '.docx',
+            originalName: itemMeta.name || displayTitle,
+            uploadedBy: ctx.resource?.createdBy,
+          }
+        );
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': 'inline; filename="view-only-document.pdf"',
+          'Content-Length': String(pdfBuffer.length),
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, no-store',
+        });
+        return res.end(pdfBuffer);
+      } catch (convErr) {
+        return res.status(convErr.status || 502).json({
+          error: convErr.message,
+          code: convErr.code || 'DOCUMENT_CONVERSION_FAILED',
         });
       }
+    }
+
+    if (prefetchedBuffer) {
+      const contentType =
+        classified.viewMode === 'text'
+          ? 'text/plain; charset=utf-8'
+          : classified.mime || itemMeta.mimeType || 'application/octet-stream';
+      res.writeHead(200, {
+        'Content-Type': contentType,
+        'Content-Disposition': 'inline; filename="view-only-material"',
+        'Content-Length': String(prefetchedBuffer.length),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
+      });
+      return res.end(prefetchedBuffer);
     }
 
     const range = classified.viewMode === 'video' ? req.headers.range : undefined;
@@ -1728,13 +1852,14 @@ async function handleContentStream(req, res, next, ctx) {
     const contentType =
       classified.exportMime ||
       (classified.viewMode === 'text' ? 'text/plain; charset=utf-8' : null) ||
+      classified.mime ||
       driveRes.headers?.['content-type'] ||
       itemMeta.mimeType ||
       'application/octet-stream';
 
     const headers = {
       'Content-Type': contentType,
-      'Content-Disposition': 'inline; filename="study-material"',
+      'Content-Disposition': 'inline; filename="view-only-material"',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'private, no-store',
     };
@@ -2094,8 +2219,37 @@ async function listMine(req, res, next) {
 
         const hasAnyAuthorizedItem = isCourseAuthorized || safeResources.some((r) => !r.restricted);
         const rawCourseLessons = lessonsByCourse.get(key) || [];
-        const actualResourceCount = courseResources.length;
-        const materialSummary = resolveCourseStudyMaterialSummary(course, actualResourceCount);
+
+        // Always compute combined activity count strictly from database records
+        // (includes topic study materials + General Materials + Mentor Live Session Contents).
+        const learnerCountedResources = courseResources.filter(
+          (r) => r.isActive !== false && r.visibility !== 'admin_only'
+        );
+        const topicMaterialsCount = learnerCountedResources.filter(
+          (r) =>
+            (r.topicId || r.topicTitle) &&
+            !r.isMentorLiveSession &&
+            !isMentorLiveSessionTitle(r.topicTitle)
+        ).length;
+        const generalMaterialsCount = learnerCountedResources.filter(
+          (r) => !r.topicId && !r.topicTitle
+        ).length;
+        const mentorLiveCount = learnerCountedResources.filter(
+          (r) => r.isMentorLiveSession || isMentorLiveSessionTitle(r.topicTitle)
+        ).length;
+        const combinedActivityCount = learnerCountedResources.length;
+
+        const pinnedFolders = isDataScienceCourse(course)
+          ? [
+              {
+                topicId: 'mentor-live-session-contents',
+                topicTitle: MENTOR_LIVE_SESSION_FOLDER_TITLE,
+                topicOrder: MENTOR_LIVE_SESSION_TOPIC_ORDER,
+                isMentorLiveSession: true,
+              },
+            ]
+          : [];
+
         const safeLessons = rawCourseLessons.map((lesson) => ({
           _id: lesson._id,
           title: lesson.title,
@@ -2120,18 +2274,33 @@ async function listMine(req, res, next) {
             lessonCount:
               rawCourseLessons.length ||
               (Array.isArray(course.lessons) ? course.lessons.length : 0),
-            studyMaterialCount: materialSummary.displayCount,
-            manualStudyMaterialCount: materialSummary.manualCount,
-            isManualStudyMaterialCount: materialSummary.isManualCount,
-            actualResourceCount,
+            studyMaterialCount: combinedActivityCount,
+            manualStudyMaterialCount:
+              course.studyMaterialCount !== undefined && course.studyMaterialCount !== null
+                ? Number(course.studyMaterialCount)
+                : null,
+            isManualStudyMaterialCount: false,
+            actualResourceCount: combinedActivityCount,
+            countBreakdown: {
+              total: combinedActivityCount,
+              topicMaterialsCount,
+              generalMaterialsCount,
+              mentorLiveCount,
+              countedTitles: learnerCountedResources.map((r) => ({
+                id: String(r._id),
+                title: r.title,
+                folder: r.topicTitle || 'General Materials',
+              })),
+            },
             hasConfiguredStudyMaterialCounts: false,
           },
+          pinnedFolders,
           lessons: safeLessons,
           access: hasAnyAuthorizedItem ? (isStaff || hasFullAccess ? 'full' : 'course') : 'restricted',
           isAuthorized: isCourseAuthorized,
           restriction,
           resources: safeResources,
-          totalCount: materialSummary.displayCount,
+          totalCount: combinedActivityCount,
         };
       })
     );
@@ -2166,6 +2335,14 @@ async function listAll(_req, res, next) {
               /\/drive\/(?:u\/\d+\/)?folders\//i.test(String(r.url || ''))
           ),
           isActive: r.isActive !== false,
+          storageType: r.storageType || (r.storedFileId ? 'upload' : 'drive'),
+          hasStoredFile: Boolean(r.storedFileId),
+          hasConvertedPdf: Boolean(r.convertedPdfFileId),
+          originalFilename: r.originalFilename || '',
+          fileExtension: r.fileExtension || '',
+          mimeType: r.mimeType || '',
+          fileSize: Number(r.fileSize || 0),
+          isMentorLiveSession: Boolean(r.isMentorLiveSession || isMentorLiveSessionTitle(r.topicTitle)),
           courseId: r.courseId?._id ? String(r.courseId._id) : r.courseId || null,
           courseTitle: r.courseId?.title || (r.isGlobal || !r.courseId ? 'Global Resource (All LMS)' : 'None'),
           courseSlug: r.courseId?.slug || null,
