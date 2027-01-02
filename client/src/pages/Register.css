@@ -581,6 +581,22 @@
   color: #64748b;
 }
 
+.aa-reg-req-note {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.aa-reg-req-note .aa-reg-req,
+.aa-reg-form label .aa-reg-req {
+  color: #dc2626;
+  font-weight: 700;
+}
+
+.aa-reg-form label .aa-reg-req {
+  margin-left: 2px;
+}
+
 .aa-reg-two {
   display: flex;
   gap: 16px;
@@ -803,6 +819,12 @@
 
 .aa-reg-select-trigger.is-error {
   border-color: #dc2626;
+}
+
+.aa-reg-select-trigger.is-error:focus,
+.aa-reg-select-trigger.is-error[aria-expanded='true'] {
+  border-color: #dc2626;
+  box-shadow: 0 0 0 3px #dc262622;
 }
 
 .aa-reg-select-left {
