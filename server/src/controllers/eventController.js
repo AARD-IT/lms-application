@@ -779,7 +779,7 @@ async function joinEvent(req, res, next) {
     const accessState = accessMap.get(String(event._id));
     if (!accessState?.hasAccess) {
       return res.status(403).json({
-        error: 'You do not have access to this live event. Please contact our team now to upgrade your plan and get access to upcoming events.',
+        error: 'You do not have access to attend this live class. Contact our team now to get access.',
         code: 'EVENT_ACCESS_DENIED',
         requiresUpgrade: true,
       });
