@@ -449,6 +449,37 @@ export default function Register() {
     if (submitError) setSubmitError('');
   };
 
+  const FIELD_ORDER = [
+    ['firstName', 'reg-firstName'],
+    ['lastName', 'reg-lastName'],
+    ['email', 'reg-email'],
+    ['phone', 'reg-phone'],
+    ['workStatus', 'reg-workStatus-btn'],
+    ['collegeName', 'reg-collegeName'],
+    ['department', 'reg-department'],
+    ['yearOfStudy', 'reg-yearOfStudy'],
+    ['organizationName', 'reg-organizationName'],
+    ['designation', 'reg-designation'],
+    ['password', 'reg-password'],
+    ['confirmPassword', 'reg-confirmPassword'],
+  ];
+
+  const focusFirstError = (errorMap) => {
+    const match = FIELD_ORDER.find(([key]) => Boolean(errorMap?.[key]));
+    if (!match) return;
+    const el = document.getElementById(match[1]);
+    if (el && typeof el.focus === 'function') {
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+    }
+  };
+
   const validate = () => {
     const next = {};
     const first = form.firstName.trim();
@@ -465,7 +496,9 @@ export default function Register() {
     if (!email) next.email = 'Email address is required';
     else if (!EMAIL_PATTERN.test(email)) next.email = 'Enter a valid email address';
 
-    if (phone) {
+    if (!phone) {
+      next.phone = 'Phone number is required';
+    } else {
       const digits = phone.replace(/\D/g, '');
       if (
         phone.length > 20 ||
@@ -497,7 +530,11 @@ export default function Register() {
     }
 
     setErrors(next);
-    return Object.keys(next).length === 0;
+    if (Object.keys(next).length > 0) {
+      focusFirstError(next);
+      return false;
+    }
+    return true;
   };
 
   const onSubmit = async (event) => {
@@ -527,6 +564,7 @@ export default function Register() {
       const fieldErrors = err?.response?.data?.errors;
       if (fieldErrors && typeof fieldErrors === 'object') {
         setErrors((prev) => ({ ...prev, ...fieldErrors }));
+        focusFirstError(fieldErrors);
       }
       setSubmitError(toErrorMessage(err, 'We could not create your account. Please try again.'));
     } finally {
@@ -698,6 +736,9 @@ export default function Register() {
         <form className="aa-reg-form" onSubmit={onSubmit} noValidate>
           <h2>Create your account</h2>
           <p className="aa-reg-lead">Join and start learning in under a minute.</p>
+          <p className="aa-reg-req-note">
+            All fields marked <span className="aa-reg-req">*</span> are required.
+          </p>
 
           {submitError && (
             <div className="aa-reg-alert" role="alert">
@@ -707,7 +748,9 @@ export default function Register() {
 
           <div className="aa-reg-two">
             <div className="aa-reg-f">
-              <label htmlFor="reg-firstName">First name</label>
+              <label htmlFor="reg-firstName">
+                First name <span className="aa-reg-req" aria-hidden="true">*</span>
+              </label>
               <div className={`aa-reg-in ${errors.firstName ? 'is-error' : ''}`}>
                 <svg
                   width="17"
@@ -739,7 +782,9 @@ export default function Register() {
             </div>
 
             <div className="aa-reg-f">
-              <label htmlFor="reg-lastName">Last name</label>
+              <label htmlFor="reg-lastName">
+                Last name <span className="aa-reg-req" aria-hidden="true">*</span>
+              </label>
               <div className={`aa-reg-in ${errors.lastName ? 'is-error' : ''}`}>
                 <input
                   id="reg-lastName"
@@ -758,7 +803,9 @@ export default function Register() {
           </div>
 
           <div className="aa-reg-f">
-            <label htmlFor="reg-email">Email address</label>
+            <label htmlFor="reg-email">
+              Email address <span className="aa-reg-req" aria-hidden="true">*</span>
+            </label>
             <div className={`aa-reg-in ${errors.email ? 'is-error' : ''}`}>
               <svg
                 width="17"
@@ -791,7 +838,7 @@ export default function Register() {
 
           <div className="aa-reg-f">
             <label htmlFor="reg-phone">
-              Phone number <span>(optional)</span>
+              Phone number <span className="aa-reg-req" aria-hidden="true">*</span>
             </label>
             <div className={`aa-reg-in ${errors.phone ? 'is-error' : ''}`}>
               <svg
@@ -816,6 +863,7 @@ export default function Register() {
                 value={form.phone}
                 onChange={handleFieldChange('phone')}
                 aria-invalid={Boolean(errors.phone)}
+                required
               />
             </div>
             {errors.phone && <p className="aa-reg-err">{errors.phone}</p>}
@@ -824,13 +872,16 @@ export default function Register() {
 
           {/* Searchable Work Status Dropdown */}
           <div className="aa-reg-f" ref={workStatusDropdownRef}>
-            <label htmlFor="reg-workStatus-btn">Work Status</label>
+            <label htmlFor="reg-workStatus-btn">
+              Work Status <span className="aa-reg-req" aria-hidden="true">*</span>
+            </label>
             <div className="aa-reg-select-wrap">
               <button
                 id="reg-workStatus-btn"
                 type="button"
                 aria-haspopup="listbox"
                 aria-expanded={workStatusOpen}
+                aria-required="true"
                 aria-invalid={Boolean(errors.workStatus)}
                 onClick={() => {
                   setWorkStatusOpen((prev) => !prev);
@@ -983,7 +1034,9 @@ export default function Register() {
           {form.workStatus === 'Student' && (
             <div className="aa-reg-conditional">
               <div className="aa-reg-f">
-                <label htmlFor="reg-collegeName">College Name</label>
+                <label htmlFor="reg-collegeName">
+                  College Name <span className="aa-reg-req" aria-hidden="true">*</span>
+                </label>
                 <div className={`aa-reg-in ${errors.collegeName ? 'is-error' : ''}`}>
                   <input
                     id="reg-collegeName"
@@ -1001,7 +1054,9 @@ export default function Register() {
 
               <div className="aa-reg-two">
                 <div className="aa-reg-f">
-                  <label htmlFor="reg-department">Department</label>
+                  <label htmlFor="reg-department">
+                    Department <span className="aa-reg-req" aria-hidden="true">*</span>
+                  </label>
                   <div className={`aa-reg-in ${errors.department ? 'is-error' : ''}`}>
                     <input
                       id="reg-department"
@@ -1018,7 +1073,9 @@ export default function Register() {
                 </div>
 
                 <div className="aa-reg-f">
-                  <label htmlFor="reg-yearOfStudy">Year of Study</label>
+                  <label htmlFor="reg-yearOfStudy">
+                    Year of Study <span className="aa-reg-req" aria-hidden="true">*</span>
+                  </label>
                   <div className={`aa-reg-in ${errors.yearOfStudy ? 'is-error' : ''}`}>
                     <input
                       id="reg-yearOfStudy"
@@ -1042,7 +1099,9 @@ export default function Register() {
             <div className="aa-reg-conditional">
               <div className="aa-reg-two">
                 <div className="aa-reg-f">
-                  <label htmlFor="reg-organizationName">Organization Name</label>
+                  <label htmlFor="reg-organizationName">
+                    Organization Name <span className="aa-reg-req" aria-hidden="true">*</span>
+                  </label>
                   <div className={`aa-reg-in ${errors.organizationName ? 'is-error' : ''}`}>
                     <input
                       id="reg-organizationName"
@@ -1059,7 +1118,9 @@ export default function Register() {
                 </div>
 
                 <div className="aa-reg-f">
-                  <label htmlFor="reg-designation">Designation</label>
+                  <label htmlFor="reg-designation">
+                    Designation <span className="aa-reg-req" aria-hidden="true">*</span>
+                  </label>
                   <div className={`aa-reg-in ${errors.designation ? 'is-error' : ''}`}>
                     <input
                       id="reg-designation"
@@ -1080,7 +1141,8 @@ export default function Register() {
 
           <div className="aa-reg-f">
             <label htmlFor="reg-password">
-              Password <span className="aa-reg-r">Use 8+ characters</span>
+              Password <span className="aa-reg-req" aria-hidden="true">*</span>{' '}
+              <span className="aa-reg-r">Use 8+ characters</span>
             </label>
             <div className={`aa-reg-in ${errors.password ? 'is-error' : ''}`}>
               <svg
@@ -1126,7 +1188,9 @@ export default function Register() {
           </div>
 
           <div className="aa-reg-f">
-            <label htmlFor="reg-confirmPassword">Confirm password</label>
+            <label htmlFor="reg-confirmPassword">
+              Confirm password <span className="aa-reg-req" aria-hidden="true">*</span>
+            </label>
             <div className={`aa-reg-in ${errors.confirmPassword ? 'is-error' : ''}`}>
               <svg
                 width="17"
