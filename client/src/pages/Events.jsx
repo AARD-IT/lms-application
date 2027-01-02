@@ -476,9 +476,6 @@ function PlacementSlotModal({
 function AccessRequiredModal({ event, open, onClose }) {
   if (!event) return null;
 
-  const subject = `Upgrade request: ${event.title || 'Live Event'}`;
-  const raiseTicketUrl = `/raise-ticket?subject=${encodeURIComponent(subject)}`;
-
   return (
     <Modal
       open={open}
@@ -493,16 +490,13 @@ function AccessRequiredModal({ event, open, onClose }) {
             <Lock className="h-4.5 w-4.5" aria-hidden="true" />
           </div>
           <p>
-            You do not have access to this live event. Please contact our team now to upgrade your plan and get access to upcoming events.
+            You do not have access to attend this live class. Contact our team now to get access.
           </p>
         </div>
 
-        <div className="flex flex-col-reverse gap-2.5 sm:flex-row sm:justify-end">
+        <div className="flex justify-end">
           <Button type="button" variant="secondary" onClick={onClose} className="w-full sm:w-auto">
             Close
-          </Button>
-          <Button to={raiseTicketUrl} variant="primary" className="w-full sm:w-auto">
-            Contact Our Team Now
           </Button>
         </div>
       </div>
@@ -628,7 +622,7 @@ function EventDetailsModal({
               <div>
                 <p className="font-semibold">Access Required</p>
                 <p className="mt-1 leading-relaxed text-amber-800">
-                  You do not have access to this live event. Please contact our team now to upgrade your plan and get access to upcoming events.
+                  You do not have access to attend this live class. Contact our team now to get access.
                 </p>
               </div>
             </div>
