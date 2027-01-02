@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
@@ -34,11 +34,20 @@ function createClientRequestId() {
 }
 
 export default function RaiseTicket() {
-  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const initialSubject = String(searchParams.get('subject') || '').trim().slice(0, 180);
 
+  const [issueTitle, setIssueTitle] = useState(initialSubject);
   const [technology, setTechnology] = useState('');
   const [issueDescription, setIssueDescription] = useState('');
   const [proofDriveLink, setProofDriveLink] = useState('');
+
+  useEffect(() => {
+    const paramSubject = String(searchParams.get('subject') || '').trim().slice(0, 180);
+    if (paramSubject) {
+      setIssueTitle(paramSubject);
+    }
+  }, [searchParams]);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -69,6 +78,7 @@ export default function RaiseTicket() {
     try {
       setSubmitting(true);
       const res = await createTicket({
+        ...(issueTitle.trim() ? { issueTitle: issueTitle.trim().slice(0, 180) } : {}),
         technology,
         issueDescription: issueDescription.trim(),
         ...(trimmedProofLink ? { proofDriveLink: trimmedProofLink } : { proofDriveLink: '' }),
@@ -86,6 +96,7 @@ export default function RaiseTicket() {
   };
 
   const resetForm = () => {
+    setIssueTitle('');
     setTechnology('');
     setIssueDescription('');
     setProofDriveLink('');
@@ -171,6 +182,22 @@ export default function RaiseTicket() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-6">
+            {/* Optional Subject (pre-filled when coming from Event "Contact Team") */}
+            <div>
+              <label htmlFor="issueTitle" className="block text-sm font-semibold text-ink-800">
+                Subject <span className="text-xs font-normal text-ink-400">(Optional)</span>
+              </label>
+              <input
+                type="text"
+                id="issueTitle"
+                value={issueTitle}
+                onChange={(e) => setIssueTitle(e.target.value)}
+                maxLength={180}
+                placeholder="Brief summary of your request or issue"
+                className="mt-2 block w-full rounded-xl border border-ink-200 bg-white px-3.5 py-2.5 text-sm text-ink-900 shadow-sm transition placeholder:text-ink-400 focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
+              />
+            </div>
+
             {/* Field 1: Technology */}
             <div>
               <label htmlFor="technology" className="block text-sm font-semibold text-ink-800">
