@@ -779,10 +779,9 @@ async function joinEvent(req, res, next) {
     const accessState = accessMap.get(String(event._id));
     if (!accessState?.hasAccess) {
       return res.status(403).json({
-        error: 'Your current package does not include access to this live event.',
+        error: 'You do not have access to this live event. Please contact our team on Monday to upgrade your plan and get access to upcoming events.',
         code: 'EVENT_ACCESS_DENIED',
         requiresUpgrade: true,
-        upgradeUrl: '/courses?tab=packages',
       });
     }
 

@@ -473,11 +473,49 @@ function PlacementSlotModal({
   );
 }
 
+function AccessRequiredModal({ event, open, onClose }) {
+  if (!event) return null;
+
+  const subject = `Upgrade request: ${event.title || 'Live Event'}`;
+  const raiseTicketUrl = `/raise-ticket?subject=${encodeURIComponent(subject)}`;
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      panelClassName="max-w-md p-6"
+      title="Access Required"
+      label="Access Required"
+    >
+      <div className="space-y-5">
+        <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/75 p-4 text-sm leading-relaxed text-amber-950">
+          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-amber-100 text-amber-700">
+            <Lock className="h-4.5 w-4.5" aria-hidden="true" />
+          </div>
+          <p>
+            You do not have access to this live event. Please contact our team on Monday to upgrade your plan and get access to upcoming events.
+          </p>
+        </div>
+
+        <div className="flex flex-col-reverse gap-2.5 sm:flex-row sm:justify-end">
+          <Button type="button" variant="secondary" onClick={onClose} className="w-full sm:w-auto">
+            Close
+          </Button>
+          <Button to={raiseTicketUrl} variant="primary" className="w-full sm:w-auto">
+            Contact Team
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function EventDetailsModal({
   event,
   nowMs,
   onClose,
   onJoin,
+  onGetAccess,
   onOpenSlotModal,
   joiningId,
   joinError,
@@ -588,11 +626,9 @@ function EventDetailsModal({
             <div className="flex items-start gap-2.5">
               <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
               <div>
-                <p className="font-semibold">Package Upgrade Required for Live Access</p>
+                <p className="font-semibold">Access Required</p>
                 <p className="mt-1 leading-relaxed text-amber-800">
-                  Your current package does not include access to this particular live event. Upgrade your
-                  learning package to unlock access to more live sessions, workshops, and advanced learning
-                  opportunities.
+                  You do not have access to this live event. Please contact our team on Monday to upgrade your plan and get access to upcoming events.
                 </p>
               </div>
             </div>
@@ -612,8 +648,8 @@ function EventDetailsModal({
 
           <div className="flex flex-wrap items-center gap-2.5">
             {!hasEventAccess && !isPast ? (
-              <Button to="/courses?tab=packages" variant="primary">
-                Explore Upgrade Options
+              <Button type="button" variant="primary" onClick={() => onGetAccess?.(event)}>
+                Get Access
               </Button>
             ) : isPast ? (
               <Button variant="secondary" disabled aria-disabled="true">
@@ -695,6 +731,7 @@ function EventCard({
   onOpenModal,
   onOpenSlotModal,
   onJoin,
+  onGetAccess,
   joiningId,
   isUnread,
 }) {
@@ -796,8 +833,8 @@ function EventCard({
         </Button>
 
         {!hasEventAccess && !isPast ? (
-          <Button to="/courses?tab=packages" size="sm" variant="primary">
-            Explore Upgrade Options
+          <Button type="button" size="sm" variant="primary" onClick={() => onGetAccess?.(event)}>
+            Get Access
           </Button>
         ) : isPast ? (
           <Button size="sm" variant="secondary" disabled aria-disabled="true">
@@ -872,6 +909,7 @@ export default function Events() {
   const [error, setError] = useState('');
   const [selectedEvent, setSelectedEvent] = useState(null);
   const [slotModalEvent, setSlotModalEvent] = useState(null);
+  const [accessRequiredEvent, setAccessRequiredEvent] = useState(null);
   const [joiningId, setJoiningId] = useState('');
   const [joinError, setJoinError] = useState('');
 
@@ -911,6 +949,22 @@ export default function Events() {
     return () => clearInterval(id);
   }, []);
 
+  const openAccessRequiredModal = useCallback((evt) => {
+    setJoinError('');
+    setSelectedEvent(null);
+    setSlotModalEvent(null);
+    setAccessRequiredEvent(evt || { title: 'Live Event' });
+  }, []);
+
+  const closeAccessRequiredModal = useCallback(() => {
+    setAccessRequiredEvent(null);
+    if (searchParams.get('id')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('id');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
   const handleOpenModal = useCallback(
     (evt) => {
       setJoinError('');
@@ -933,6 +987,16 @@ export default function Events() {
     if (typeFilter) params.type = typeFilter;
     if (searchQuery.trim()) params.search = searchQuery.trim();
 
+    const handleDirectEvent = (item) => {
+      if (!item) return;
+      const itemStatus = computeEventStatus(item);
+      if (item.hasAccess === false && itemStatus !== 'past') {
+        openAccessRequiredModal(item);
+      } else {
+        handleOpenModal(item);
+      }
+    };
+
     getEvents(scope, params)
       .then((data) => {
         if (cancelled) return;
@@ -942,11 +1006,11 @@ export default function Events() {
         if (eventIdParam) {
           const target = data.find((e) => e._id === eventIdParam || e.id === eventIdParam);
           if (target) {
-            handleOpenModal(target);
+            handleDirectEvent(target);
           } else {
             getEvent(eventIdParam)
               .then((item) => {
-                if (!cancelled && item) handleOpenModal(item);
+                if (!cancelled && item) handleDirectEvent(item);
               })
               .catch(() => {});
           }
@@ -956,11 +1020,23 @@ export default function Events() {
           initialSlotParamRef.current = null;
           const slotTarget = data.find((e) => e._id === pendingSlotId || e.id === pendingSlotId);
           if (slotTarget) {
-            setSlotModalEvent(slotTarget);
+            const slotStatus = computeEventStatus(slotTarget);
+            if (slotTarget.hasAccess === false && slotStatus !== 'past') {
+              openAccessRequiredModal(slotTarget);
+            } else {
+              setSlotModalEvent(slotTarget);
+            }
           } else {
             getEvent(pendingSlotId)
               .then((item) => {
-                if (!cancelled && item) setSlotModalEvent(item);
+                if (!cancelled && item) {
+                  const slotStatus = computeEventStatus(item);
+                  if (item.hasAccess === false && slotStatus !== 'past') {
+                    openAccessRequiredModal(item);
+                  } else {
+                    setSlotModalEvent(item);
+                  }
+                }
               })
               .catch(() => {});
           }
@@ -975,11 +1051,15 @@ export default function Events() {
     return () => {
       cancelled = true;
     };
-  }, [scope, typeFilter, searchQuery, eventIdParam, handleOpenModal]);
+  }, [scope, typeFilter, searchQuery, eventIdParam, handleOpenModal, openAccessRequiredModal]);
 
   const handleJoin = async (evt) => {
     const evtId = evt?._id || evt?.id;
-    if (!evtId || evt?.hasAccess === false) return;
+    if (!evtId) return;
+    if (evt?.hasAccess === false) {
+      openAccessRequiredModal(evt);
+      return;
+    }
     setJoinError('');
     setJoiningId(evtId);
     try {
@@ -988,6 +1068,12 @@ export default function Events() {
         window.open(res.joinUrl, '_blank', 'noopener,noreferrer');
       }
     } catch (err) {
+      const code = err?.response?.data?.code;
+      const requiresUpgrade = Boolean(err?.response?.data?.requiresUpgrade);
+      if (err?.response?.status === 403 && (code === 'EVENT_ACCESS_DENIED' || requiresUpgrade)) {
+        openAccessRequiredModal(evt);
+        return;
+      }
       setJoinError(toErrorMessage(err, 'Unable to open joining link for this event.'));
     } finally {
       setJoiningId('');
@@ -1159,6 +1245,7 @@ export default function Events() {
                       onOpenModal={handleOpenModal}
                       onOpenSlotModal={openSlotModal}
                       onJoin={handleJoin}
+                      onGetAccess={openAccessRequiredModal}
                       joiningId={joiningId}
                       isUnread={isUnread}
                     />
@@ -1177,12 +1264,19 @@ export default function Events() {
             nowMs={nowMs}
             onClose={handleCloseModal}
             onJoin={handleJoin}
+            onGetAccess={openAccessRequiredModal}
             onOpenSlotModal={openSlotModal}
             joiningId={joiningId}
             joinError={joinError}
           />
         )}
       </AnimatePresence>
+
+      <AccessRequiredModal
+        event={accessRequiredEvent}
+        open={Boolean(accessRequiredEvent)}
+        onClose={closeAccessRequiredModal}
+      />
 
       <PlacementSlotModal
         event={slotModalEvent}

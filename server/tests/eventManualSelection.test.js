@@ -336,11 +336,17 @@ test('joinEvent enforces server-side access for eligible, non-eligible approved,
   assert.equal(resApproved.statusCode, 200);
   assert.equal(resApproved.body.joinUrl, 'https://meet.google.com/manual-workshop-link');
 
-  // 2. Non-eligible unapproved learner -> DENIED (403)
+  // 2. Non-eligible unapproved learner -> DENIED (403), no joinUrl, no upgradeUrl redirect
   const resUnapproved = createMockRes();
   await joinEvent({ params: { id: EVENT_ID }, user: ctx.learners[2] }, resUnapproved, (e) => { throw e; });
   assert.equal(resUnapproved.statusCode, 403);
   assert.equal(resUnapproved.body.code, 'EVENT_ACCESS_DENIED');
+  assert.equal(resUnapproved.body.joinUrl, undefined);
+  assert.equal(resUnapproved.body.upgradeUrl, undefined);
+  assert.equal(
+    resUnapproved.body.error,
+    'You do not have access to this live event. Please contact our team on Monday to upgrade your plan and get access to upcoming events.'
+  );
 
   // Verify forStudent strips joinUrl for unapproved and exposes for approved
   const accessMapApproved = await evaluateUserEventsAccess(ctx.learners[1], [baseEvent]);
