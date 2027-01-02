@@ -493,7 +493,7 @@ function AccessRequiredModal({ event, open, onClose }) {
             <Lock className="h-4.5 w-4.5" aria-hidden="true" />
           </div>
           <p>
-            You do not have access to this live event. Please contact our team on Monday to upgrade your plan and get access to upcoming events.
+            You do not have access to this live event. Please contact our team now to upgrade your plan and get access to upcoming events.
           </p>
         </div>
 
@@ -502,7 +502,7 @@ function AccessRequiredModal({ event, open, onClose }) {
             Close
           </Button>
           <Button to={raiseTicketUrl} variant="primary" className="w-full sm:w-auto">
-            Contact Team
+            Contact Our Team Now
           </Button>
         </div>
       </div>
@@ -628,7 +628,7 @@ function EventDetailsModal({
               <div>
                 <p className="font-semibold">Access Required</p>
                 <p className="mt-1 leading-relaxed text-amber-800">
-                  You do not have access to this live event. Please contact our team on Monday to upgrade your plan and get access to upcoming events.
+                  You do not have access to this live event. Please contact our team now to upgrade your plan and get access to upcoming events.
                 </p>
               </div>
             </div>

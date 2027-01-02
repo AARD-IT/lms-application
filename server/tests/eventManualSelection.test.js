@@ -345,7 +345,7 @@ test('joinEvent enforces server-side access for eligible, non-eligible approved,
   assert.equal(resUnapproved.body.upgradeUrl, undefined);
   assert.equal(
     resUnapproved.body.error,
-    'You do not have access to this live event. Please contact our team on Monday to upgrade your plan and get access to upcoming events.'
+    'You do not have access to this live event. Please contact our team now to upgrade your plan and get access to upcoming events.'
   );
 
   // Verify forStudent strips joinUrl for unapproved and exposes for approved
